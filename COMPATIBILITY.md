@@ -887,10 +887,9 @@ each value (`nan`, `TIME`, escaped `BLOB`, strings of any length), with `contain
 or cleared for `FLOAT` and `DOUBLE` columns and NULL for the others.
 UUID bounds use canonical UUID strings. The bounds for `INTERVAL` and other types without
 a DuckDB text encoding remain unknown. File statistics spell `BOOLEAN` bounds `0`/`1`,
-blob bounds in hex and
-`TIME` bounds as text, as official's Parquet statistics do. A file's string and blob
-bounds over 256 bytes are truncated as DuckDB's Parquet writer truncates them: a minimum
-to its first 256 bytes (back to a character boundary for a string), a maximum to the
+blob bounds in hex, and `TIME` bounds as text, as official's Parquet statistics do. A file's
+string and blob bounds over 256 bytes are truncated as DuckDB's Parquet writer truncates
+them: a minimum to its first 256 bytes (back to a character boundary for a string), a maximum to the
 last byte in its first 256 below `0x7F` (`0xFF` for a blob), incremented; a file whose
 maximum has no such byte keeps no bounds for the column. A file's string bound holding a
 NUL byte is kept as official keeps it, except on PostgreSQL, whose text holds none: there
