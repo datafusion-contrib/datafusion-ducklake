@@ -187,6 +187,7 @@ async fn downgrade(pool: &PgPool) {
     }
     statements.push_str(
         "DROP TABLE ducklake_catalog_view_column_tag;
+         DROP TABLE ducklake_catalog_expired_snapshot;
          ALTER TABLE ducklake_snapshot DROP COLUMN next_file_id;
          ALTER TABLE ducklake_snapshot
              ALTER COLUMN snapshot_time DROP DEFAULT,
@@ -272,11 +273,12 @@ async fn a_new_store_has_the_ducklake_1_1_shape() {
     }
 
     // What makes the layout multicatalog: the catalog list and its two maps,
-    // file ownership across catalogs, dropped data paths, and the tag tables
-    // in a form scoped by `catalog_id`.
+    // the catalog of each expired snapshot, file ownership across catalogs,
+    // dropped data paths, and the tag tables in a form scoped by `catalog_id`.
     let only_multicatalog = BTreeSet::from([
         "ducklake_catalog",
         "ducklake_catalog_snapshot_map",
+        "ducklake_catalog_expired_snapshot",
         "ducklake_catalog_schema_map",
         "ducklake_catalog_data_file_reference",
         "ducklake_catalog_delete_file_reference",

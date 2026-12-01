@@ -697,6 +697,14 @@ pub(crate) const SQL_CREATE_MULTICATALOG_TABLES: &[&str] = &[
         snapshot_id BIGINT NOT NULL,
         PRIMARY KEY (catalog_id, snapshot_id)
     )"#,
+    // The catalog of each expired snapshot. Expiry deletes a snapshot's map row
+    // and keeps its `ducklake_snapshot_changes` row, as official keeps it, so
+    // this is how `drop_catalog` finds that row. Nothing else reads it.
+    r#"CREATE TABLE IF NOT EXISTS ducklake_catalog_expired_snapshot (
+        catalog_id BIGINT NOT NULL,
+        snapshot_id BIGINT NOT NULL,
+        PRIMARY KEY (catalog_id, snapshot_id)
+    )"#,
     r#"CREATE TABLE IF NOT EXISTS ducklake_catalog_schema_map (
         catalog_id BIGINT NOT NULL,
         schema_id BIGINT NOT NULL,
