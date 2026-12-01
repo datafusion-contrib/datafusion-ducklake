@@ -1953,7 +1953,43 @@ async fn insert_file_column_stats(
     column_stats: &[ColumnStat],
 ) -> Result<()> {
     crate::metadata_writer::reject_duplicate_column_stats(column_stats)?;
-    for stat in column_stats {
+    // Bound both the parallel arrays and their text payload. A single large bound
+    // still uses the scalar insert, so batching cannot make an accepted value too
+    // large for a PostgreSQL array parameter.
+    let mut remaining = column_stats;
+    while !remaining.is_empty() {
+        let mut text_bytes = 0usize;
+        let count = remaining
+            .iter()
+            .take(1024)
+            .take_while(|stat| {
+                let bytes = stat
+                    .min_value
+                    .as_ref()
+                    .map_or(0, String::len)
+                    .saturating_add(stat.max_value.as_ref().map_or(0, String::len));
+                let next = text_bytes.saturating_add(bytes);
+                if next > 64 * 1024 {
+                    return false;
+                }
+                text_bytes = next;
+                true
+            })
+            .count()
+            .max(1);
+        let (stats, rest) = remaining.split_at(count);
+        remaining = rest;
+        if stats.len() > 1 {
+            crate::metadata_writer_postgres::insert_file_column_stats(
+                tx,
+                table_id,
+                data_file_id,
+                stats,
+            )
+            .await?;
+            continue;
+        }
+        let stat = &stats[0];
         sqlx::query(
             "INSERT INTO ducklake_file_column_stats
                  (data_file_id, table_id, column_id, column_size_bytes,

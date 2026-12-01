@@ -1879,3 +1879,124 @@ async fn building_a_table_reads_no_file_column_stats() {
             .all(|column| column.byte_size == Precision::Absent)
     );
 }
+
+/// A trailing scalar chunk must keep every field of the preceding array chunks,
+/// and duplicate detection must cover the whole file, not just each chunk.
+#[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(all(feature = "skip-tests-with-docker", target_os = "macos"), ignore)]
+async fn column_stats_cross_batch_boundary() {
+    use datafusion_ducklake::metadata_writer::ColumnStat;
+    use sqlx::Row;
+
+    let (writer, pool, _conn, _tmp, _container) = setup().await.unwrap();
+    let columns: Vec<_> = (0..1025)
+        .map(|i| ColumnDef::new(format!("v{i}"), "double", true).unwrap())
+        .collect();
+    let begin = writer
+        .begin_write_transaction("main", "stats", &columns, WriteMode::Append)
+        .unwrap();
+    let stats: Vec<_> = begin
+        .column_ids
+        .iter()
+        .enumerate()
+        .map(|(i, &column_id)| ColumnStat {
+            column_id,
+            min_value: match i % 3 {
+                0 => None,
+                1 => Some("bad\0bound".into()),
+                _ => Some(i.to_string()),
+            },
+            max_value: Some((i + 10000).to_string()),
+            null_count: (i % 4 != 0).then_some(i as i64),
+            value_count: (i % 5 != 0).then_some((2000 - i) as i64),
+            contains_nan: match i % 3 {
+                0 => None,
+                1 => Some(false),
+                _ => Some(true),
+            },
+            column_size_bytes: (i % 7 != 0).then_some((i * 3) as i64),
+        })
+        .collect();
+    let mut file = DataFileInfo::new("stats.parquet", 4096, 2000).with_column_stats(stats.clone());
+    writer
+        .register_data_file(
+            begin.table_id,
+            "main",
+            "stats",
+            begin.snapshot_id,
+            &file,
+            WriteMode::Append,
+            begin.base_snapshot_id,
+            &columns,
+            &begin.column_ids,
+        )
+        .unwrap();
+    let rows = sqlx::query(
+        "SELECT column_id, min_value, max_value, null_count, value_count,
+                contains_nan, column_size_bytes, extra_stats
+         FROM ducklake_file_column_stats WHERE table_id = $1 ORDER BY column_id",
+    )
+    .bind(begin.table_id)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(rows.len(), stats.len());
+    for (row, mut expected) in rows.iter().zip(stats) {
+        expected.min_value = expected.min_value.filter(|text| !text.contains('\0'));
+        assert_eq!(
+            ColumnStat {
+                column_id: row.get("column_id"),
+                min_value: row.get("min_value"),
+                max_value: row.get("max_value"),
+                null_count: row.get("null_count"),
+                value_count: row.get("value_count"),
+                contains_nan: row.get("contains_nan"),
+                column_size_bytes: row.get("column_size_bytes"),
+            },
+            expected
+        );
+        assert_eq!(row.get::<Option<String>, _>("extra_stats"), None);
+    }
+
+    file.column_stats[1024].column_id = file.column_stats[0].column_id;
+    let begin = writer
+        .begin_write_transaction("main", "stats", &columns, WriteMode::Append)
+        .unwrap();
+    let err = writer
+        .register_data_file(
+            begin.table_id,
+            "main",
+            "stats",
+            begin.snapshot_id,
+            &file,
+            WriteMode::Append,
+            begin.base_snapshot_id,
+            &columns,
+            &begin.column_ids,
+        )
+        .unwrap_err();
+    assert!(err.to_string().contains("more than once"));
+    let files: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM ducklake_data_file")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(files, 1, "a rejected file must not be published");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "measurement; run with --ignored --nocapture"]
+async fn measure_column_stats_writes() {
+    let (writer, _pool, _conn, _tmp, _container) = setup().await.unwrap();
+    let tw = DuckLakeTableWriter::new(Arc::new(writer), object_store()).unwrap();
+    let input = batch((0..4096).collect(), vec![Some("value"); 4096]);
+    let started = std::time::Instant::now();
+    tw.write_table("main", "stats", std::slice::from_ref(&input))
+        .await
+        .unwrap();
+    for _ in 1..256 {
+        tw.append_table("main", "stats", std::slice::from_ref(&input))
+            .await
+            .unwrap();
+    }
+    eprintln!("256 writes of 4096 rows: {:?}", started.elapsed());
+}

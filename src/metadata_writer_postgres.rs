@@ -3309,7 +3309,7 @@ async fn schedule_compaction_files(
 /// every commit and the round trip dominates. Passing columns as arrays keeps
 /// the bind count at nine, far from Postgres's 65535-parameter limit however
 /// wide the table.
-async fn insert_file_column_stats(
+pub(crate) async fn insert_file_column_stats(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     table_id: i64,
     data_file_id: i64,
