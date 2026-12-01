@@ -1408,7 +1408,7 @@ pub(crate) fn inlined_missing_scalar(
     else {
         return Ok(ScalarValue::try_from(data_type)?);
     };
-    crate::types::parse_ducklake_scalar(value, data_type).ok_or_else(|| {
+    crate::types::parse_ducklake_default_scalar(value, data_type).ok_or_else(|| {
         crate::DuckLakeError::InvalidConfig(format!(
             "Cannot decode initial_default '{value}' for inlined column '{}' as {data_type}",
             column.column_name,
