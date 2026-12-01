@@ -203,7 +203,7 @@ async fn postgres_inlined_types_preserve_reference_storage() {
         .await
         .unwrap();
     let plan: Vec<String> = sqlx::query_scalar(AssertSqlSafe(format!(
-        "EXPLAIN SELECT row_id FROM \"{native_table}\" \
+        "EXPLAIN SELECT _ducklake_row_id FROM \"{native_table}\" \
          WHERE value = $1"
     )))
     .bind((i64::MAX as u64 + 1).to_string())

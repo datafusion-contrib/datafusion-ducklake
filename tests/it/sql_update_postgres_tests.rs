@@ -204,11 +204,11 @@ async fn update_where_end_to_end_postgres() {
 }
 
 /// The updated row keeps its row id, inlined under the limit or in a file
-/// that embeds it; the inserted row goes to Parquet, as official's `MERGE`
-/// inserts, and draws the next row id after the updated row's file advanced
-/// the counter.
+/// that embeds it. The inserted row is inlined under the limit too, as
+/// official's `MERGE` inserts, and else goes to Parquet; it draws the next
+/// row id after the updated row's file advanced the counter.
 #[rstest]
-#[case::inlined(10, vec![Some(2)], 3, 2)]
+#[case::inlined(10, vec![], 3, 2)]
 #[case::parquet(0, vec![Some(2), Some(3)], 4, 3)]
 #[tokio::test(flavor = "multi_thread")]
 #[cfg_attr(all(feature = "skip-tests-with-docker", target_os = "macos"), ignore)]

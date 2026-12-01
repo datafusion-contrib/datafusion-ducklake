@@ -175,18 +175,6 @@ enum Step {
 /// The crate's lake is created by this crate, which writes only catalogs it
 /// created.
 async fn differential(dir: &Path, history: &[Step], queries: &[&str]) {
-    differential_with(dir, history, queries, None).await;
-}
-
-/// [`differential`], except that when `crate_stats` is given, the crate's
-/// table-wide statistics must equal it rather than official's: for a history
-/// after which official stores statistics that are not sound.
-async fn differential_with(
-    dir: &Path,
-    history: &[Step],
-    queries: &[&str],
-    crate_stats: Option<&[&str]>,
-) {
     let official = Lake::new(dir, "official");
     let ours = Lake::new(dir, "crate");
     // Official creates `main` with the catalog.
@@ -230,13 +218,7 @@ async fn differential_with(
             },
         }
     }
-    if let Some(expected) = crate_stats {
-        assert_eq!(
-            ours.table_column_stats(),
-            expected,
-            "the crate's ducklake_table_column_stats"
-        );
-    } else if !history
+    if !history
         .iter()
         .any(|step| matches!(step, Step::CrateMetadata(_)))
     {
@@ -418,12 +400,12 @@ async fn all_null_parquet_file_after_inlined_rows_keeps_their_bounds() {
     .await;
 }
 
-/// A column added after the table has statistics gets no statistics row:
-/// official only updates the rows a table already has. Files written before
-/// the column existed hold no value of it, and must not lead to bounds that
-/// prune the rows reading its default.
+/// A column added after the table has statistics gets its statistics row
+/// with the `ALTER`, holding the default the older rows read; later writes
+/// widen it. Files written before the column existed hold no value of it, and
+/// must not lead to bounds that prune the rows reading its default.
 #[tokio::test(flavor = "multi_thread")]
-async fn added_column_gets_no_statistics_row() {
+async fn added_column_statistics_cover_its_default() {
     let temp = TempDir::new().unwrap();
     differential(
         temp.path(),
@@ -517,7 +499,9 @@ async fn crate_parquet_float_nan_and_all_null_files() {
             "SELECT id FROM t WHERE d = -3.0 ORDER BY id",
             "SELECT id FROM t WHERE d > 50 AND NOT isnan(d) ORDER BY id",
             "SELECT id FROM t WHERE f = 8.0 ORDER BY id",
-            "SELECT id FROM t WHERE isnan(d) ORDER BY id",
+            // No `isnan(d)` filter: DuckDB skips a row group of a file this
+            // crate wrote that holds NaN, whose footer has bounds and no NaN
+            // count (see COMPATIBILITY.md).
             "SELECT id, d, f FROM t ORDER BY id",
         ],
     )
@@ -814,30 +798,26 @@ async fn flush_with_nothing_to_write_drops_empty_superseded_inlined_tables() {
     assert_eq!(inlined_registry(&ours).len(), 1);
 }
 
-/// A string holding a NUL byte has a bound no catalog stores, so its column
-/// gets no table-wide statistics row, whether the string is inlined or in a
-/// Parquet file. Official writes a row with neither bound for it, which reads
-/// as holding no valid value (see COMPATIBILITY.md).
+/// A string holding a NUL byte has a bound no catalog stores: the column's
+/// table-wide row stores that bound as NULL beside the other one, whether the
+/// string is inlined or in a Parquet file.
 #[tokio::test(flavor = "multi_thread")]
-async fn nul_string_leaves_no_statistics_row_inlined_or_in_parquet() {
-    let temp = TempDir::new().unwrap();
+async fn nul_string_bound_is_stored_as_null_inlined_or_in_parquet() {
     for limit in [10, 0] {
-        let ours = Lake::new(temp.path(), &format!("crate_{limit}"));
-        {
-            let (_, writer) = ours.crate_side();
-            let snapshot = writer.create_snapshot().unwrap();
-            writer.get_or_create_schema("main", None, snapshot).unwrap();
-        }
-        ours.with_crate("CREATE TABLE lake.main.t (s VARCHAR, i INT)")
-            .await;
-        ours.crate_limit(limit);
-        ours.with_crate("INSERT INTO lake.main.t VALUES (concat('a', chr(0), 'b'), 1), ('c', 2)")
-            .await;
-        assert_eq!(
-            ours.table_column_stats(),
-            vec!["i,0,NULL,1,2".to_string()],
-            "limit {limit}"
-        );
+        let temp = TempDir::new().unwrap();
+        differential(
+            temp.path(),
+            &[
+                Step::Sql("CREATE TABLE lake.main.t (s VARCHAR, i INT)"),
+                Step::Limit(limit),
+                Step::Both(
+                    "INSERT INTO t VALUES (concat('a', chr(0), 'b'), 1), ('c', 2)",
+                    "INSERT INTO lake.main.t VALUES (concat('a', chr(0), 'b'), 1), ('c', 2)",
+                ),
+            ],
+            &["SELECT count(*) FROM t WHERE s = 'c'"],
+        )
+        .await;
     }
 }
 
@@ -863,15 +843,13 @@ async fn rewrite_recomputed_null_row_takes_the_next_write() {
     .await;
 }
 
-/// After a Parquet file of only NaN and an inlined NULL, official's row has
-/// neither bound and no NaN flag, and official narrows it to the next write's
-/// bounds (`d,1,NULL,1.5,1.5`), which leave the NaN row out. The crate stores
-/// no row for the column once the NaN-only file commits, so later writes add
-/// none.
+/// After a Parquet file of only NaN and an inlined NULL, the column's row has
+/// neither bound, which a table holding rows reads as unknown: the next write
+/// does not narrow it to its own bounds.
 #[tokio::test(flavor = "multi_thread")]
-async fn nan_only_file_then_inlined_null_row_leaves_no_row() {
+async fn nan_only_file_then_inlined_null_row_keeps_bounds_unknown() {
     let temp = TempDir::new().unwrap();
-    differential_with(
+    differential(
         temp.path(),
         &[
             Step::Sql("CREATE TABLE lake.main.t (d DOUBLE)"),
@@ -885,7 +863,575 @@ async fn nan_only_file_then_inlined_null_row_leaves_no_row() {
             Step::Sql("INSERT INTO lake.main.t VALUES (1.5)"),
         ],
         &["SELECT count(*) FROM t WHERE d = 1.5"],
-        Some(&[]),
     )
     .await;
+}
+
+/// A catalog backend official and this crate both write.
+#[derive(Clone, Copy, Debug)]
+enum Store {
+    Duckdb,
+    #[cfg(feature = "write-sqlite")]
+    Sqlite,
+}
+
+/// One catalog on `store` and its data directory, written by official
+/// DuckLake and by this crate in turn. No handle outlives a call.
+struct StoreLake {
+    store: Store,
+    /// The DuckLake format the catalog records.
+    format: &'static str,
+    metadata: PathBuf,
+    data: PathBuf,
+}
+
+impl StoreLake {
+    /// A catalog of DuckLake format `format` that official creates.
+    fn official_catalog(dir: &Path, store: Store, format: &'static str) -> Self {
+        let lake = Self::at(dir, store, format, "official");
+        lake.official("SELECT 1");
+        lake
+    }
+
+    /// A catalog this crate creates, in the format and shape of `official`'s,
+    /// with the `main` schema official creates with a catalog.
+    async fn crate_catalog(dir: &Path, official: &Self) -> Self {
+        let lake = Self::at(dir, official.store, official.format, "crate");
+        drop(lake.crate_side().await);
+        let created = lake.metadata("SELECT value FROM m.ducklake_metadata WHERE key = 'version'");
+        if created != [lake.format] {
+            lake.take_format_of(official);
+        }
+        let (_, writer) = lake.crate_side().await;
+        let snapshot = writer.create_snapshot().unwrap();
+        writer.get_or_create_schema("main", None, snapshot).unwrap();
+        lake
+    }
+
+    fn at(dir: &Path, store: Store, format: &'static str, name: &str) -> Self {
+        let data = dir.join(format!("{name}_data"));
+        std::fs::create_dir_all(&data).unwrap();
+        Self {
+            store,
+            format,
+            metadata: dir.join(format!("{name}.catalog")),
+            data,
+        }
+    }
+
+    fn scanner(&self) -> &'static str {
+        match self.store {
+            Store::Duckdb => "TYPE duckdb",
+            #[cfg(feature = "write-sqlite")]
+            Store::Sqlite => "TYPE sqlite",
+        }
+    }
+
+    /// Give this new, empty catalog the tables and columns of `official`'s
+    /// older format, and record that format.
+    fn take_format_of(&self, official: &Self) {
+        let connection = duckdb::Connection::open_in_memory().unwrap();
+        connection
+            .execute_batch(&format!(
+                "ATTACH '{}' AS ours ({}); ATTACH '{}' AS theirs ({}, READ_ONLY);",
+                self.metadata.display(),
+                self.scanner(),
+                official.metadata.display(),
+                official.scanner(),
+            ))
+            .unwrap();
+        let added_columns = query_lines(
+            &connection,
+            "SELECT 'ALTER TABLE ours.' || table_name || ' DROP COLUMN ' || column_name \
+             FROM duckdb_columns() o \
+             WHERE database_name = 'ours' AND table_name LIKE 'ducklake_%' \
+               AND EXISTS (SELECT 1 FROM duckdb_columns() t \
+                           WHERE t.database_name = 'theirs' AND t.table_name = o.table_name) \
+               AND NOT EXISTS (SELECT 1 FROM duckdb_columns() t \
+                               WHERE t.database_name = 'theirs' AND t.table_name = o.table_name \
+                                 AND t.column_name = o.column_name)",
+        );
+        let added_tables = query_lines(
+            &connection,
+            "SELECT 'DROP TABLE ours.' || table_name FROM duckdb_tables() o \
+             WHERE database_name = 'ours' AND table_name LIKE 'ducklake_%' \
+               AND NOT EXISTS (SELECT 1 FROM duckdb_tables() t \
+                               WHERE t.database_name = 'theirs' AND t.table_name = o.table_name)",
+        );
+        assert!(!added_columns.is_empty() && !added_tables.is_empty());
+        for statement in added_columns.iter().chain(&added_tables) {
+            connection
+                .execute_batch(statement)
+                .unwrap_or_else(|e| panic!("`{statement}`: {e}"));
+        }
+        connection
+            .execute_batch(&format!(
+                "UPDATE ours.ducklake_metadata SET value = '{}' WHERE key = 'version'",
+                self.format
+            ))
+            .unwrap();
+    }
+
+    fn connection(&self) -> duckdb::Connection {
+        crate::common::ensure_ducklake_installed();
+        let scheme = match self.store {
+            Store::Duckdb => "ducklake:",
+            #[cfg(feature = "write-sqlite")]
+            Store::Sqlite => {
+                crate::common::ensure_extension_installed("sqlite");
+                "ducklake:sqlite:"
+            },
+        };
+        let connection = duckdb::Connection::open_in_memory().unwrap();
+        connection
+            .execute_batch(&format!(
+                "LOAD ducklake; \
+                 ATTACH '{scheme}{}' AS lake (DATA_PATH '{}/', DUCKLAKE_VERSION '{}'); USE lake;",
+                self.metadata.display(),
+                self.data.display(),
+                self.format,
+            ))
+            .unwrap();
+        connection
+    }
+
+    /// Run `statement` with official DuckLake.
+    fn official(&self, statement: &str) {
+        self.connection()
+            .execute_batch(statement)
+            .unwrap_or_else(|e| panic!("official `{statement}` on {:?}: {e}", self.store));
+    }
+
+    /// Rows of `sql` read by official DuckLake, sorted.
+    fn query(&self, sql: &str) -> Vec<String> {
+        let mut lines = query_lines(&self.connection(), sql);
+        lines.sort();
+        lines
+    }
+
+    /// Rows of `sql` over the metadata database attached as `m`, sorted.
+    fn metadata(&self, sql: &str) -> Vec<String> {
+        let connection = duckdb::Connection::open_in_memory().unwrap();
+        connection
+            .execute_batch(&format!(
+                "ATTACH '{}' AS m ({}, READ_ONLY);",
+                self.metadata.display(),
+                self.scanner()
+            ))
+            .unwrap();
+        let mut lines = query_lines(&connection, sql);
+        lines.sort();
+        lines
+    }
+
+    async fn crate_side(&self) -> (Arc<dyn MetadataProvider>, Arc<dyn MetadataWriter>) {
+        match self.store {
+            Store::Duckdb => {
+                let writer =
+                    DuckdbMetadataWriter::new_with_init(self.metadata.display().to_string())
+                        .unwrap();
+                writer.set_data_path(self.data.to_str().unwrap()).unwrap();
+                (Arc::new(writer.metadata_provider()), Arc::new(writer))
+            },
+            #[cfg(feature = "write-sqlite")]
+            Store::Sqlite => {
+                use datafusion_ducklake::{SqliteMetadataProvider, SqliteMetadataWriter};
+                let url = format!("sqlite:{}?mode=rwc", self.metadata.display());
+                let writer = SqliteMetadataWriter::new_with_init(&url).await.unwrap();
+                writer.set_data_path(self.data.to_str().unwrap()).unwrap();
+                let provider = SqliteMetadataProvider::new(&url).await.unwrap();
+                (Arc::new(provider), Arc::new(writer))
+            },
+        }
+    }
+
+    /// Run `statement` with this crate and return its rows, sorted.
+    async fn with_crate(&self, statement: &str) -> Vec<String> {
+        let (provider, writer) = self.crate_side().await;
+        let ctx = SessionContext::new();
+        let catalog =
+            DuckLakeCatalog::with_writer(Arc::clone(&provider), Arc::clone(&writer)).unwrap();
+        DuckLakeCatalog::register(&ctx, "lake", catalog);
+        datafusion_ducklake::register_ducklake_functions(&ctx, Arc::clone(&provider));
+        let handle = DuckLakeCatalog::with_writer(provider, writer).unwrap();
+        let batches = execute_ducklake_sql(&ctx, &handle, statement)
+            .await
+            .unwrap_or_else(|e| panic!("crate `{statement}` on {:?}: {e}", self.store))
+            .collect()
+            .await
+            .unwrap_or_else(|e| panic!("crate `{statement}` on {:?}: {e}", self.store));
+        let mut lines = Vec::new();
+        for batch in &batches {
+            for row in 0..batch.num_rows() {
+                let cells = batch
+                    .columns()
+                    .iter()
+                    .map(|array| {
+                        if array.is_null(row) {
+                            "NULL".to_string()
+                        } else {
+                            arrow::util::display::array_value_to_string(array, row).unwrap()
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                lines.push(cells.join(","));
+            }
+        }
+        lines.sort();
+        lines
+    }
+}
+
+/// A history whose inlined insert finds no inlined data table of the table's
+/// latest schema version. Statements name the table `{t}`.
+struct LazyInlinedCase {
+    /// Whether the table is created at an inlining limit of `0`.
+    created_without_inlining: bool,
+    /// The table's column definitions.
+    columns: &'static str,
+    /// The table's column names, as a select list.
+    select: &'static str,
+    /// A first insert, at the limit the table was created at.
+    seed: &'static str,
+    /// Whether the inlining limit is `0` while `change` runs.
+    changed_without_inlining: bool,
+    /// A statement official runs on both catalogs.
+    change: Option<&'static str>,
+    /// Statements each side runs on its own catalog once the limit is `10`.
+    inserts: &'static [&'static str],
+    /// A delete and an update each side runs on its own catalog.
+    mutations: &'static [&'static str],
+    /// The registered inlined data tables after `inserts`, as official 2.0.1
+    /// leaves them: `table_name,schema_version`.
+    inlined_tables: &'static [&'static str],
+}
+
+/// What a catalog shows of table `t`: its registered inlined data tables, the
+/// head snapshot's schema version and changes, the recorded schema versions
+/// and the live data files.
+fn lazy_inlined_catalog(lake: &StoreLake) -> Vec<Vec<String>> {
+    vec![
+        lake.metadata("SELECT table_name, schema_version FROM m.ducklake_inlined_data_tables"),
+        lake.metadata(
+            "SELECT schema_version FROM m.ducklake_snapshot ORDER BY snapshot_id DESC LIMIT 1",
+        ),
+        lake.metadata(
+            "SELECT changes_made FROM m.ducklake_snapshot_changes \
+             ORDER BY snapshot_id DESC LIMIT 1",
+        ),
+        lake.metadata("SELECT schema_version, table_id FROM m.ducklake_schema_versions"),
+        lake.metadata(
+            "SELECT record_count, partition_id IS NOT NULL FROM m.ducklake_data_file \
+             WHERE end_snapshot IS NULL",
+        ),
+    ]
+}
+
+/// Require the crate's catalog and official's to agree on the catalog rows of
+/// [`lazy_inlined_catalog`], on what official reads from each, on what the
+/// crate reads from its own, and on the change feed of each as official and as
+/// the crate read it.
+async fn assert_lazy_inlined_parity(
+    ours: &StoreLake,
+    official: &StoreLake,
+    case: &LazyInlinedCase,
+    stage: &str,
+) {
+    let context = format!(
+        "{stage} on {:?} format {} (left: crate, right: official)",
+        ours.store, ours.format
+    );
+    assert_eq!(
+        lazy_inlined_catalog(ours),
+        lazy_inlined_catalog(official),
+        "catalog rows {context}"
+    );
+    let select = format!("SELECT {} FROM t", case.select);
+    let expected = official.query(&select);
+    assert_eq!(ours.query(&select), expected, "official's read {context}");
+    assert_eq!(
+        ours.with_crate(&format!("SELECT {} FROM lake.main.t", case.select))
+            .await,
+        expected,
+        "the crate's read {context}"
+    );
+    let feed = |lake: &StoreLake| {
+        let range = lake.query(
+            "SELECT min(snapshot_id)::VARCHAR || ', ' || max(snapshot_id)::VARCHAR \
+             FROM lake.snapshots()",
+        )[0]
+        .clone();
+        (
+            lake.query(&format!(
+                "SELECT change_type, rowid, {} FROM lake.table_changes('t', {range})",
+                case.select
+            )),
+            range,
+        )
+    };
+    let (expected, _) = feed(official);
+    let (read_by_official, range) = feed(ours);
+    assert_eq!(
+        read_by_official, expected,
+        "official's change feed {context}"
+    );
+    let strip_rowid = |lines: &[String]| {
+        let mut lines = lines
+            .iter()
+            .map(|line| {
+                let mut cells = line.splitn(3, ',');
+                let change = cells.next().unwrap();
+                cells.next();
+                format!("{change},{}", cells.next().unwrap())
+            })
+            .collect::<Vec<_>>();
+        lines.sort();
+        lines
+    };
+    assert_eq!(
+        ours.with_crate(&format!(
+            "SELECT change_type, {} FROM ducklake_table_changes('main.t', {range})",
+            case.select
+        ))
+        .await,
+        strip_rowid(&expected),
+        "the crate's change feed {context}"
+    );
+}
+
+/// Run `case` with official on a catalog of its own and with this crate on a
+/// catalog this crate created, and compare the two after every stage.
+async fn lazy_inlined_differential(store: Store, format: &'static str, case: &LazyInlinedCase) {
+    let temp = TempDir::new().unwrap();
+    let official = StoreLake::official_catalog(temp.path(), store, format);
+    let ours = StoreLake::crate_catalog(temp.path(), &official).await;
+    assert_eq!(
+        ours.metadata("SELECT value FROM m.ducklake_metadata WHERE key = 'version'"),
+        [format]
+    );
+    let limit = |limit: usize| {
+        for lake in [&official, &ours] {
+            lake.official(&format!(
+                "CALL lake.set_option('data_inlining_row_limit', {limit})"
+            ));
+        }
+    };
+    let each = async |statement: &str| {
+        official.official(&statement.replace("{t}", "t"));
+        ours.with_crate(&statement.replace("{t}", "lake.main.t"))
+            .await;
+    };
+    limit(if case.created_without_inlining {
+        0
+    } else {
+        10
+    });
+    each(&format!("CREATE TABLE {{t}} ({})", case.columns)).await;
+    each(case.seed).await;
+    limit(if case.changed_without_inlining {
+        0
+    } else {
+        10
+    });
+    if let Some(change) = case.change {
+        for lake in [&official, &ours] {
+            lake.official(change);
+        }
+    }
+    limit(10);
+    assert_lazy_inlined_parity(&ours, &official, case, "before the insert").await;
+    for (index, insert) in case.inserts.iter().enumerate() {
+        each(insert).await;
+        assert_lazy_inlined_parity(&ours, &official, case, &format!("after insert {index}")).await;
+    }
+    assert_eq!(
+        official.metadata("SELECT table_name, schema_version FROM m.ducklake_inlined_data_tables"),
+        case.inlined_tables,
+        "official's inlined data tables after the inserts on {store:?} format {format}"
+    );
+    for mutation in case.mutations {
+        each(mutation).await;
+        assert_lazy_inlined_parity(&ours, &official, case, mutation).await;
+    }
+    official.official("CALL ducklake_flush_inlined_data('lake')");
+    ours.with_crate("CALL ducklake_flush_inlined_data('lake')")
+        .await;
+    assert_lazy_inlined_parity(&ours, &official, case, "after the flush").await;
+    // Official flushes and reads what the crate wrote after the change.
+    each(case.inserts[0]).await;
+    ours.official("CALL ducklake_flush_inlined_data('lake')");
+    official.official("CALL ducklake_flush_inlined_data('lake')");
+    assert_lazy_inlined_parity(&ours, &official, case, "after official's flush").await;
+}
+
+/// Every backend in each DuckLake format the writers follow.
+fn lazy_inlined_catalogs() -> Vec<(Store, &'static str)> {
+    let stores = [
+        Store::Duckdb,
+        #[cfg(feature = "write-sqlite")]
+        Store::Sqlite,
+    ];
+    stores
+        .into_iter()
+        .flat_map(|store| [(store, "1.1"), (store, "1.0")])
+        .collect()
+}
+
+/// A column added while inlining is off: the next inlined insert creates the
+/// inlined data table of the table's last schema version
+/// (duckdb/ducklake#1606).
+#[tokio::test(flavor = "multi_thread")]
+async fn inlined_insert_after_column_added_without_inlining() {
+    for (store, format) in lazy_inlined_catalogs() {
+        lazy_inlined_differential(
+            store,
+            format,
+            &LazyInlinedCase {
+                created_without_inlining: false,
+                columns: "i INTEGER",
+                select: "i, j",
+                seed: "INSERT INTO {t} VALUES (1), (10)",
+                changed_without_inlining: true,
+                change: Some("ALTER TABLE t ADD COLUMN j INTEGER"),
+                inserts: &["INSERT INTO {t} VALUES (2, 3)", "INSERT INTO {t} VALUES (4, 5)"],
+                mutations: &[
+                    "DELETE FROM {t} WHERE i = 1",
+                    "DELETE FROM {t} WHERE i = 4",
+                    "UPDATE {t} SET j = 9 WHERE i = 2",
+                    "UPDATE {t} SET j = 8 WHERE i = 10",
+                ],
+                inlined_tables: &["ducklake_inlined_data_1_1,1", "ducklake_inlined_data_1_2,2"],
+            },
+        )
+        .await;
+    }
+}
+
+/// A column widened while inlining is off.
+#[tokio::test(flavor = "multi_thread")]
+async fn inlined_insert_after_column_widened_without_inlining() {
+    for (store, format) in lazy_inlined_catalogs() {
+        lazy_inlined_differential(
+            store,
+            format,
+            &LazyInlinedCase {
+                created_without_inlining: false,
+                columns: "i INTEGER",
+                select: "i",
+                seed: "INSERT INTO {t} VALUES (1), (10)",
+                changed_without_inlining: true,
+                change: Some("ALTER TABLE t ALTER COLUMN i SET DATA TYPE BIGINT"),
+                inserts: &[
+                    "INSERT INTO {t} VALUES (5000000000)",
+                    "INSERT INTO {t} VALUES (6000000000)",
+                ],
+                mutations: &[
+                    "DELETE FROM {t} WHERE i = 1",
+                    "UPDATE {t} SET i = 7000000000 WHERE i = 5000000000",
+                    "UPDATE {t} SET i = 8000000000 WHERE i = 10",
+                ],
+                inlined_tables: &["ducklake_inlined_data_1_1,1", "ducklake_inlined_data_1_2,2"],
+            },
+        )
+        .await;
+    }
+}
+
+/// A partition spec set while inlining is off: the flush writes the rows
+/// inlined before it to an unpartitioned file and the later ones by partition.
+#[tokio::test(flavor = "multi_thread")]
+async fn inlined_insert_after_partitioning_set_without_inlining() {
+    for (store, format) in lazy_inlined_catalogs() {
+        lazy_inlined_differential(
+            store,
+            format,
+            &LazyInlinedCase {
+                created_without_inlining: false,
+                columns: "i INTEGER, p INTEGER",
+                select: "i, p",
+                seed: "INSERT INTO {t} VALUES (1, 1)",
+                changed_without_inlining: true,
+                change: Some("ALTER TABLE t SET PARTITIONED BY (p)"),
+                inserts: &[
+                    "INSERT INTO {t} VALUES (2, 2), (3, 3)",
+                    "INSERT INTO {t} VALUES (4, 2)",
+                ],
+                mutations: &["DELETE FROM {t} WHERE i = 3", "UPDATE {t} SET i = 20 WHERE i = 2"],
+                inlined_tables: &["ducklake_inlined_data_1_1,1", "ducklake_inlined_data_1_2,2"],
+            },
+        )
+        .await;
+    }
+}
+
+/// A column default changes the table's schema version and creates no inlined
+/// data table, with inlining on throughout.
+#[tokio::test(flavor = "multi_thread")]
+async fn inlined_insert_after_default_change() {
+    for (store, format) in lazy_inlined_catalogs() {
+        lazy_inlined_differential(
+            store,
+            format,
+            &LazyInlinedCase {
+                created_without_inlining: false,
+                columns: "i INTEGER",
+                select: "i",
+                seed: "INSERT INTO {t} VALUES (1)",
+                changed_without_inlining: false,
+                change: Some("ALTER TABLE t ALTER COLUMN i SET DEFAULT 4"),
+                inserts: &["INSERT INTO {t} VALUES (2)", "INSERT INTO {t} VALUES (3)"],
+                mutations: &["DELETE FROM {t} WHERE i = 1", "UPDATE {t} SET i = 20 WHERE i = 2"],
+                inlined_tables: &["ducklake_inlined_data_1_1,1", "ducklake_inlined_data_1_2,2"],
+            },
+        )
+        .await;
+    }
+}
+
+/// A table created and changed while inlining is off has no inlined data
+/// table: the first inlined insert creates the one of its last schema version.
+#[tokio::test(flavor = "multi_thread")]
+async fn first_inlined_insert_after_column_added_without_inlining() {
+    for (store, format) in lazy_inlined_catalogs() {
+        lazy_inlined_differential(
+            store,
+            format,
+            &LazyInlinedCase {
+                created_without_inlining: true,
+                columns: "i INTEGER",
+                select: "i, j",
+                seed: "INSERT INTO {t} VALUES (1)",
+                changed_without_inlining: true,
+                change: Some("ALTER TABLE t ADD COLUMN j INTEGER"),
+                inserts: &["INSERT INTO {t} VALUES (2, 3)", "INSERT INTO {t} VALUES (4, 5)"],
+                mutations: &["DELETE FROM {t} WHERE i = 1", "UPDATE {t} SET j = 9 WHERE i = 2"],
+                inlined_tables: &["ducklake_inlined_data_1_2,2"],
+            },
+        )
+        .await;
+    }
+}
+
+/// A table created while inlining is off and unchanged since: the first
+/// inlined insert takes a schema version of its own for the table it creates.
+#[tokio::test(flavor = "multi_thread")]
+async fn first_inlined_insert_into_table_created_without_inlining() {
+    for (store, format) in lazy_inlined_catalogs() {
+        lazy_inlined_differential(
+            store,
+            format,
+            &LazyInlinedCase {
+                created_without_inlining: true,
+                columns: "i INTEGER",
+                select: "i",
+                seed: "INSERT INTO {t} VALUES (1)",
+                changed_without_inlining: true,
+                change: None,
+                inserts: &["INSERT INTO {t} VALUES (2)", "INSERT INTO {t} VALUES (3)"],
+                mutations: &["DELETE FROM {t} WHERE i = 1", "UPDATE {t} SET i = 20 WHERE i = 2"],
+                inlined_tables: &["ducklake_inlined_data_1_2,2"],
+            },
+        )
+        .await;
+    }
 }

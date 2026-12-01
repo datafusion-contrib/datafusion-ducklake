@@ -127,6 +127,14 @@ async fn seed(dir: &TempDir, files: i64, rows: i64) {
     }
 }
 
+/// The catalog's oldest and newest snapshots: the window of its whole
+/// history, the widest a change feed accepts.
+fn whole_history(provider: &dyn MetadataProvider) -> (i64, i64) {
+    let head = provider.get_current_snapshot().unwrap();
+    let ids = provider.snapshot_ids_between(0, head).unwrap();
+    (*ids.first().expect("a catalog has a snapshot"), head)
+}
+
 /// `change_type → rows` of the window's change feed, streamed under a pool of
 /// `pool_bytes`.
 async fn change_counts(
@@ -141,10 +149,10 @@ async fn stream_change_counts(
     ctx: &SessionContext,
     provider: &dyn MetadataProvider,
 ) -> Result<Vec<(String, i64)>, DataFusionError> {
-    let head = provider.get_current_snapshot().unwrap();
+    let (first, head) = whole_history(provider);
     let mut stream = ctx
         .sql(&format!(
-            "SELECT change_type, id FROM ducklake_table_changes('main.t', 0, {head})"
+            "SELECT change_type, id FROM ducklake_table_changes('main.t', {first}, {head})"
         ))
         .await?
         .execute_stream()
@@ -195,9 +203,9 @@ async fn the_change_feed_plan_runs_without_the_physical_optimizer() {
     use datafusion::physical_plan::ExecutionPlanProperties;
     let dir = updated_catalog().await;
     let (ctx, _, provider) = session(&dir, None).await;
-    let head = provider.get_current_snapshot().unwrap();
+    let (first, head) = whole_history(provider.as_ref());
     let state = ctx.state();
-    let args = [lit("main.t"), lit(0i64), lit(head)];
+    let args = [lit("main.t"), lit(first), lit(head)];
     let table = ctx
         .table_function("ducklake_table_changes")
         .unwrap()
@@ -275,9 +283,9 @@ async fn delete_positions_are_charged_to_the_pool() {
         let dir = &dir;
         async move {
             let (ctx, _, provider) = session(dir, Some(pool)).await;
-            let head = provider.get_current_snapshot().unwrap();
+            let (first, head) = whole_history(provider.as_ref());
             ctx.sql(&format!(
-                "SELECT count(*) FROM ducklake_table_deletions('main.t', 0, {head})"
+                "SELECT count(*) FROM ducklake_table_deletions('main.t', {first}, {head})"
             ))
             .await?
             .collect()
@@ -311,11 +319,11 @@ fn a_whole_file_deletion_holds_no_position_set() {
     rt.block_on(seed(&dir, 1, 200_000));
     rt.block_on(sql(&dir, "DELETE FROM lake.main.t"));
     let (ctx, _, provider) = rt.block_on(session(&dir, Some(64 << 10)));
-    let head = provider.get_current_snapshot().unwrap();
+    let (first, head) = whole_history(provider.as_ref());
     let (batches, measured) = measure(|| {
         rt.block_on(async {
             ctx.sql(&format!(
-                "SELECT count(*) FROM ducklake_table_deletions('main.t', 0, {head})"
+                "SELECT count(*) FROM ducklake_table_deletions('main.t', {first}, {head})"
             ))
             .await?
             .collect()
@@ -402,10 +410,10 @@ async fn feed_count(
     pool_bytes: usize,
 ) -> Result<i64, DataFusionError> {
     let (ctx, _, provider) = session_inlining(dir, Some(pool_bytes), 1000).await;
-    let head = provider.get_current_snapshot().unwrap();
+    let (first, head) = whole_history(provider.as_ref());
     let batches = ctx
         .sql(&format!(
-            "SELECT count(*) FROM {function}('main.t', 0, {head})"
+            "SELECT count(*) FROM {function}('main.t', {first}, {head})"
         ))
         .await?
         .collect()

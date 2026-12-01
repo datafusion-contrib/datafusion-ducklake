@@ -179,31 +179,32 @@ pub enum WriteMode {
 /// Every value arrives as text and is cast as official casts the literal:
 ///
 /// - `sort_on_insert`, `auto_compact`, `per_thread_output`,
-///   `write_deletion_vectors`: cast to `BOOLEAN` (`'T'`, `'yes'`, `'1'` are
-///   true), stored as `true` or `false`.
-/// - `hive_file_pattern`, `require_commit_message` (read by official with
-///   `Value::GetValue<bool>()`): cast to `TINYINT`, stored as `true` when not
-///   zero (`'2'` and `'0.5'` are true, `'0.4'` is false; `'true'` and `'128'`
-///   fail to cast).
+///   `write_deletion_vectors`, `hive_file_pattern`, `require_commit_message`:
+///   cast to `BOOLEAN` (`'T'`, `'yes'`, `'1'` are true; `'2'` fails), stored as
+///   `true` or `false`.
 /// - `parquet_compression`: checked against official's codecs, lowercased.
 /// - `parquet_version`: stored as `V1` or `V2`.
-/// - `parquet_compression_level`, `parquet_row_group_size`,
-///   `data_inlining_row_limit`: cast to `UBIGINT` (`'1.5'` is `2`; a negative
-///   value fails). `parquet_row_group_size` also refuses `0`.
+/// - `parquet_compression_level`: cast to `BIGINT` (`'1.5'` is `2`), checked
+///   against the ZSTD range `[-131072, 22]`.
+/// - `parquet_row_group_size`, `data_inlining_row_limit`: cast to `UBIGINT`
+///   (`'1.5'` is `2`; a negative value fails). `parquet_row_group_size` also
+///   refuses `0`.
 /// - `target_file_size`, `parquet_row_group_size_bytes`: parsed as DuckDB
 ///   memory limits (`'512MB'`; a bare number has no unit and fails), stored in
-///   bytes. `parquet_row_group_size_bytes` also refuses `0`.
-/// - `rewrite_delete_threshold`: cast to `DOUBLE`, checked to lie in `[0, 1]`,
-///   stored as C++'s `std::to_string` prints it (`0.500000`).
+///   bytes. `parquet_row_group_size_bytes` also refuses `0` and an unlimited
+///   size (`'-1'`, `'none'`).
+/// - `rewrite_delete_threshold`: cast to `DOUBLE`, checked to lie in `[0, 1]`
+///   (a NaN does not), stored as C++'s `std::to_string` prints it
+///   (`0.500000`).
 /// - `delete_older_than`, `expire_older_than`: checked to be empty or an
-///   interval.
+///   interval that does not reach back before the year 1.
 ///
 /// A key official does not know is refused, as official refuses it
 /// (`Unsupported option <key>`).
 pub(crate) fn normalize_setting_value(key: &str, value: &str) -> Result<String> {
     use crate::duckdb_cast::{
-        double_to_std_string, parse_memory_limit, varchar_to_boolean, varchar_to_double,
-        varchar_to_ubigint,
+        double_to_std_string, parse_memory_limit, varchar_to_bigint, varchar_to_boolean,
+        varchar_to_double, varchar_to_ubigint,
     };
     let invalid = |message: String| DuckLakeError::InvalidConfig(message);
     let ubigint = || {
@@ -235,7 +236,20 @@ pub(crate) fn normalize_setting_value(key: &str, value: &str) -> Result<String> 
                 ));
             },
         },
-        "parquet_compression_level" | "data_inlining_row_limit" => ubigint()?.to_string(),
+        "parquet_compression_level" => {
+            let level = varchar_to_bigint(value).ok_or_else(|| {
+                invalid(format!(
+                    "Failed to cast value: Could not convert string '{value}' to INT64"
+                ))
+            })?;
+            if !(-131_072..=22).contains(&level) {
+                return Err(invalid(
+                    "Compression level must be between -131072 and 22".to_string(),
+                ));
+            }
+            level.to_string()
+        },
+        "data_inlining_row_limit" => ubigint()?.to_string(),
         "parquet_row_group_size" => match ubigint()? {
             0 => {
                 return Err(DuckLakeError::Unsupported(
@@ -250,45 +264,50 @@ pub(crate) fn normalize_setting_value(key: &str, value: &str) -> Result<String> 
                     "Row group size bytes cannot be 0".to_string(),
                 ));
             },
+            u64::MAX => {
+                return Err(invalid(format!(
+                    "Row group size bytes must be a finite size, not \"{value}\""
+                )));
+            },
             size => size.to_string(),
         },
         "target_file_size" => memory_limit()?.to_string(),
         "rewrite_delete_threshold" => {
             let threshold = varchar_to_double(value)
                 .ok_or_else(|| invalid(format!("Could not convert string '{value}' to DOUBLE")))?;
-            // `threshold < 0 || threshold > 1`, which a NaN passes, as in official.
-            #[allow(clippy::manual_range_contains)]
-            let out_of_range = threshold < 0.0 || threshold > 1.0;
-            if out_of_range {
+            if !(0.0..=1.0).contains(&threshold) {
                 return Err(invalid(
                     "The rewrite_delete_threshold must be between 0 and 1".to_string(),
                 ));
             }
             double_to_std_string(threshold)
         },
-        "require_commit_message" | "hive_file_pattern" => {
-            match crate::duckdb_cast::varchar_to_tinyint(value) {
-                Some(value) => (value != 0).to_string(),
-                None => {
-                    return Err(invalid(format!(
-                        "Could not convert string '{value}' to INT8"
-                    )));
-                },
-            }
-        },
-        "auto_compact" | "per_thread_output" | "write_deletion_vectors" | "sort_on_insert" => {
-            match varchar_to_boolean(value) {
-                Some(on) => on.to_string(),
-                None => {
-                    return Err(invalid(format!(
-                        "Failed to cast value: Could not convert string '{value}' to BOOL"
-                    )));
-                },
-            }
+        "require_commit_message"
+        | "hive_file_pattern"
+        | "auto_compact"
+        | "per_thread_output"
+        | "write_deletion_vectors"
+        | "sort_on_insert" => match varchar_to_boolean(value) {
+            Some(on) => on.to_string(),
+            None => {
+                return Err(invalid(format!(
+                    "Failed to cast value: Could not convert string '{value}' to BOOL"
+                )));
+            },
         },
         "delete_older_than" | "expire_older_than" => {
-            if !value.is_empty() && crate::maintenance::parse_duckdb_interval(value).is_none() {
-                return Err(invalid(format!("{key} is not a valid interval value.")));
+            if !value.is_empty() {
+                use chrono::Datelike;
+                if crate::maintenance::parse_duckdb_interval(value).is_none() {
+                    return Err(invalid(format!("{key} is not a valid interval value.")));
+                }
+                let cutoff = crate::maintenance::interval_before(value, chrono::Utc::now())
+                    .map_err(|_| invalid("Date and time not in timestamp range".to_string()))?;
+                if cutoff.year() < 1 {
+                    return Err(invalid(format!(
+                        "The {key} option '{value}' reaches back before the year 1"
+                    )));
+                }
             }
             value.to_string()
         },
@@ -298,6 +317,19 @@ pub(crate) fn normalize_setting_value(key: &str, value: &str) -> Result<String> 
             )));
         },
     })
+}
+
+/// [`normalize_setting_value`] for an option set on one schema or table.
+/// `expire_older_than` and `delete_older_than` are catalog-wide only, as
+/// official's `ducklake_set_option` refuses them at a narrower scope.
+pub(crate) fn normalize_scoped_setting_value(key: &str, value: &str) -> Result<String> {
+    let key = key.to_ascii_lowercase();
+    if matches!(key.as_str(), "expire_older_than" | "delete_older_than") {
+        return Err(DuckLakeError::InvalidConfig(format!(
+            "The '{key}' option can only be set globally, not for a specific schema or table"
+        )));
+    }
+    normalize_setting_value(&key, value)
 }
 
 /// The `ducklake_metadata` counters releases before 0.10 took partition and
@@ -519,6 +551,393 @@ pub(crate) fn effective_inlining_limit_of(
     effective_inlining_limit(rows, schema_id.unwrap_or(-1), table_id.unwrap_or(-1))
 }
 
+/// The columns DuckLake 1.1 adds to the tables of a 1.0 catalog, as
+/// `(table, column, is a boolean)`, in the order official's migration adds
+/// them. Each goes last in its table, so the tables match the ones official
+/// creates.
+pub(crate) const FORMAT_1_1_COLUMNS: [(&str, &str, bool); 7] = [
+    ("ducklake_data_file", "row_group_count", false),
+    ("ducklake_delete_file", "row_group_count", false),
+    ("ducklake_file_column_stats", "min_is_exact", true),
+    ("ducklake_file_column_stats", "max_is_exact", true),
+    ("ducklake_table_column_stats", "min_is_exact", true),
+    ("ducklake_table_column_stats", "max_is_exact", true),
+    ("ducklake_schema", "parent_schema_id", false),
+];
+
+/// The DuckLake 1.0 names of an inlined data table's system columns and their
+/// DuckLake 1.1 names, in table order.
+pub(crate) const FORMAT_1_1_SYSTEM_COLUMN_RENAMES: [(&str, &str); 3] = {
+    let from = crate::metadata_provider::InlinedSystemColumns::UNPREFIXED;
+    let to = crate::metadata_provider::InlinedSystemColumns::PREFIXED;
+    [
+        (from.row_id, to.row_id),
+        (from.begin_snapshot, to.begin_snapshot),
+        (from.end_snapshot, to.end_snapshot),
+    ]
+};
+
+/// The inlined data tables of a catalog with the name of the table each
+/// holds rows of, for the errors of [`inlined_system_column_renames`].
+pub(crate) const SQL_INLINED_TABLES_WITH_USER_TABLE: &str = "
+SELECT idt.table_name, COALESCE(tbl.table_name, idt.table_name)
+FROM ducklake_inlined_data_tables idt
+LEFT JOIN ducklake_table tbl ON idt.table_id = tbl.table_id AND tbl.end_snapshot IS NULL";
+
+/// The system columns of inlined data table `table` (holding rows of
+/// `user_table`) still to rename, of `renames` as `(from, to)`: `columns` are
+/// its columns in order, the system columns first. A table whose leading
+/// columns are neither layout, or whose data columns already use a new name,
+/// is refused, as official's `MigrateInlinedColumnNames` refuses it.
+pub(crate) fn inlined_system_column_renames(
+    table: &str,
+    user_table: &str,
+    columns: &[String],
+    renames: &[(&'static str, &'static str); 3],
+) -> Result<Vec<(&'static str, &'static str)>> {
+    let unexpected = || {
+        crate::DuckLakeError::InvalidConfig(format!(
+            "Failed to rename inlined-data metadata columns of {table} while migrating to \
+             v1.1: the table has an unexpected column layout"
+        ))
+    };
+    if columns.len() < renames.len() {
+        return Err(unexpected());
+    }
+    let mut pending = Vec::new();
+    for (stored, (from, to)) in columns.iter().zip(renames) {
+        if stored.eq_ignore_ascii_case(to) {
+            continue;
+        }
+        if !stored.eq_ignore_ascii_case(from) {
+            return Err(unexpected());
+        }
+        if columns[renames.len()..]
+            .iter()
+            .any(|column| column.eq_ignore_ascii_case(to))
+        {
+            return Err(crate::DuckLakeError::InvalidConfig(format!(
+                "Failed to rename inlined-data metadata columns while migrating to v1.1: table \
+                 {user_table} has a column {to} colliding with the renamed metadata column. \
+                 Rename the column and flush the table's inlined data before migrating"
+            )));
+        }
+        pending.push((*from, *to));
+    }
+    Ok(pending)
+}
+
+/// The live tables that have an inlined data table, by id.
+pub(crate) const SQL_LIVE_TABLES_WITH_INLINED_DATA: &str = "
+SELECT DISTINCT idt.table_id FROM ducklake_inlined_data_tables idt
+JOIN ducklake_table tbl ON tbl.table_id = idt.table_id AND tbl.end_snapshot IS NULL
+ORDER BY idt.table_id";
+
+/// Whether `tables`, the inlined data tables of a table that hold rows, hold
+/// every row the table was ever written: the table has no column statistics,
+/// and one inlined data table holds as many rows as the table has given row
+/// ids (`next_row_id`). The statistics of those rows are then the table's, as
+/// a first write of them records them.
+pub(crate) fn inlined_rows_are_whole_table(
+    stored: &crate::stats_encode::StoredTableStats,
+    next_row_id: Option<i64>,
+    tables: &[crate::metadata_provider::DuckLakeInlinedFlushData],
+) -> bool {
+    let [table] = tables else {
+        return false;
+    };
+    let row_ids: std::collections::BTreeSet<i64> = table.rows.row_ids.iter().copied().collect();
+    stored.columns.is_empty()
+        && i64::try_from(row_ids.len()).is_ok_and(|rows| Some(rows) == next_row_id)
+}
+
+/// What merging the rows of one inlined data table into its table's
+/// statistics takes, for a catalog whose statistics a release before layout
+/// version 3 gathered from data files alone: the fields the inlined data
+/// table holds, each with its field id and DuckLake type, and the statistics
+/// an inlined write of the rows records
+/// ([`crate::stats_encode::inlined_column_stats`]), ended rows included, as
+/// official's roll-up keeps the rows a delete ended.
+///
+/// A field the table has a statistics row for and the inlined data table does
+/// not hold was added after these rows were written. They read its default
+/// there, which the stored row does not cover, so the field merges as
+/// [`crate::stats_encode::ColumnStats::unknown`]: no bounds and no NULL flag,
+/// which official reads as unknown.
+pub(crate) fn unrecorded_inlined_stats(
+    stored: &crate::stats_encode::StoredTableStats,
+    data: &crate::metadata_provider::DuckLakeInlinedFlushData,
+) -> Result<(Vec<(i64, String)>, crate::stats_encode::NewColumnStats)> {
+    let batch = &data.rows.batch;
+    // The names are placeholders: statistics are keyed by field id.
+    let columns = batch
+        .schema()
+        .fields()
+        .iter()
+        .enumerate()
+        .map(|(index, field)| {
+            ColumnDef::from_arrow(format!("c{index}"), field.data_type(), field.is_nullable())
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let mut field_ids = Vec::new();
+    for column in &data.columns {
+        field_ids.push(column.column_id);
+        field_ids.extend_from_slice(&column.nested_column_ids);
+    }
+    let fields = catalog_fields(&columns, &field_ids)?;
+    let inlined =
+        crate::stats_encode::inlined_column_stats(std::slice::from_ref(batch), &fields, |_| None)?;
+    let mut new = crate::stats_encode::new_inlined_column_stats(&inlined);
+    for column in &stored.columns {
+        if stored.initialized && !fields.iter().any(|(id, _)| *id == column.column_id) {
+            new.push((
+                column.column_id,
+                crate::stats_encode::ColumnStats::unknown(),
+            ));
+        }
+    }
+    Ok((fields, new))
+}
+
+/// Make every column statistic of table `?` unknown: no bounds and no NULL or
+/// NaN flag, which official reads as unknown and prunes nothing with. For a
+/// table whose inlined rows `migrate` cannot merge into its statistics.
+pub(crate) const SQL_FORGET_TABLE_COLUMN_STATS: &str = "
+UPDATE ducklake_table_column_stats
+SET contains_null = NULL, contains_nan = NULL, min_value = NULL, max_value = NULL
+WHERE table_id = ?";
+
+/// Report that `migrate` could not merge the inlined rows of table
+/// `table_id` into its statistics (`error`), and made them unknown instead.
+pub(crate) fn log_unmerged_inlined_stats(
+    backend: &'static str,
+    table_id: i64,
+    error: &DuckLakeError,
+) {
+    tracing::warn!(
+        backend,
+        migration = "migrate",
+        table_id,
+        %error,
+        "the inlined rows of a table could not be merged into its column statistics; \
+         its column statistics are now unknown, so no reader prunes with them"
+    );
+}
+
+/// The catalog columns that hold an instant: `(table, column)`. Official
+/// declares both `TIMESTAMPTZ`.
+pub(crate) const CATALOG_TIME_COLUMNS: [(&str, &str); 2] = [
+    ("ducklake_snapshot", "snapshot_time"),
+    ("ducklake_files_scheduled_for_deletion", "schedule_start"),
+];
+
+/// Official's `MigrateInlinedSchemaVersions` over `$commits`, the snapshots
+/// each with the one committed before it (`previous_snapshot_id`,
+/// `previous_schema_version`), for the inlined data tables `$tables` admits to
+/// a commit.
+macro_rules! format_1_1_inlined_schema_versions_sql {
+    ($commits:literal, $tables:literal) => {
+        concat!(
+            "
+INSERT INTO ducklake_schema_versions (begin_snapshot, schema_version, table_id)
+SELECT DISTINCT commits.snapshot_id, idt.schema_version, idt.table_id
+FROM (",
+            $commits,
+            ") commits
+JOIN ducklake_inlined_data_tables idt
+    ON idt.schema_version > commits.previous_schema_version
+   AND idt.schema_version <= commits.schema_version",
+            $tables,
+            "
+WHERE commits.previous_snapshot_id = commits.snapshot_id - 1
+AND commits.previous_schema_version < commits.schema_version
+AND NOT EXISTS (
+    SELECT 1 FROM ducklake_schema_versions sv
+    WHERE sv.table_id = idt.table_id AND sv.schema_version = idt.schema_version
+) AND (
+    SELECT COUNT(*) FROM ducklake_schema_versions sv
+    WHERE sv.table_id = idt.table_id AND sv.begin_snapshot <= commits.snapshot_id
+) > 1"
+        )
+    };
+}
+
+/// Official's `MigrateInlinedSchemaVersions`: record the schema version of
+/// each inlined data table whose commit is still known, which a release before
+/// DuckLake 1.1 did not record.
+pub(crate) const SQL_FORMAT_1_1_INLINED_SCHEMA_VERSIONS: &str = format_1_1_inlined_schema_versions_sql!(
+    "
+    SELECT snapshot_id, schema_version,
+        LAG(snapshot_id) OVER (ORDER BY snapshot_id ASC) AS previous_snapshot_id,
+        LAG(schema_version) OVER (ORDER BY snapshot_id ASC) AS previous_schema_version
+    FROM ducklake_snapshot
+",
+    ""
+);
+
+/// [`SQL_FORMAT_1_1_INLINED_SCHEMA_VERSIONS`] for a PostgreSQL multicatalog
+/// store, whose catalogs commit in their own orders and count their own
+/// schema versions while sharing `ducklake_snapshot`: a snapshot is compared
+/// with the one its own catalog committed before it, and gives a schema
+/// version only to the inlined data tables of that catalog's tables. A commit
+/// is still known where its catalog also holds the snapshot one id below.
+#[cfg_attr(not(feature = "write-postgres"), allow(dead_code))]
+pub(crate) const SQL_FORMAT_1_1_INLINED_SCHEMA_VERSIONS_MULTICATALOG: &str = format_1_1_inlined_schema_versions_sql!(
+    "
+    SELECT snapshot.snapshot_id, snapshot.schema_version, map.catalog_id,
+        LAG(snapshot.snapshot_id) OVER catalog_commits AS previous_snapshot_id,
+        LAG(snapshot.schema_version) OVER catalog_commits AS previous_schema_version
+    FROM ducklake_snapshot snapshot
+    JOIN ducklake_catalog_snapshot_map map ON map.snapshot_id = snapshot.snapshot_id
+    WINDOW catalog_commits AS (PARTITION BY map.catalog_id ORDER BY snapshot.snapshot_id ASC)
+",
+    "
+   AND EXISTS (
+       SELECT 1 FROM ducklake_table tbl
+       JOIN ducklake_catalog_schema_map owner ON owner.schema_id = tbl.schema_id
+       WHERE tbl.table_id = idt.table_id AND owner.catalog_id = commits.catalog_id
+   )"
+);
+
+/// Official's `MigrateRenamedFieldDefaults`: give a renamed struct field the
+/// defaults its row before the rename had, which a release before DuckLake 1.1
+/// dropped. PostgreSQL, SQLite and DuckDB syntax.
+pub(crate) const SQL_FORMAT_1_1_RENAMED_FIELD_DEFAULTS: &str = "
+UPDATE ducklake_column AS renamed
+SET initial_default = original.initial_default, default_value = original.default_value,
+    default_value_type = original.default_value_type,
+    default_value_dialect = original.default_value_dialect
+FROM ducklake_column AS original
+WHERE renamed.parent_column IS NOT NULL AND renamed.initial_default IS NULL
+AND original.table_id = renamed.table_id AND original.column_id = renamed.column_id
+AND original.initial_default IS NOT NULL AND original.begin_snapshot < renamed.begin_snapshot
+AND NOT EXISTS (
+    SELECT 1 FROM ducklake_column later
+    WHERE later.table_id = original.table_id AND later.column_id = original.column_id
+    AND later.initial_default IS NOT NULL AND later.begin_snapshot > original.begin_snapshot
+    AND later.begin_snapshot < renamed.begin_snapshot
+)";
+
+/// The file bounds of `float64` columns official's `MigrateRetypedBounds`
+/// may clear, as `(data_file_id, column_id, min_value, max_value)`: the column
+/// had another type, or the file was added with a name mapping.
+pub(crate) const SQL_FORMAT_1_1_FLOAT_BOUND_CANDIDATES: &str = "
+SELECT stats.data_file_id, stats.column_id, stats.min_value, stats.max_value
+FROM ducklake_file_column_stats stats
+WHERE (stats.min_value IS NOT NULL OR stats.max_value IS NOT NULL)
+AND EXISTS (SELECT 1 FROM ducklake_column col WHERE col.table_id = stats.table_id
+            AND col.column_id = stats.column_id AND col.column_type = 'float64')
+AND (EXISTS (SELECT 1 FROM ducklake_column col WHERE col.table_id = stats.table_id
+             AND col.column_id = stats.column_id AND col.column_type <> 'float64')
+     OR EXISTS (SELECT 1 FROM ducklake_data_file added
+                WHERE added.data_file_id = stats.data_file_id AND added.mapping_id IS NOT NULL))";
+
+/// The file bounds of timestamp columns official's `MigrateRetypedBounds` may
+/// clear, as `(data_file_id, column_id, min_value, max_value, digits)`: the
+/// file was added with a name mapping. `digits` are the fractional digits the
+/// coarsest type the column had keeps, as one character: a number literal is
+/// `INT4` on PostgreSQL and `BIGINT` on MySQL, and text is text on both.
+pub(crate) const SQL_FORMAT_1_1_TIMESTAMP_BOUND_CANDIDATES: &str = "
+SELECT stats.data_file_id, stats.column_id, stats.min_value, stats.max_value,
+       (SELECT MIN(CASE col.column_type WHEN 'timestamp_s' THEN '0' WHEN 'timestamp_ms' THEN '3'
+                   ELSE '6' END)
+        FROM ducklake_column col
+        WHERE col.table_id = stats.table_id AND col.column_id = stats.column_id
+        AND col.column_type IN ('timestamp', 'timestamp_ms', 'timestamp_s'))
+FROM ducklake_file_column_stats stats
+WHERE (stats.min_value IS NOT NULL OR stats.max_value IS NOT NULL)
+AND EXISTS (SELECT 1 FROM ducklake_column col WHERE col.table_id = stats.table_id
+            AND col.column_id = stats.column_id
+            AND col.column_type IN ('timestamp', 'timestamp_ms', 'timestamp_s'))
+AND EXISTS (SELECT 1 FROM ducklake_data_file added
+            WHERE added.data_file_id = stats.data_file_id AND added.mapping_id IS NOT NULL)";
+
+/// The rest of official's `MigrateRetypedBounds`, which needs no value read:
+/// the bounds of `timestamptz` columns in files added with a name mapping, and
+/// the table bounds merged from any of the files above.
+pub(crate) const SQL_FORMAT_1_1_CLEAR_MERGED_BOUNDS: [&str; 2] = [
+    "UPDATE ducklake_file_column_stats SET min_value = NULL, max_value = NULL
+     WHERE (min_value IS NOT NULL OR max_value IS NOT NULL)
+     AND EXISTS (SELECT 1 FROM ducklake_column col
+                 WHERE col.table_id = ducklake_file_column_stats.table_id
+                 AND col.column_id = ducklake_file_column_stats.column_id
+                 AND col.column_type = 'timestamptz')
+     AND EXISTS (SELECT 1 FROM ducklake_data_file added
+                 WHERE added.data_file_id = ducklake_file_column_stats.data_file_id
+                 AND added.mapping_id IS NOT NULL)",
+    "UPDATE ducklake_table_column_stats SET min_value = NULL, max_value = NULL
+     WHERE (min_value IS NOT NULL OR max_value IS NOT NULL)
+     AND ((EXISTS (SELECT 1 FROM ducklake_column col
+                   WHERE col.table_id = ducklake_table_column_stats.table_id
+                   AND col.column_id = ducklake_table_column_stats.column_id
+                   AND col.column_type = 'float64')
+           AND (EXISTS (SELECT 1 FROM ducklake_column col
+                        WHERE col.table_id = ducklake_table_column_stats.table_id
+                        AND col.column_id = ducklake_table_column_stats.column_id
+                        AND col.column_type <> 'float64')
+                OR EXISTS (SELECT 1 FROM ducklake_data_file added
+                           WHERE added.table_id = ducklake_table_column_stats.table_id
+                           AND added.mapping_id IS NOT NULL)))
+          OR (EXISTS (SELECT 1 FROM ducklake_column col
+                      WHERE col.table_id = ducklake_table_column_stats.table_id
+                      AND col.column_id = ducklake_table_column_stats.column_id
+                      AND col.column_type IN ('timestamp', 'timestamp_ms', 'timestamp_s',
+                                              'timestamptz'))
+              AND EXISTS (SELECT 1 FROM ducklake_data_file added
+                          WHERE added.table_id = ducklake_table_column_stats.table_id
+                          AND added.mapping_id IS NOT NULL)))",
+];
+
+/// One row of [`SQL_FORMAT_1_1_FLOAT_BOUND_CANDIDATES`].
+pub(crate) type FloatBoundCandidate = (i64, i64, Option<String>, Option<String>);
+
+/// One row of [`SQL_FORMAT_1_1_TIMESTAMP_BOUND_CANDIDATES`].
+pub(crate) type TimestampBoundCandidate =
+    (i64, i64, Option<String>, Option<String>, Option<String>);
+
+/// The statements that clear the candidate file bounds official's
+/// `MigrateRetypedBounds` clears: a float bound that reads differently as a
+/// double, and a timestamp bound finer than its column keeps.
+pub(crate) fn format_1_1_stale_bound_updates(
+    floats: &[FloatBoundCandidate],
+    timestamps: &[TimestampBoundCandidate],
+) -> Vec<String> {
+    let clear = |file: i64, column: i64, min: bool, max: bool| {
+        let set = match (min, max) {
+            (true, true) => "min_value = NULL, max_value = NULL",
+            (true, false) => "min_value = NULL",
+            (false, true) => "max_value = NULL",
+            (false, false) => return None,
+        };
+        Some(format!(
+            "UPDATE ducklake_file_column_stats SET {set} \
+             WHERE data_file_id = {file} AND column_id = {column}"
+        ))
+    };
+    let stale_float = |bound: &Option<String>| {
+        bound
+            .as_deref()
+            .is_some_and(crate::stats_encode::float_bound_reads_differently_as_double)
+    };
+    let mut updates = Vec::new();
+    for (file, column, min, max) in floats {
+        updates.extend(clear(*file, *column, stale_float(min), stale_float(max)));
+    }
+    for (file, column, min, max, digits) in timestamps {
+        let digits = digits
+            .as_deref()
+            .and_then(|digits| digits.parse::<usize>().ok())
+            .unwrap_or(6);
+        let finer = |bound: &Option<String>| {
+            bound
+                .as_deref()
+                .is_some_and(|bound| crate::stats_encode::timestamp_bound_is_finer(bound, digits))
+        };
+        updates.extend(clear(*file, *column, finer(min), finer(max)));
+    }
+    updates
+}
+
 /// The columns an inlined data table of a table with `columns` (its live
 /// top-level columns) holds, as `(name, Arrow type, DuckLake type)`; `None`
 /// when official's
@@ -564,6 +983,262 @@ pub(crate) fn inlinable_columns(
     Ok(Some(out))
 }
 
+/// The `(table, column)` pairs of a catalog's own tables, the inlined data and
+/// inlined delete tables left out, for reporting what a migration changed.
+pub(crate) type CatalogShape = std::collections::BTreeSet<(String, String)>;
+
+/// Whether `table` belongs in a [`CatalogShape`]: a catalog table, and none
+/// that holds a user table's rows under the user's column names.
+pub(crate) fn in_catalog_shape(table: &str) -> bool {
+    table.starts_with("ducklake_") && !table.starts_with("ducklake_inlined_")
+}
+
+/// Report that `migration` (`migrate` or `migrate_to_ducklake_format`) of a
+/// `backend` catalog starts, from the catalog state `from`.
+pub(crate) fn log_migration_start(
+    backend: &'static str,
+    migration: &'static str,
+    from: &crate::catalog_version::CatalogState,
+) {
+    tracing::info!(backend, migration, from = ?from, "DuckLake catalog migration started");
+}
+
+/// Report that `migration` found nothing to do in a catalog in state `state`.
+pub(crate) fn log_migration_not_needed(
+    backend: &'static str,
+    migration: &'static str,
+    state: &crate::catalog_version::CatalogState,
+) {
+    tracing::info!(
+        backend,
+        migration,
+        state = ?state,
+        "DuckLake catalog migration not needed; nothing was changed"
+    );
+}
+
+/// Report a step of `migration` that changed `changed` things of kind `unit`
+/// (`tables`, `columns`, `rows`). A step that changed nothing is not reported.
+pub(crate) fn log_migration_step(
+    backend: &'static str,
+    migration: &'static str,
+    step: &'static str,
+    changed: u64,
+    unit: &'static str,
+) {
+    if changed > 0 {
+        tracing::info!(
+            backend,
+            migration,
+            step,
+            changed,
+            unit,
+            "DuckLake catalog migration step applied"
+        );
+    }
+}
+
+/// The snapshots whose `next_catalog_id` or `next_file_id` is unset, which a
+/// release before the id watermarks wrote, oldest first.
+#[cfg_attr(
+    not(any(feature = "write-sqlite", feature = "write-mysql", feature = "write-postgres")),
+    allow(dead_code)
+)]
+pub(crate) const SQL_SNAPSHOTS_WITHOUT_WATERMARKS: &str = "
+SELECT snapshot_id FROM ducklake_snapshot
+WHERE next_catalog_id IS NULL OR next_file_id IS NULL
+ORDER BY snapshot_id";
+
+/// The newest snapshot's `next_catalog_id` and `next_file_id`.
+#[cfg_attr(
+    not(any(feature = "write-sqlite", feature = "write-mysql", feature = "write-postgres")),
+    allow(dead_code)
+)]
+pub(crate) const SQL_HEAD_WATERMARKS: &str = "
+SELECT next_catalog_id, next_file_id FROM ducklake_snapshot
+ORDER BY snapshot_id DESC LIMIT 1";
+
+/// `(snapshot, lowest id, highest id)` of the schema, table, view, partition,
+/// sort and macro ids, which official allocates from `next_catalog_id`, by
+/// the snapshot that created them: the first `begin_snapshot` of an id's rows.
+#[cfg_attr(
+    not(any(feature = "write-sqlite", feature = "write-mysql", feature = "write-postgres")),
+    allow(dead_code)
+)]
+pub(crate) const SQL_CATALOG_IDS_BY_SNAPSHOT: &str = "
+SELECT created, MIN(id), MAX(id) FROM (
+    SELECT kind, id, MIN(begin_snapshot) AS created FROM (
+        SELECT 'schema' AS kind, schema_id AS id, begin_snapshot FROM ducklake_schema
+        UNION ALL SELECT 'table', table_id, begin_snapshot FROM ducklake_table
+        UNION ALL SELECT 'view', view_id, begin_snapshot FROM ducklake_view
+        UNION ALL SELECT 'partition', partition_id, begin_snapshot FROM ducklake_partition_info
+        UNION ALL SELECT 'sort', sort_id, begin_snapshot FROM ducklake_sort_info
+        UNION ALL SELECT 'macro', macro_id, begin_snapshot FROM ducklake_macro
+    ) AS ids
+    WHERE id IS NOT NULL AND begin_snapshot IS NOT NULL
+    GROUP BY kind, id
+) AS created_ids
+GROUP BY created";
+
+/// `(snapshot, lowest id, highest id)` of the data and delete file ids,
+/// which official allocates from `next_file_id`, by the snapshot that added
+/// the file.
+#[cfg_attr(
+    not(any(feature = "write-sqlite", feature = "write-mysql", feature = "write-postgres")),
+    allow(dead_code)
+)]
+pub(crate) const SQL_FILE_IDS_BY_SNAPSHOT: &str = "
+SELECT begin_snapshot, MIN(id), MAX(id) FROM (
+    SELECT data_file_id AS id, begin_snapshot FROM ducklake_data_file
+    UNION ALL SELECT delete_file_id, begin_snapshot FROM ducklake_delete_file
+) AS files
+WHERE id IS NOT NULL AND begin_snapshot IS NOT NULL
+GROUP BY begin_snapshot";
+
+/// The id watermark of each of `snapshots` (ascending) for one id counter:
+/// `created` holds `(snapshot, lowest id, highest id)` of the ids each
+/// snapshot allocated from it, and `head` is the newest snapshot's watermark.
+///
+/// Official records at each snapshot the counter after that snapshot's
+/// commit: one past the last id it allocated, which is the next id a later
+/// commit takes. The value here is the larger of one past the highest id
+/// created at or before the snapshot, and the lowest id created after it
+/// (`head` when there is none). With ids allocated in commit order, as
+/// official allocates them, the second is official's value exactly while the
+/// next id's rows survive. When expiry has removed them it is the id of a
+/// later allocation, so the value is never lower than official's: official
+/// reads an earlier snapshot's watermarks only to tell whether name maps
+/// past it are loaded and to key cached table statistics, so a higher value
+/// loads more name maps and keeps the keys of snapshots whose files differ
+/// apart. It is never past `head`, which is past every id in use.
+#[cfg_attr(
+    not(any(feature = "write-sqlite", feature = "write-mysql", feature = "write-postgres")),
+    allow(dead_code)
+)]
+pub(crate) fn snapshot_watermarks(
+    snapshots: &[i64],
+    created: &[(i64, i64, i64)],
+    head: i64,
+) -> Vec<i64> {
+    let mut created = created.to_vec();
+    created.sort_unstable();
+    let mut below = Vec::with_capacity(snapshots.len());
+    let mut highest = -1;
+    let mut next = 0;
+    for snapshot in snapshots {
+        while next < created.len() && created[next].0 <= *snapshot {
+            highest = highest.max(created[next].2);
+            next += 1;
+        }
+        below.push(highest + 1);
+    }
+    let mut values = vec![0; snapshots.len()];
+    let mut lowest = head;
+    let mut next = created.len();
+    for (at, snapshot) in snapshots.iter().enumerate().rev() {
+        while next > 0 && created[next - 1].0 > *snapshot {
+            lowest = lowest.min(created[next - 1].1);
+            next -= 1;
+        }
+        values[at] = below[at].max(lowest);
+    }
+    values
+}
+
+/// The statements that set the unset `next_catalog_id` and `next_file_id` of
+/// `snapshots` to `catalog` and `file`, the values of
+/// [`snapshot_watermarks`], in batches.
+#[cfg_attr(
+    not(any(feature = "write-sqlite", feature = "write-mysql", feature = "write-postgres")),
+    allow(dead_code)
+)]
+pub(crate) fn snapshot_watermark_updates(
+    snapshots: &[i64],
+    catalog: &[i64],
+    file: &[i64],
+) -> Vec<String> {
+    const BATCH: usize = 500;
+    let rows = snapshots
+        .iter()
+        .zip(catalog)
+        .zip(file)
+        .map(|((snapshot, catalog), file)| (*snapshot, *catalog, *file))
+        .collect::<Vec<_>>();
+    rows.chunks(BATCH)
+        .map(|batch| {
+            let case = |value: fn(&(i64, i64, i64)) -> i64| {
+                batch
+                    .iter()
+                    .map(|row| format!("WHEN {} THEN {}", row.0, value(row)))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            };
+            let ids = batch
+                .iter()
+                .map(|row| row.0.to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!(
+                "UPDATE ducklake_snapshot
+                 SET next_catalog_id = COALESCE(next_catalog_id, CASE snapshot_id {} END),
+                     next_file_id = COALESCE(next_file_id, CASE snapshot_id {} END)
+                 WHERE snapshot_id IN ({ids})",
+                case(|row| row.1),
+                case(|row| row.2),
+            )
+        })
+        .collect()
+}
+
+/// Report what `migration` did to the catalog's tables, from their shape
+/// `before` and `after` it, and that it finished.
+pub(crate) fn log_migration_finished(
+    backend: &'static str,
+    migration: &'static str,
+    before: &CatalogShape,
+    after: &CatalogShape,
+) {
+    let tables = |shape: &CatalogShape| {
+        shape
+            .iter()
+            .map(|(table, _)| table.clone())
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let (tables_before, tables_after) = (tables(before), tables(after));
+    let created = tables_after
+        .difference(&tables_before)
+        .cloned()
+        .collect::<Vec<_>>();
+    let dropped = tables_before
+        .difference(&tables_after)
+        .cloned()
+        .collect::<Vec<_>>();
+    let column = |(table, column): &(String, String)| format!("{table}.{column}");
+    let added = after
+        .difference(before)
+        .filter(|(table, _)| tables_before.contains(table))
+        .map(column)
+        .collect::<Vec<_>>();
+    let removed = before
+        .difference(after)
+        .filter(|(table, _)| tables_after.contains(table))
+        .map(column)
+        .collect::<Vec<_>>();
+    tracing::info!(
+        backend,
+        migration,
+        tables_created = created.len(),
+        tables_dropped = dropped.len(),
+        columns_added = added.len(),
+        columns_removed = removed.len(),
+        created = ?created,
+        dropped = ?dropped,
+        added = ?added,
+        removed = ?removed,
+        "DuckLake catalog migration finished"
+    );
+}
+
 /// The `changes_made` token official records for a compaction of `table_id`:
 /// `merge_adjacent` for `merge_adjacent_files`, whose sources are removed,
 /// `rewrite_delete` for `rewrite_data_files`, whose sources are retired.
@@ -575,8 +1250,10 @@ pub(crate) fn compaction_change(retirement: SourceRetirement, table_id: i64) -> 
 }
 
 /// The first top-level column of `proposed` that is new to the table (not one
-/// of `existing`) and named like an inlined data table's `system` column: a
-/// column official refuses to create or add while inlining is enabled.
+/// of `existing`) and has a name official refuses to create, add or rename to
+/// in a catalog of `system`'s format: any name starting with `_ducklake_` in
+/// DuckLake 1.1, an inlined data table's system column name in 1.0. Official
+/// checks no nested field name.
 pub(crate) fn new_reserved_column(
     existing: &[ExistingCatalogColumn],
     proposed: &[CatalogColumnDef],
@@ -590,8 +1267,105 @@ pub(crate) fn new_reserved_column(
                 old.parent_column.is_none() && old.name.eq_ignore_ascii_case(&column.name)
             })
         })
-        .find(|column| system.conflicts_with(&column.name))
+        .find(|column| system.reserves(&column.name))
         .map(|column| column.name.clone())
+}
+
+/// [`new_reserved_column`] for a table whose live top-level columns are named
+/// `live`, for a call that replaces the table's whole column generation.
+pub(crate) fn new_reserved_name(
+    live: &[String],
+    proposed: &[CatalogColumnDef],
+    system: crate::metadata_provider::InlinedSystemColumns,
+) -> Option<String> {
+    proposed
+        .iter()
+        .filter(|column| column.parent_index.is_none())
+        .filter(|column| {
+            !live
+                .iter()
+                .any(|old| old.eq_ignore_ascii_case(&column.name))
+        })
+        .find(|column| system.reserves(&column.name))
+        .map(|column| column.name.clone())
+}
+
+/// The statement that deletes the rows of the inlined data table `quoted_table`
+/// no snapshot can read: the ended ones whose `[begin, end)` holds no snapshot,
+/// as official's snapshot expiry deletes them.
+pub(crate) fn sql_delete_unreachable_inlined_rows(
+    quoted_table: &str,
+    system: &crate::metadata_provider::InlinedSystemColumns,
+) -> String {
+    format!(
+        "DELETE FROM {quoted_table}
+         WHERE {end} IS NOT NULL AND NOT EXISTS (
+             SELECT 1 FROM ducklake_snapshot
+             WHERE snapshot_id >= {quoted_table}.{begin}
+               AND snapshot_id < {quoted_table}.{end})",
+        begin = system.begin_snapshot,
+        end = system.end_snapshot,
+    )
+}
+
+/// A live schema nested in another, which only a DuckLake 1.1 catalog holds.
+pub(crate) const SQL_LIVE_NESTED_SCHEMA: &str = "SELECT schema_id FROM ducklake_schema
+     WHERE parent_schema_id IS NOT NULL AND end_snapshot IS NULL LIMIT 1";
+
+/// The error of a commit to a catalog that holds a nested schema. The writers
+/// find a schema by its name alone, which a nested schema shares with any
+/// other of that name.
+pub(crate) fn nested_schemas_unsupported() -> DuckLakeError {
+    DuckLakeError::Unsupported(
+        "this catalog holds a nested schema; this release reads nested schemas and does not \
+         write to a catalog that has one"
+            .to_string(),
+    )
+}
+
+/// The DuckLake 1.1 feature a column of catalog type `column_type` needs, as
+/// official's `CheckSupportedType` names it.
+fn format_1_1_feature(column_type: &str) -> Option<&'static str> {
+    match column_type.trim().to_ascii_lowercase().as_str() {
+        "timestamptz_ns" => Some("the TIMESTAMPTZ_NS type"),
+        // No writer path of this crate proposes a `null` column to a 1.0
+        // catalog: a column's type is derived from its Arrow type, and an
+        // Arrow `Null` column (also one `ColumnDef::new` makes from `null`)
+        // is stored as `varchar`. Only copied catalog rows keep their type,
+        // and the one copy that does not re-derive it, a fork, writes to the
+        // multicatalog layout, which is always DuckLake 1.1. The arm stays
+        // so that a path copying official's rows is refused as official
+        // refuses the type.
+        "null" => Some("the NULL type"),
+        _ => None,
+    }
+}
+
+/// Refuses a column of `proposed` that is new to the table (its id in
+/// `column_ids` is none of `existing`) and has a type DuckLake holds only from
+/// format 1.1 on, in a catalog whose format is older (`system` is the 1.0
+/// layout). Official refuses the same columns and keeps the ones a table has.
+pub(crate) fn require_format_holds_new_columns(
+    existing: &[ExistingCatalogColumn],
+    proposed: &[CatalogColumnDef],
+    column_ids: &[i64],
+    system: crate::metadata_provider::InlinedSystemColumns,
+) -> Result<()> {
+    if system == crate::metadata_provider::InlinedSystemColumns::PREFIXED {
+        return Ok(());
+    }
+    let feature = proposed
+        .iter()
+        .zip(column_ids)
+        .filter(|(_, id)| !existing.iter().any(|old| old.column_id == **id))
+        .find_map(|(column, _)| format_1_1_feature(&column.ducklake_type));
+    match feature {
+        Some(feature) => Err(DuckLakeError::InvalidConfig(format!(
+            "DuckLake 1.0 does not support {feature}; convert the catalog with \
+             migrate_to_ducklake_format"
+        ))),
+        None => Ok(()),
+    }
 }
 
 /// The error official's insert raises when a table's latest inlined data table
@@ -606,6 +1380,104 @@ pub(crate) fn inlined_table_shape_error(
         "table {physical} has {stored} columns but {supplied} values were supplied"
     ))
 }
+
+/// What a commit reads before it picks the inlined data table for the rows it
+/// writes to one table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct InlinedInsertState {
+    /// The table's registered inlined data table of the highest schema
+    /// version, with that version.
+    pub latest: Option<(String, i64)>,
+    /// The lowest and the highest schema version `ducklake_schema_versions`
+    /// records for the table, the commit's own rows included.
+    pub creation: Option<i64>,
+    pub last_change: Option<i64>,
+    /// Whether the commit recorded a schema version for any table.
+    pub schema_changes: bool,
+    /// The schema version of the commit's snapshot so far.
+    pub commit_schema_version: i64,
+    /// The highest schema version of the catalog's other snapshots.
+    pub previous_schema_version: i64,
+}
+
+/// The inlined data table a commit writes a table's rows to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum InlinedInsertTable {
+    /// The table's latest inlined data table.
+    Latest(String),
+    /// A new one registered under `schema_version`, in a commit whose snapshot
+    /// takes `snapshot_schema_version`.
+    New {
+        schema_version: i64,
+        snapshot_schema_version: i64,
+    },
+}
+
+/// Official's choice of the inlined data table for an insert
+/// (`WriteNewInlinedData`). The latest table takes the rows while no schema
+/// version was recorded for the table after its own
+/// (`IsCurrentInlinedDataTable`); a column default or a `NOT NULL` change
+/// records one without creating a table, as does any change made while the
+/// inlining limit is `0`. Otherwise the commit creates a table:
+///
+/// - registered under the table's last recorded schema version when that is
+///   not the one it was created with, or under the version it was created with
+///   when the commit records a schema version for another table;
+/// - else under a schema version the commit takes for it alone.
+///
+/// The commit's snapshot takes a schema version above the previous snapshot's
+/// in every case: one for each table of the last kind, and one for the rest
+/// unless the commit already has one.
+pub(crate) fn inlined_insert_table(state: &InlinedInsertState) -> InlinedInsertTable {
+    if let Some((name, schema_version)) = &state.latest
+        && state
+            .last_change
+            .is_none_or(|last_change| *schema_version >= last_change)
+    {
+        return InlinedInsertTable::Latest(name.clone());
+    }
+    let changed_since_creation = matches!(
+        (state.creation, state.last_change),
+        (Some(creation), Some(last_change)) if creation != last_change
+    );
+    let registered = if changed_since_creation {
+        state.last_change
+    } else if state.schema_changes {
+        state.creation
+    } else {
+        None
+    };
+    let has_new_schema_version =
+        state.schema_changes || state.commit_schema_version > state.previous_schema_version;
+    let snapshot_schema_version = if registered.is_none() || !has_new_schema_version {
+        state.commit_schema_version + 1
+    } else {
+        state.commit_schema_version
+    };
+    InlinedInsertTable::New {
+        schema_version: registered.unwrap_or(snapshot_schema_version),
+        snapshot_schema_version,
+    }
+}
+
+/// The columns of [`InlinedInsertState`] after `latest`: `creation`,
+/// `last_change`, the number of schema versions the commit recorded,
+/// `commit_schema_version` and `previous_schema_version`. Binds the table id,
+/// then the commit's snapshot id four times.
+pub(crate) const SQL_INLINED_INSERT_VERSIONS: &str = "SELECT
+       (SELECT MIN(schema_version) FROM ducklake_schema_versions
+        WHERE table_id = ? AND begin_snapshot <= ?),
+       (SELECT MAX(schema_version) FROM ducklake_schema_versions
+        WHERE table_id = ? AND begin_snapshot <= ?),
+       (SELECT COUNT(*) FROM ducklake_schema_versions WHERE begin_snapshot = ?),
+       (SELECT schema_version FROM ducklake_snapshot WHERE snapshot_id = ?),
+       (SELECT COALESCE(MAX(schema_version), 0) FROM ducklake_snapshot WHERE snapshot_id <> ?)";
+
+/// A table's registered inlined data table of the highest schema version, as
+/// official's `LatestInlinedTableQuery` picks it. Binds the table id.
+pub(crate) const SQL_LATEST_INLINED_TABLE: &str =
+    "SELECT table_name, schema_version FROM ducklake_inlined_data_tables
+     WHERE table_id = ? ORDER BY schema_version DESC LIMIT 1";
 
 /// `(table name, column name)` of the live top-level columns of the table
 /// whose id binds the placeholder, in column order.
@@ -647,7 +1519,7 @@ pub(crate) const SQL_SCHEMA_INLINING_COLUMNS: &str = "SELECT t.table_name, c.col
 
 /// Refuse to enable data inlining over `columns` (`(table name, column name)`)
 /// when one is named like a system column of an inlined data table in this
-/// catalog (`system`), as official's `ValidateNoInlinedSystemColumns` does.
+/// catalog (`system`), as official's `ValidateCanEnableInlining` does.
 pub(crate) fn reject_reserved_inlining_columns(
     columns: &[(String, String)],
     system: crate::metadata_provider::InlinedSystemColumns,
@@ -665,9 +1537,18 @@ pub(crate) fn reject_reserved_inlining_columns(
     }
 }
 
-/// The error official raises for a column named like an inlined data table's
-/// system column, created or added while inlining is enabled.
-pub(crate) fn reserved_inlining_column_error(column: &str) -> DuckLakeError {
+/// The error official raises for a new column with a reserved name
+/// (`ThrowReservedInlinedColumn`): in a catalog that reserves the
+/// `_ducklake_` prefix (`reserves_prefix`, DuckLake 1.1), and in one that
+/// reserves the inlined system column names while inlining is enabled (1.0).
+pub(crate) fn reserved_column_error(column: &str, reserves_prefix: bool) -> DuckLakeError {
+    if reserves_prefix {
+        return DuckLakeError::InvalidConfig(format!(
+            "Column name \"{column}\" is reserved by DuckLake for internal use: column names \
+             starting with \"{}\" are not allowed.",
+            crate::metadata_provider::InlinedSystemColumns::RESERVED_PREFIX
+        ));
+    }
     DuckLakeError::InvalidConfig(format!(
         "Column name \"{column}\" is reserved by DuckLake for internal use when data inlining \
          is enabled. If you must use this column name, disable inlining by calling \
@@ -1351,6 +2232,367 @@ pub(crate) fn stat_kind_of(
         .map_or(crate::stats_encode::StatKind::Text, |(_, ducklake_type)| {
             crate::stats_encode::StatKind::of_ducklake_type(ducklake_type)
         })
+}
+
+/// The `ducklake_table_column_stats` rows official inserts when fields are
+/// added to a table that holds `count` rows (`GetAddedFieldStats`): the rows
+/// written before a field read its initial default, so a top-level column
+/// with a default other than NULL gets that value as both bounds, a field
+/// that reads NULL is all NULL, and any other field's statistics are unknown.
+/// `columns` are the table's columns flattened depth first with their field
+/// ids in `column_ids`; `added` are the new fields' ids.
+pub(crate) fn added_field_stats(
+    columns: &[CatalogColumnDef],
+    column_ids: &[i64],
+    added: &std::collections::BTreeSet<i64>,
+    count: u64,
+) -> Vec<crate::stats_encode::GlobalColumnStat> {
+    use crate::stats_encode::ColumnStats;
+
+    /// Types whose bounds official keeps in `extra_stats`.
+    fn has_extra_stats(column: &CatalogColumnDef) -> bool {
+        matches!(
+            column.ducklake_type.trim().to_ascii_lowercase().as_str(),
+            "geometry" | "variant"
+        )
+    }
+    /// Official's `DuckLakeMissingField::Collect` and `AddStats`: the leaf
+    /// fields of a missing field, whose own value reads as NULL when
+    /// `reads_null`; the fields of a missing parent read as NULL.
+    fn collect(
+        columns: &[CatalogColumnDef],
+        column_ids: &[i64],
+        index: usize,
+        reads_null: bool,
+        repeated: bool,
+        count: u64,
+        out: &mut Vec<crate::stats_encode::GlobalColumnStat>,
+    ) {
+        let children: Vec<usize> = (0..columns.len())
+            .filter(|child| columns[*child].parent_index == Some(index))
+            .collect();
+        if !children.is_empty() {
+            for child in children {
+                collect(columns, column_ids, child, true, repeated, count, out);
+            }
+            return;
+        }
+        let stats = if reads_null {
+            let mut stats = ColumnStats::from_constant(None, count);
+            if repeated {
+                stats.num_values = None;
+                stats.null_count = None;
+            }
+            stats
+        } else if has_extra_stats(&columns[index]) {
+            return;
+        } else {
+            ColumnStats::unknown()
+        };
+        out.push(stats.to_global(column_ids[index]));
+    }
+    fn visit(
+        columns: &[CatalogColumnDef],
+        column_ids: &[i64],
+        added: &std::collections::BTreeSet<i64>,
+        index: usize,
+        repeated: bool,
+        count: u64,
+        out: &mut Vec<crate::stats_encode::GlobalColumnStat>,
+    ) {
+        let column = &columns[index];
+        let top_level = column.parent_index.is_none();
+        if !added.contains(&column_ids[index]) {
+            // The elements of a list or map do not have one value per row.
+            let child_repeated =
+                repeated || !column.ducklake_type.trim().eq_ignore_ascii_case("struct");
+            for child in 0..columns.len() {
+                if columns[child].parent_index == Some(index) {
+                    visit(
+                        columns,
+                        column_ids,
+                        added,
+                        child,
+                        child_repeated,
+                        count,
+                        out,
+                    );
+                }
+            }
+            return;
+        }
+        match &column.initial_default {
+            Some(default) if top_level && !has_extra_stats(column) => out.push(
+                ColumnStats::from_constant(Some(default), count).to_global(column_ids[index]),
+            ),
+            default => collect(
+                columns,
+                column_ids,
+                index,
+                default.is_none(),
+                repeated,
+                count,
+                out,
+            ),
+        }
+    }
+
+    let mut out = Vec::new();
+    for index in 0..columns.len().min(column_ids.len()) {
+        if columns[index].parent_index.is_none() {
+            visit(columns, column_ids, added, index, false, count, &mut out);
+        }
+    }
+    out
+}
+
+/// The catalog's newest snapshot: inside a commit, the one being written.
+const COMMIT_SNAPSHOT: &str = "(SELECT MAX(snapshot_id) FROM ducklake_snapshot)";
+
+fn id_list(ids: &std::collections::BTreeSet<i64>) -> String {
+    ids.iter()
+        .map(i64::to_string)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// The data files of `f` that were live before the commit being written, as
+/// official's `ResolveNullOnlyBounds` reads them before it applies its
+/// changes: not the commit's new files, and still the ones it drops.
+fn live_before_commit() -> String {
+    format!(
+        "(f.end_snapshot IS NULL OR f.end_snapshot = {COMMIT_SNAPSHOT}) \
+         AND f.begin_snapshot < {COMMIT_SNAPSHOT}"
+    )
+}
+
+/// Official's `GetColumnsWithRecordedValuesSql`: the columns among `columns` a
+/// live file records a value of, or holds the default of because it was
+/// written before the column was added with a default other than NULL. Each
+/// row is the column id, twice.
+pub(crate) fn columns_with_recorded_values_sql(
+    table_id: i64,
+    columns: &std::collections::BTreeSet<i64>,
+) -> String {
+    let ids = id_list(columns);
+    let live = live_before_commit();
+    format!(
+        "SELECT s.column_id, s.column_id
+         FROM ducklake_file_column_stats s
+         JOIN ducklake_data_file f ON f.data_file_id = s.data_file_id AND {live}
+         WHERE s.table_id = {table_id} AND s.column_id IN ({ids})
+           AND (s.value_count IS NULL OR s.value_count > 0)
+         UNION
+         SELECT c.column_id, c.column_id
+         FROM ducklake_column c
+         JOIN ducklake_data_file f
+             ON f.table_id = c.table_id AND {live}
+             AND COALESCE(f.partial_max, f.begin_snapshot) < c.begin_snapshot
+         WHERE c.table_id = {table_id} AND c.column_id IN ({ids})
+           AND c.initial_default IS NOT NULL"
+    )
+}
+
+/// Official's `GetColumnsWithFileValuesSql`, with the defaults of its
+/// `GetColumnDefaultsSql` joined in: the columns among `columns` a live file
+/// may hold a value of. A file without statistics of a column holds values of
+/// it unless it was written before the column was added with a NULL default.
+/// Each row is the column id, twice.
+pub(crate) fn columns_with_file_values_sql(
+    table_id: i64,
+    columns: &std::collections::BTreeSet<i64>,
+) -> String {
+    let ids = id_list(columns);
+    let live = live_before_commit();
+    format!(
+        "SELECT DISTINCT c.column_id, c.column_id
+         FROM (SELECT column_id, MIN(begin_snapshot) AS added,
+                      COUNT(initial_default) AS value_defaults
+               FROM ducklake_column
+               WHERE table_id = {table_id} AND column_id IN ({ids})
+               GROUP BY column_id) c
+         CROSS JOIN ducklake_data_file f
+         LEFT JOIN ducklake_file_column_stats s
+             ON s.data_file_id = f.data_file_id AND s.column_id = c.column_id
+         WHERE f.table_id = {table_id} AND {live} AND CASE
+             WHEN s.data_file_id IS NULL
+                 THEN c.value_defaults > 0
+                      OR COALESCE(f.partial_max, f.begin_snapshot) >= c.added
+             ELSE s.value_count IS NULL OR s.value_count > 0
+         END"
+    )
+}
+
+/// The columns among `columns` some version of which has a default other than
+/// NULL (`value_defaults`), or is a top-level column (`!value_defaults`), from
+/// official's `GetColumnDefaultsSql`. Each row is the column id, twice.
+pub(crate) fn column_defaults_sql(
+    table_id: i64,
+    columns: &std::collections::BTreeSet<i64>,
+    value_defaults: bool,
+) -> String {
+    let ids = id_list(columns);
+    let filter = if value_defaults {
+        "initial_default IS NOT NULL"
+    } else {
+        "parent_column IS NULL"
+    };
+    format!(
+        "SELECT DISTINCT column_id, column_id FROM ducklake_column
+         WHERE table_id = {table_id} AND column_id IN ({ids}) AND {filter}"
+    )
+}
+
+/// Official's `GetInlinedTableColumnsSql` for one table: each of its inlined
+/// data tables with the name and id of every top-level column it holds, and
+/// how far the snapshot that began its schema version lies before the commit
+/// being written (zero for a table of a schema version this commit begins).
+pub(crate) fn inlined_table_columns_sql(table_id: i64) -> String {
+    format!(
+        "WITH inlined AS (
+             SELECT idt.table_id, idt.table_name, COALESCE(sv.begin_snapshot, (
+                 SELECT MIN(t.begin_snapshot) FROM ducklake_table t
+                 WHERE t.table_id = idt.table_id
+             )) AS snapshot_id
+             FROM ducklake_inlined_data_tables idt
+             LEFT JOIN ducklake_schema_versions sv
+                 ON sv.table_id = idt.table_id AND sv.schema_version = idt.schema_version
+             WHERE idt.table_id = {table_id}
+         )
+         SELECT inlined.table_name, col.column_name, col.column_id,
+                {COMMIT_SNAPSHOT} - inlined.snapshot_id
+         FROM inlined
+         JOIN ducklake_column col
+             ON col.table_id = inlined.table_id AND col.parent_column IS NULL
+         WHERE col.begin_snapshot <= inlined.snapshot_id
+           AND (col.end_snapshot IS NULL OR col.end_snapshot > inlined.snapshot_id)"
+    )
+}
+
+/// A count of the live rows of an inlined data table that may hold a value of
+/// a column, as official's `GetInlinedValuesSql` counts them.
+pub(crate) struct InlinedValueCheck {
+    pub column_id: i64,
+    /// The column of the inlined data table to count the values of; `None`
+    /// counts its rows.
+    pub column_name: Option<String>,
+}
+
+/// The checks official's `RemoveColumnsWithInlinedValues` runs on the inlined
+/// data table `table_name` for `columns`: a top-level column the table holds
+/// is counted by its values, one it does not hold reads its NULL default
+/// there and is not checked, and a nested field, or a column with a default
+/// other than NULL, by the table's rows. `held` are the rows of
+/// [`inlined_table_columns_sql`]. A table of a schema version the commit
+/// being written begins holds only that commit's rows, which official's check
+/// runs before, so it is not checked.
+pub(crate) fn inlined_value_checks(
+    table_name: &str,
+    columns: &std::collections::BTreeSet<i64>,
+    top_level: &std::collections::BTreeSet<i64>,
+    value_defaults: &std::collections::BTreeSet<i64>,
+    held: &[(String, String, i64, i64)],
+) -> Vec<InlinedValueCheck> {
+    let mut checks = Vec::new();
+    if held
+        .iter()
+        .any(|(table, _, _, before_commit)| table == table_name && *before_commit <= 0)
+    {
+        return checks;
+    }
+    for column_id in columns {
+        let mut column_name = None;
+        if top_level.contains(column_id) {
+            let held_as = held
+                .iter()
+                .find(|(table, _, id, _)| table == table_name && id == column_id)
+                .map(|(_, name, _, _)| name.clone());
+            if held_as.is_none() && !value_defaults.contains(column_id) {
+                continue;
+            }
+            column_name = held_as;
+        }
+        checks.push(InlinedValueCheck {
+            column_id: *column_id,
+            column_name,
+        });
+    }
+    checks
+}
+
+/// The count [`InlinedValueCheck`] asks for, over the rows of `table` that
+/// were live before the commit being written (see [`live_before_commit`]).
+/// `table`, `column`, `begin` and `end` are quoted identifiers. Each row is
+/// the count, twice.
+pub(crate) fn inlined_value_count_sql(
+    table: &str,
+    column: Option<&str>,
+    begin: &str,
+    end: &str,
+) -> String {
+    let counted = column.unwrap_or("*");
+    format!(
+        "SELECT COUNT({counted}), COUNT({counted}) FROM {table}
+         WHERE ({end} IS NULL OR {end} = {COMMIT_SNAPSHOT}) AND {begin} < {COMMIT_SNAPSHOT}"
+    )
+}
+
+/// Official's `RefreshTableSizesSql`: set the table's `file_size_bytes` to the
+/// size of its live data files, as a compaction does, whose outputs differ in
+/// size from their sources.
+pub(crate) fn refresh_table_size_sql(table_id: i64) -> String {
+    format!(
+        "UPDATE ducklake_table_stats SET file_size_bytes = (
+             SELECT COALESCE(SUM(data.file_size_bytes), 0)
+             FROM ducklake_data_file data
+             WHERE data.table_id = {table_id} AND data.end_snapshot IS NULL
+         ) WHERE table_id = {table_id}"
+    )
+}
+
+/// `ducklake_table_stats` after a commit dropped data files holding
+/// `dropped_rows` rows in `dropped_bytes` bytes, as official's
+/// `ApplyDroppedFileStats` leaves it.
+pub(crate) struct TableStatsAfterDrop {
+    /// `None` while the count is unknown.
+    pub record_count: Option<i64>,
+    /// `None` when the stored size was smaller than the dropped files', so
+    /// it is read back from the live data files.
+    pub file_size_bytes: Option<i64>,
+    /// Whether the table may still hold rows. Its column statistics are then
+    /// removed, and reset otherwise (see
+    /// [`crate::stats_encode::column_stats_after_dropped_files`]).
+    pub live_rows_remain: bool,
+}
+
+pub(crate) fn table_stats_after_dropped_files(
+    record_count: Option<i64>,
+    file_size_bytes: i64,
+    dropped_rows: i64,
+    dropped_bytes: i64,
+) -> Result<TableStatsAfterDrop> {
+    let record_count = match record_count {
+        Some(count) if dropped_rows > count => {
+            return Err(DuckLakeError::Internal(
+                "Dropped DuckLake file stats exceed current table stats".to_string(),
+            ));
+        },
+        Some(count) => Some(count - dropped_rows),
+        None => None,
+    };
+    let live_rows_remain = record_count.is_none_or(|count| count > 0);
+    let file_size_bytes = if !live_rows_remain {
+        Some(0)
+    } else if dropped_bytes > file_size_bytes {
+        None
+    } else {
+        Some(file_size_bytes - dropped_bytes)
+    };
+    Ok(TableStatsAfterDrop {
+        record_count,
+        file_size_bytes,
+        live_rows_remain,
+    })
 }
 
 pub(crate) fn top_level_column_ids(
@@ -2118,23 +3360,17 @@ impl DeleteFileInfo {
         }
     }
 
-    /// Record the positions the file holds. A `DELETE` committing it then
-    /// commits beside a concurrent inlined deletion of other rows of its data
-    /// file, as official DuckLake does; without them, any concurrent inlined
-    /// deletion of the data file aborts the commit, since it may delete a row
-    /// this file deletes too. [`DuckLakeTableWriter::write_delete_file`]
-    /// records them.
+    /// Record the positions the file holds.
+    /// [`DuckLakeTableWriter::write_delete_file`] records them. A commit does
+    /// not read them: a `DELETE` conflicts with any other transaction's
+    /// deletion from the same data file, whichever rows each deletes, as
+    /// official DuckLake's does.
     ///
     /// [`DuckLakeTableWriter::write_delete_file`]: crate::DuckLakeTableWriter::write_delete_file
     #[must_use]
     pub fn with_deleted_positions(mut self, positions: impl Into<Arc<[i64]>>) -> Self {
         self.deleted_positions = Some(positions.into());
         self
-    }
-
-    /// The positions the file holds, when recorded.
-    pub(crate) fn deleted_positions(&self) -> Option<&[i64]> {
-        self.deleted_positions.as_deref()
     }
 
     /// Set the footer size for read optimization.
@@ -2468,7 +3704,7 @@ pub(crate) fn inlined_flush_changes(tables: &[InlinedFlushTable]) -> String {
 
 /// The error an inlined-flush commit returns when the table is no longer live
 /// or a flushed data file's delete file changed since its base snapshot. The
-/// changes official's check refuses are [`table_conflict`]'s.
+/// changes official's check refuses are [`commit_conflict`]'s.
 pub(crate) fn inlined_flush_conflict(table_id: i64, base_snapshot: i64) -> DuckLakeError {
     DuckLakeError::Conflict(format!(
         "flushing the inlined data of table {table_id} could not commit: the table was \
@@ -2551,39 +3787,9 @@ pub(crate) struct InlinedFileDelete {
     /// Physical row positions within the file, sorted and distinct.
     pub(crate) positions: Vec<i64>,
     /// The file's live delete file when the statement read it. The commit
-    /// aborts when the file has another one (see
-    /// [`changed_delete_file_conflict`]).
+    /// conflicts when the file has another one: another transaction deleted
+    /// from the file ([`commit_conflict`]).
     pub(crate) expected_delete_file: Option<i64>,
-}
-
-/// The conflict an inlined deletion of rows of data file `data_file_id` meets
-/// when the file's live delete file is not the one its statement read at
-/// `base_snapshot`. Official's conflict check never compares the two and
-/// commits both; when the delete file deletes one of the same rows, official
-/// DuckLake (1.5.5) then reads other deleted rows of the file back and
-/// miscounts `count(*)`, and so would this crate's `count(*)`. The commit
-/// cannot read the delete file, so it aborts; a write transaction given a
-/// [`DeleteFilePositions`](crate::table_writer::DeleteFilePositions) reads it
-/// and retries when it deletes none of the same rows
-/// ([`changed_delete_file_of`]).
-pub(crate) fn changed_delete_file_conflict(data_file_id: i64, base_snapshot: i64) -> DuckLakeError {
-    DuckLakeError::Conflict(format!(
-        "data file {data_file_id}{CHANGED_DELETE_FILE_CONFLICT} {base_snapshot}; re-open the \
-         catalog and retry the statement"
-    ))
-}
-
-/// What [`changed_delete_file_conflict`] says, after the data file id.
-const CHANGED_DELETE_FILE_CONFLICT: &str = " got a delete file since snapshot";
-
-/// The data file of a [`changed_delete_file_conflict`], or `None` when
-/// `error` is another error.
-pub(crate) fn changed_delete_file_of(error: &DuckLakeError) -> Option<i64> {
-    let DuckLakeError::Conflict(message) = error else {
-        return None;
-    };
-    let (head, _) = message.split_once(CHANGED_DELETE_FILE_CONFLICT)?;
-    head.strip_prefix("data file ")?.parse().ok()
 }
 
 /// A live data file whose rows a `DELETE` or `UPDATE` deletes all of. The
@@ -2599,7 +3805,7 @@ pub(crate) struct DroppedDataFile {
 }
 
 /// Validate the row-mutation parts of a staged write before any catalog work:
-/// preserved row ids match the inlined rows one to one, and every data file is
+/// preserved row ids number at most the inlined rows, and every data file is
 /// named once across positional deletes, inlined file deletes and drops.
 pub(crate) fn validate_row_mutation_stage(write: &StagedTableWrite) -> Result<()> {
     if let Some(row_ids) = &write.inlined_row_ids {
@@ -2609,7 +3815,7 @@ pub(crate) fn validate_row_mutation_stage(write: &StagedTableWrite) -> Result<()
             },
             _ => 0,
         };
-        if rows != row_ids.len() {
+        if rows < row_ids.len() {
             return Err(DuckLakeError::InvalidConfig(format!(
                 "staged write has {} preserved row ids for {rows} inlined rows",
                 row_ids.len()
@@ -2707,11 +3913,16 @@ pub(crate) struct TableChanges {
     /// Deletes from Parquet files: new or rewritten delete files, or dropped
     /// files (`deleted_from_table`).
     pub(crate) deleted_from: bool,
-    /// Ends inlined rows or records inlined deletions of Parquet rows
-    /// (`inlined_delete`).
+    /// Ends inlined rows (`inlined_delete`).
     pub(crate) deleted_inlined: bool,
+    /// Records inlined deletions of Parquet rows (`inlined_delete` too).
+    /// Official checks these against other transactions' deletions per data
+    /// file ([`file_conflict`]), not per table.
+    pub(crate) deleted_inlined_file_rows: bool,
     /// Flushes inlined rows to Parquet (`inline_flush`).
     pub(crate) flushed_inlined: bool,
+    /// Merges or rewrites data files (`merge_adjacent`, `rewrite_delete`).
+    pub(crate) compacted: bool,
 }
 
 impl TableChanges {
@@ -2746,40 +3957,55 @@ impl TableChanges {
             deleted_from: !write.positional_deletes.is_empty()
                 || !write.rewritten_deletes.is_empty()
                 || !write.dropped_files.is_empty(),
-            deleted_inlined: !write.inlined_deletes.is_empty()
-                || !write.inlined_file_deletes.is_empty(),
+            deleted_inlined: !write.inlined_deletes.is_empty(),
+            deleted_inlined_file_rows: !write.inlined_file_deletes.is_empty(),
             flushed_inlined: false,
+            compacted: false,
+        }
+    }
+
+    /// A merge or rewrite of data files.
+    pub(crate) fn compaction() -> Self {
+        Self {
+            compacted: true,
+            ..Self::default()
         }
     }
 }
 
-/// Official DuckLake's table-level conflict check for a commit making `ours`
-/// to table `table_id`, against `changes`, the `changes_made` of every
-/// snapshot committed since the commit's base snapshot. Each change conflicts
-/// with these changes another transaction made to the same table, checked in
-/// official's order — inserts, then deletions from Parquet files, then
-/// deletions of inlined data, then flushes — and, for each, the other changes in its order:
+/// Official DuckLake's conflict check (`CheckForConflicts` in
+/// `ducklake_transaction_state.cpp`) for a commit making `ours` to table
+/// `table_id`, against `changes`, the `changes_made` of every snapshot
+/// committed since the commit's base snapshot. Each change conflicts with
+/// these changes another transaction made to the same table, checked in
+/// official's order — inserts, deletions from Parquet files, the data files
+/// themselves, deletions of inlined data, flushes, then compaction — and, for
+/// each, the other changes in its order:
 ///
 /// - inserting (`inserted_into_table`, `inlined_insert`): dropping or altering
 ///   it, or deleting from it, from Parquet files or inlined data;
 /// - deleting from Parquet files (`deleted_from_table`): dropping or altering
-///   it, compacting it, or inserting into it, inlined or not;
-/// - deleting inlined rows or recording inlined deletions (`inlined_delete`):
-///   dropping or altering it, deleting inlined rows from it, flushing its
-///   inlined data, or inserting into it;
+///   it, or inserting into it, inlined or not;
+/// - deleting from, dropping or compacting a data file: see [`file_conflict`],
+///   checked when `files` gives the commit's data files and what other
+///   transactions did to them;
+/// - ending inlined rows or recording inlined deletions (`inlined_delete`):
+///   dropping or altering it, flushing its inlined data, or inserting into it;
+///   and, for a commit that ends inlined rows, any inlined delete;
 /// - flushing its inlined data (`inline_flush`): dropping it, deleting inlined
-///   rows from it, or flushing it.
+///   rows from it, or flushing it;
+/// - compacting it: dropping it.
 ///
-/// Concurrent deletions from the same Parquet files are checked per file by
-/// the commit. Earlier releases of this crate recorded their compaction as
+/// Earlier releases of this crate recorded their compaction as
 /// `compacted_table`, which counts as compaction here. Returns the conflict,
 /// worded as official words it.
-pub(crate) fn table_conflict(
+pub(crate) fn commit_conflict(
     table_id: i64,
     ours: TableChanges,
+    files: Option<(&FileChanges, &OtherFileChanges)>,
     changes: &[Option<String>],
 ) -> Option<DuckLakeError> {
-    let other: std::collections::HashSet<String> = changes
+    let other: HashSet<String> = changes
         .iter()
         .flatten()
         .flat_map(|changes| snapshot_change_tokens(changes))
@@ -2807,15 +4033,13 @@ pub(crate) fn table_conflict(
     const DELETE_FROM: &[(&[&str], &str)] = &[
         (&["dropped_table"], "dropped it"),
         (&["altered_table"], "altered it"),
-        (&["merge_adjacent"], "compacted it"),
-        (&["rewrite_delete", "compacted_table"], "compacted it"),
         (&["inserted_into_table"], "inserted into it"),
         (&["inlined_insert"], "inserted into it"),
     ];
-    const DELETE_INLINED: &[(&[&str], &str)] = &[
-        (&["dropped_table"], "dropped it"),
-        (&["altered_table"], "altered it"),
-        (&["inlined_delete"], "deleted from it"),
+    const DELETE_INLINED_BEFORE: &[(&[&str], &str)] =
+        &[(&["dropped_table"], "dropped it"), (&["altered_table"], "altered it")];
+    const DELETE_INLINED_ROWS: &[(&[&str], &str)] = &[(&["inlined_delete"], "deleted from it")];
+    const DELETE_INLINED_AFTER: &[(&[&str], &str)] = &[
         (
             &["flushed_inlined", "inline_flush"],
             "flushed the inlined data",
@@ -2828,6 +4052,7 @@ pub(crate) fn table_conflict(
         (&["inlined_delete"], "deleted from it"),
         (&["flushed_inlined", "inline_flush"], "flushed it"),
     ];
+    const COMPACT: &[(&[&str], &str)] = &[(&["dropped_table"], "dropped it")];
     let mut conflict = None;
     if ours.inserted_into || ours.inserted_inlined {
         conflict = conflict.or_else(|| check("insert into table", INSERT));
@@ -2835,21 +4060,453 @@ pub(crate) fn table_conflict(
     if ours.deleted_from {
         conflict = conflict.or_else(|| check("delete from table", DELETE_FROM));
     }
-    if ours.deleted_inlined {
-        conflict = conflict.or_else(|| check("delete from table", DELETE_INLINED));
+    if let Some((files, other_files)) = files {
+        conflict = conflict.or_else(|| file_conflict(table_id, files, other_files, &other));
+        if files.whole_table {
+            const WHOLE_TABLE: &[(&[&str], &str)] = &[
+                (&["deleted_from_table"], "deleted from it"),
+                (&["merge_adjacent"], "compacted it"),
+            ];
+            conflict = conflict.or_else(|| check("delete from table", WHOLE_TABLE));
+        }
+    }
+    if ours.deleted_inlined || ours.deleted_inlined_file_rows {
+        conflict = conflict.or_else(|| check("delete from table", DELETE_INLINED_BEFORE));
+        if ours.deleted_inlined {
+            conflict = conflict.or_else(|| check("delete from table", DELETE_INLINED_ROWS));
+        }
+        conflict = conflict.or_else(|| check("delete from table", DELETE_INLINED_AFTER));
     }
     if ours.flushed_inlined {
         conflict = conflict.or_else(|| check("flush inline data", FLUSH));
     }
+    if ours.compacted {
+        conflict = conflict.or_else(|| check("compact table", COMPACT));
+    }
+    // Official finds a delete file its transaction did not read through the
+    // other transaction's recorded change. Whatever the ledger records, a data
+    // file whose live delete file is not the one the statement read was
+    // deleted from since, so no commit writes over one.
+    if let Some((files, other_files)) = files {
+        conflict = conflict.or_else(|| {
+            files
+                .files
+                .iter()
+                .filter(|file| file.has_unread_delete_file(other_files))
+                .map(|file| (file.kind == FileChangeKind::Compact, file.data_file_id))
+                .min()
+                .map(|(compacts, id)| {
+                    let action = if compacts {
+                        "compact file"
+                    } else {
+                        "delete from file"
+                    };
+                    file_conflict_error(action, id, "deleted from it")
+                })
+        });
+    }
     conflict
 }
 
-/// [`table_conflict`] for an inlined-data flush of `tables`, checked in
-/// official's order: the deletions from every table by table id, then the
-/// flush of every table by table id.
+/// What one commit does to a data file, as official DuckLake's
+/// `CheckFileConflicts` classifies it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FileChangeKind {
+    /// Deletes rows of it, through a delete file or inlined deletions, or
+    /// drops it.
+    Delete,
+    /// An inlined-data flush moves its inlined deletions into a delete file.
+    /// A flush moves only the deletions committed before it, so an inlined
+    /// deletion another transaction recorded since does not conflict.
+    FlushedDelete,
+    /// A merge or a rewrite compacts it.
+    Compact,
+}
+
+/// One data file a commit deletes from, drops or compacts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FileChange {
+    pub(crate) data_file_id: i64,
+    pub(crate) kind: FileChangeKind,
+    /// The file's live delete file when the commit's statement read the file
+    /// (`Some(None)`: it had none), or `None` when the commit did not read it.
+    /// Another live delete file at the commit is one another transaction
+    /// wrote, whatever snapshot it begins at: a flush or a rewrite dates a
+    /// delete file to its earliest deletion.
+    pub(crate) read_delete_file: Option<Option<i64>>,
+}
+
+impl FileChange {
+    /// Whether the file, still in the catalog, has a live delete file other
+    /// than the one the commit's statement read.
+    fn has_unread_delete_file(&self, other: &OtherFileChanges) -> bool {
+        self.read_delete_file.is_some_and(|read| {
+            other.existing.contains(&self.data_file_id)
+                && other.live_delete_files.get(&self.data_file_id).copied() != read
+        })
+    }
+}
+
+/// The data files a commit deletes from, drops or compacts.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct FileChanges {
+    pub(crate) files: Vec<FileChange>,
+    /// Set by a truncate, which drops every data file its table had at the
+    /// base snapshot without reading them: `files` are those the catalog
+    /// still lists. One a merge removed, or whose delete file another
+    /// transaction replaced, is not told apart by id, so either change to the
+    /// table conflicts ([`commit_conflict`]).
+    pub(crate) whole_table: bool,
+}
+
+impl From<Vec<FileChange>> for FileChanges {
+    fn from(files: Vec<FileChange>) -> Self {
+        Self {
+            files,
+            whole_table: false,
+        }
+    }
+}
+
+impl FileChanges {
+    /// The files `entries` register a delete file for.
+    pub(crate) fn of_delete_entries(entries: &[DeleteFileEntry]) -> Self {
+        entries
+            .iter()
+            .map(|entry| FileChange {
+                data_file_id: entry.data_file_id,
+                kind: FileChangeKind::Delete,
+                read_delete_file: Some(entry.expected_prev_delete_file),
+            })
+            .collect::<Vec<_>>()
+            .into()
+    }
+
+    /// The file one delete file is registered for, read with
+    /// `read_delete_file` live.
+    pub(crate) fn of_delete(data_file_id: i64, read_delete_file: Option<i64>) -> Self {
+        vec![FileChange {
+            data_file_id,
+            kind: FileChangeKind::Delete,
+            read_delete_file: Some(read_delete_file),
+        }]
+        .into()
+    }
+
+    /// The files a staged write deletes from or drops: those it writes or
+    /// rewrites a delete file for, records inlined deletions of, or drops.
+    pub(crate) fn of_staged(write: &StagedTableWrite) -> Self {
+        let delete = |data_file_id, read| FileChange {
+            data_file_id,
+            kind: FileChangeKind::Delete,
+            read_delete_file: Some(read),
+        };
+        write
+            .positional_deletes
+            .iter()
+            .map(|entry| delete(entry.data_file_id, entry.expected_prev_delete_file))
+            .chain(
+                write
+                    .rewritten_deletes
+                    .iter()
+                    .map(|entry| delete(entry.data_file_id, entry.expected_prev_delete_file)),
+            )
+            .chain(
+                write
+                    .inlined_file_deletes
+                    .iter()
+                    .map(|entry| delete(entry.data_file_id, entry.expected_delete_file)),
+            )
+            .chain(
+                write
+                    .dropped_files
+                    .iter()
+                    .map(|entry| delete(entry.data_file_id, entry.expected_delete_file)),
+            )
+            .collect::<Vec<_>>()
+            .into()
+    }
+
+    /// The files an inlined-data flush of `tables` moves inlined deletions of
+    /// into delete files.
+    pub(crate) fn of_flush(tables: &[InlinedFlushTable]) -> Self {
+        tables
+            .iter()
+            .flat_map(|table| &table.file_deletes)
+            .map(|entry| FileChange {
+                data_file_id: entry.data_file_id,
+                kind: FileChangeKind::FlushedDelete,
+                // A retired file's delete file is its latest one, not a live
+                // one.
+                read_delete_file: entry
+                    .data_file_end
+                    .is_none()
+                    .then_some(entry.expected_prev_delete_file),
+            })
+            .collect::<Vec<_>>()
+            .into()
+    }
+
+    /// The files a merge or rewrite compacts.
+    pub(crate) fn of_compaction(sources: &[CompactionSourceFile]) -> Self {
+        sources
+            .iter()
+            .map(|source| FileChange {
+                data_file_id: source.data_file_id,
+                kind: FileChangeKind::Compact,
+                read_delete_file: Some(source.delete_file_id),
+            })
+            .collect::<Vec<_>>()
+            .into()
+    }
+
+    /// A truncate of a table whose data files at the truncate's base snapshot
+    /// the catalog still lists as `data_file_ids`
+    /// ([`FileChanges::truncated_sql`]).
+    pub(crate) fn truncated(data_file_ids: impl IntoIterator<Item = i64>) -> Self {
+        Self {
+            files: data_file_ids
+                .into_iter()
+                .map(|data_file_id| FileChange {
+                    data_file_id,
+                    kind: FileChangeKind::Delete,
+                    read_delete_file: None,
+                })
+                .collect(),
+            whole_table: true,
+        }
+    }
+
+    /// SQL for the `data_file_id` of every data file of `table_id` visible at
+    /// `base_snapshot` that the catalog still lists.
+    pub(crate) fn truncated_sql(table_id: i64, base_snapshot: i64) -> String {
+        format!(
+            "SELECT data_file_id FROM ducklake_data_file
+             WHERE table_id = {table_id} AND begin_snapshot <= {base_snapshot}
+               AND (end_snapshot IS NULL OR end_snapshot > {base_snapshot})"
+        )
+    }
+
+    /// Whether the commit names no data file to compare.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.files.is_empty() && !self.whole_table
+    }
+
+    /// The comma-separated ids of the files, for an `IN (...)` list: `NULL`,
+    /// which matches no id, when there is none.
+    pub(crate) fn id_list(&self) -> String {
+        if self.files.is_empty() {
+            return "NULL".to_string();
+        }
+        self.files
+            .iter()
+            .map(|file| file.data_file_id.to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    /// The files of `kinds`, in id order, as official visits them.
+    fn of_kinds(&self, kinds: &[FileChangeKind]) -> BTreeSet<i64> {
+        self.files
+            .iter()
+            .filter(|file| kinds.contains(&file.kind))
+            .map(|file| file.data_file_id)
+            .collect()
+    }
+}
+
+/// What the catalog holds, at a commit, about the data files of its
+/// [`FileChanges`]: the other side of [`file_conflict`]. Each backend reads it
+/// with [`FileChanges::deleted_from_sql`] and its sibling queries, inside the
+/// commit's transaction and before the commit writes anything.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct OtherFileChanges {
+    /// Files with a delete file begun, or themselves ended, after the commit's
+    /// base snapshot (official's `GetFilesDeletedOrDroppedAfterSnapshot`).
+    pub(crate) deleted_from: HashSet<i64>,
+    /// Files that still have a `ducklake_data_file` row; a merge removes its
+    /// sources' rows (official's `GetMergedDataFiles`).
+    pub(crate) existing: HashSet<i64>,
+    /// Each file's live delete file.
+    pub(crate) live_delete_files: HashMap<i64, i64>,
+    /// Files with an inlined deletion recorded after the base snapshot
+    /// (official's `GetFilesWithInlinedDeletesAfterSnapshot`).
+    pub(crate) inlined_deleted: HashSet<i64>,
+    /// The base snapshot's `next_file_id`, which every data file the catalog
+    /// held at that snapshot is below, or `None` when the catalog records
+    /// none (a snapshot an older release wrote).
+    /// A merge or a flush writes a file that begins at its earliest row, so a
+    /// statement reading at the base snapshot after one committed reads a
+    /// file the catalog did not hold at that snapshot.
+    pub(crate) base_next_file_id: Option<i64>,
+}
+
+impl FileChanges {
+    /// SQL for [`OtherFileChanges::deleted_from`]: one `data_file_id` column.
+    pub(crate) fn deleted_from_sql(&self, base_snapshot: i64) -> String {
+        let ids = self.id_list();
+        format!(
+            "SELECT data_file_id FROM ducklake_delete_file
+             WHERE data_file_id IN ({ids}) AND begin_snapshot > {base_snapshot}
+             UNION ALL
+             SELECT data_file_id FROM ducklake_data_file
+             WHERE data_file_id IN ({ids})
+               AND end_snapshot IS NOT NULL AND end_snapshot > {base_snapshot}"
+        )
+    }
+
+    /// SQL for [`OtherFileChanges::existing`]: one `data_file_id` column.
+    pub(crate) fn existing_sql(&self) -> String {
+        format!(
+            "SELECT data_file_id FROM ducklake_data_file WHERE data_file_id IN ({})",
+            self.id_list()
+        )
+    }
+
+    /// SQL for [`OtherFileChanges::live_delete_files`]: `data_file_id`, then
+    /// `delete_file_id`.
+    pub(crate) fn live_delete_files_sql(&self) -> String {
+        format!(
+            "SELECT data_file_id, delete_file_id FROM ducklake_delete_file
+             WHERE data_file_id IN ({}) AND end_snapshot IS NULL",
+            self.id_list()
+        )
+    }
+
+    /// SQL for [`OtherFileChanges::base_next_file_id`]: one nullable column, in
+    /// at most one row. Only for a catalog whose `ducklake_snapshot` has the
+    /// column.
+    pub(crate) fn base_next_file_id_sql(base_snapshot: i64) -> String {
+        format!("SELECT next_file_id FROM ducklake_snapshot WHERE snapshot_id = {base_snapshot}")
+    }
+
+    /// SQL for [`OtherFileChanges::inlined_deleted`], over the table's inlined
+    /// deletion table, named `quoted_table` as the backend quotes it: one
+    /// `file_id` column.
+    pub(crate) fn inlined_deleted_sql(&self, quoted_table: &str, base_snapshot: i64) -> String {
+        format!(
+            "SELECT DISTINCT file_id FROM {quoted_table}
+             WHERE file_id IN ({}) AND begin_snapshot > {base_snapshot}",
+            self.id_list()
+        )
+    }
+}
+
+/// The conflict official words for the data file or table `index`.
+fn file_conflict_error(action: &str, index: i64, described: &str) -> DuckLakeError {
+    DuckLakeError::Conflict(format!(
+        "Transaction conflict - attempting to {action} with index \"{index}\" - but \
+         another transaction has {described}"
+    ))
+}
+
+/// Official DuckLake's per-file conflict check (`CheckFileConflicts`) for a
+/// commit changing the data files `ours` of one table, against `other`, what
+/// the catalog holds about those files, and `kinds`, the kinds of change other
+/// transactions made to the table since the commit's base snapshot:
+///
+/// - deletes of the same data file conflict, whether each is written to a
+///   delete file or inlined, and so does dropping the file;
+/// - a compaction conflicts with another transaction's delete or compaction of
+///   a file it rewrites, and a delete with a compaction of its file, a merge
+///   that removed the file from the catalog included;
+/// - the delete file a flush writes for a data file does not conflict with an
+///   inlined deletion of that file recorded since.
+///
+/// Changes to other data files of the table do not conflict. Files are
+/// visited in id order, deleted files before compacted ones.
+///
+/// Official's transaction reads the catalog as it was at its snapshot. A
+/// statement of this crate reads its table's files at its base snapshot when
+/// it runs, which may be after another transaction's merge or flush wrote a
+/// file holding the base snapshot's rows. Deleting from such a file is the
+/// conflict official reports for the file or the inlined rows it replaced:
+/// a file the catalog did not hold at the base snapshot
+/// ([`OtherFileChanges::base_next_file_id`]). Where the catalog does not
+/// record that, such a statement commits against the file it read, which
+/// holds the rows the base snapshot had.
+pub(crate) fn file_conflict(
+    table_id: i64,
+    ours: &FileChanges,
+    other: &OtherFileChanges,
+    kinds: &HashSet<String>,
+) -> Option<DuckLakeError> {
+    use FileChangeKind::{Compact, Delete, FlushedDelete};
+    let deleted = ours.of_kinds(&[Delete, FlushedDelete]);
+    let against_inlined = ours.of_kinds(&[Delete]);
+    let compacted = ours.of_kinds(&[Compact]);
+    if deleted.is_empty() && compacted.is_empty() {
+        return None;
+    }
+    let deleted_by_other = kinds.contains("deleted_from_table");
+    let compacted_by_other = ["merge_adjacent", "rewrite_delete", "compacted_table"]
+        .iter()
+        .any(|kind| kinds.contains(*kind));
+    let found = |files: &BTreeSet<i64>, hit: &dyn Fn(i64) -> bool, action: &str, described| {
+        files
+            .iter()
+            .find(|file| hit(**file))
+            .map(|file| file_conflict_error(action, *file, described))
+    };
+    if deleted_by_other || compacted_by_other {
+        let described = if deleted_by_other {
+            "deleted from it"
+        } else {
+            "compacted it"
+        };
+        let unread_delete_file = |file: i64| {
+            ours.files
+                .iter()
+                .any(|change| change.data_file_id == file && change.has_unread_delete_file(other))
+        };
+        let hit = |file: i64| other.deleted_from.contains(&file) || unread_delete_file(file);
+        if let Some(conflict) = found(&deleted, &hit, "delete from file", described)
+            .or_else(|| found(&compacted, &hit, "compact file", described))
+        {
+            return Some(conflict);
+        }
+    }
+    let written_since = |file: i64| other.base_next_file_id.is_some_and(|next| file >= next);
+    if compacted_by_other {
+        let merged = |file: i64| !other.existing.contains(&file) || written_since(file);
+        if let Some(conflict) = found(&deleted, &merged, "delete from file", "compacted it")
+            .or_else(|| found(&compacted, &merged, "compact file", "compacted it"))
+        {
+            return Some(conflict);
+        }
+    }
+    if (kinds.contains("inline_flush") || kinds.contains("flushed_inlined"))
+        && deleted.iter().any(|file| written_since(*file))
+    {
+        return Some(file_conflict_error(
+            "delete from table",
+            table_id,
+            "flushed the inlined data",
+        ));
+    }
+    // Official reads the inlined deletions only when another transaction
+    // recorded `inlined_delete` for the table. Every commit that records one
+    // writes that change, so the rows decide here, which also holds for a
+    // catalog whose ledger lacks the entry.
+    let inlined = |file: i64| other.inlined_deleted.contains(&file);
+    found(
+        &against_inlined,
+        &inlined,
+        "delete from file",
+        "deleted from it",
+    )
+    .or_else(|| found(&compacted, &inlined, "compact file", "deleted from it"))
+}
+
+/// [`commit_conflict`] for an inlined-data flush of `tables`, checked in
+/// official's order: the deletions from every table by table id, each with
+/// the data files it writes delete files for (`other`, read for
+/// [`FileChanges::of_flush`] of `tables`), then the flush of every table by
+/// table id.
 pub(crate) fn inlined_flush_table_conflict(
     tables: &[InlinedFlushTable],
     changes: &[Option<String>],
+    other: &OtherFileChanges,
 ) -> Option<DuckLakeError> {
     let mut ordered: Vec<&InlinedFlushTable> = tables.iter().collect();
     ordered.sort_by_key(|table| table.table_id);
@@ -2868,9 +4525,11 @@ pub(crate) fn inlined_flush_table_conflict(
         }
     };
     [true, false].into_iter().find_map(|deletes| {
-        ordered
-            .iter()
-            .find_map(|table| table_conflict(table.table_id, only(table, deletes), changes))
+        ordered.iter().find_map(|table| {
+            let files = FileChanges::of_flush(std::slice::from_ref(*table));
+            let files = (deletes && !files.is_empty()).then_some((&files, other));
+            commit_conflict(table.table_id, only(table, deletes), files, changes)
+        })
     })
 }
 
@@ -2890,15 +4549,17 @@ fn changes_name_table(changes: &[Option<String>], table_id: i64) -> bool {
         })
 }
 
-/// [`table_conflict`] for a staged write: an insert, a `DELETE` or an
-/// `UPDATE`. The insert of a `Replace` is not checked here: the Replace
-/// conflict detection checks its retirement of the prior generation. A
-/// deprecated flush stage is checked only as the inlined delete that ends the
-/// rows it moves; its expected-base check covers the rest
+/// [`commit_conflict`] for a staged write: an insert, a `DELETE` or an
+/// `UPDATE`, with the data files it deletes from or drops (`other`, read for
+/// [`FileChanges::of_staged`] of `write`). The insert of a `Replace` is not
+/// checked here: the Replace conflict detection checks its retirement of the
+/// prior generation. A deprecated flush stage is checked only as the inlined
+/// delete that ends the rows it moves; its expected-base check covers the rest
 /// ([`ConflictScope::InlinedFlush`]).
 pub(crate) fn staged_conflict(
     write: &StagedTableWrite,
     changes: &[Option<String>],
+    other: &OtherFileChanges,
 ) -> Option<DuckLakeError> {
     if write.exclusive {
         let changed = changes_name_table(changes, write.table_id);
@@ -2915,144 +4576,18 @@ pub(crate) fn staged_conflict(
             deleted_inlined: !write.inlined_deletes.is_empty(),
             ..TableChanges::default()
         };
-        return table_conflict(write.table_id, ours, changes);
+        let files = FileChanges::of_staged(write);
+        let files = (!files.is_empty()).then_some((&files, other));
+        return commit_conflict(write.table_id, ours, files, changes);
     }
     let mut ours = TableChanges::of_staged(write);
     if write.mode == WriteMode::Replace {
         ours.inserted_into = false;
         ours.inserted_inlined = false;
     }
-    table_conflict(write.table_id, ours, changes)
-}
-
-/// A data file a commit deletes from or drops, which an inlined deletion of
-/// the file committed since the commit's base snapshot may conflict with (see
-/// [`inlined_deletion_conflict`]).
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct SourceFile<'a> {
-    pub(crate) data_file_id: i64,
-    /// The positions of the delete file a `DELETE` registers for the file:
-    /// only an inlined deletion of one of them conflicts. `None` when any
-    /// does: the commit drops the file, also inserts rows (an `UPDATE`, whose
-    /// new row versions would bring back a row deleted concurrently), or does
-    /// not know its delete file's positions.
-    pub(crate) positions: Option<&'a [i64]>,
-}
-
-impl<'a> SourceFile<'a> {
-    /// A file any concurrent inlined deletion of conflicts with.
-    pub(crate) fn any(data_file_id: i64) -> Self {
-        Self {
-            data_file_id,
-            positions: None,
-        }
-    }
-
-    /// The file a `DELETE` registers `delete` for.
-    pub(crate) fn deleted_by(data_file_id: i64, delete: &'a DeleteFileInfo) -> Self {
-        Self {
-            data_file_id,
-            positions: delete.deleted_positions(),
-        }
-    }
-
-    /// Every data file of `entries`, which a commit inserting rows deletes
-    /// from (`deleting` false), or a `DELETE` does (`deleting` true).
-    pub(crate) fn of_entries(entries: &'a [DeleteFileEntry], deleting: bool) -> Vec<Self> {
-        entries
-            .iter()
-            .map(|entry| {
-                if deleting {
-                    Self::deleted_by(entry.data_file_id, &entry.delete)
-                } else {
-                    Self::any(entry.data_file_id)
-                }
-            })
-            .collect()
-    }
-}
-
-/// Whether `write` deletes rows without inserting any: a `DELETE`.
-pub(crate) fn is_pure_delete(write: &StagedTableWrite) -> bool {
-    !write.inserts_rows() && !write.inlined_flush
-}
-
-/// The data files a staged write deletes from or drops, whose inlined
-/// deletions since the base snapshot may make the commit conflict.
-///
-/// A `DELETE` conflicts only with an inlined deletion of a row it deletes
-/// too: one its delete file holds, or any of a file it drops. Official's
-/// conflict check (`CheckForConflicts`) never compares a delete file or a
-/// dropped file with a concurrent inlined deletion and commits both; for a
-/// row deleted by both, official DuckLake (1.5.5) then reads back other
-/// deleted rows of the file (delete file), or its change feeds lose the
-/// drop's deletions in windows starting before it (dropped file). An `UPDATE`
-/// conflicts with any, as official's insert check (`deleted inlined data from
-/// it`) refuses it.
-pub(crate) fn row_mutation_source_files(write: &StagedTableWrite) -> Vec<SourceFile<'_>> {
-    let deleting = is_pure_delete(write);
-    write
-        .positional_deletes
-        .iter()
-        .map(|entry| {
-            if deleting {
-                SourceFile::deleted_by(entry.data_file_id, &entry.delete)
-            } else {
-                SourceFile::any(entry.data_file_id)
-            }
-        })
-        .chain(write.rewritten_deletes.iter().map(|d| {
-            if deleting {
-                SourceFile::deleted_by(d.data_file_id, &d.delete.delete)
-            } else {
-                SourceFile::any(d.data_file_id)
-            }
-        }))
-        .chain(
-            write
-                .dropped_files
-                .iter()
-                .map(|d| SourceFile::any(d.data_file_id)),
-        )
-        .collect()
-}
-
-/// The comma-separated ids of `sources`, for an `IN (...)` list.
-pub(crate) fn source_file_id_list(sources: &[SourceFile<'_>]) -> String {
-    sources
-        .iter()
-        .map(|source| source.data_file_id.to_string())
-        .collect::<Vec<_>>()
-        .join(", ")
-}
-
-/// The conflict a commit to table `table_id` deleting from `sources` meets
-/// in `concurrent`, the `(file_id, row_id)` of the inlined deletions of
-/// those files recorded since `base_snapshot` (rows without a position or
-/// snapshot included): any of a file whose positions are unknown, else one
-/// of a position the file's new delete file holds.
-pub(crate) fn inlined_deletion_conflict(
-    table_id: i64,
-    base_snapshot: i64,
-    sources: &[SourceFile<'_>],
-    concurrent: &[(i64, Option<i64>)],
-) -> Result<()> {
-    for (file_id, row_id) in concurrent {
-        let conflicts = sources
-            .iter()
-            .filter(|source| source.data_file_id == *file_id)
-            .any(|source| match (source.positions, row_id) {
-                (Some(positions), Some(row_id)) => positions.contains(row_id),
-                _ => true,
-            });
-        if conflicts {
-            return Err(DuckLakeError::Conflict(format!(
-                "table {table_id} gained an inlined delete on a source file since snapshot \
-                 {base_snapshot}; re-open the catalog and re-plan"
-            )));
-        }
-    }
-    Ok(())
+    let files = FileChanges::of_staged(write);
+    let files = (!files.is_empty()).then_some((&files, other));
+    commit_conflict(write.table_id, ours, files, changes)
 }
 
 /// Row storage staged for one table in a multi-table write.
@@ -3086,13 +4621,17 @@ pub struct StagedTableWrite {
     /// schedules its object, as official's `DeleteOverwrittenDeleteFiles` does.
     pub(crate) rewritten_deletes: Vec<InlinedFlushFileDelete>,
     pub(crate) inlined_deletes: Vec<InlinedRowRef>,
-    /// Row ids of [`StagedTableData::Inlined`] rows, in row order. `None` draws
-    /// them from the table's `next_row_id`; `Some` keeps them, as an `UPDATE`
-    /// keeps each updated row's id, and leaves `next_row_id` unchanged.
+    /// Row ids of the first [`StagedTableData::Inlined`] rows, in row order:
+    /// each keeps its id, as an `UPDATE` keeps each updated row's. The rows
+    /// after them, every row when `None`, draw theirs from the table's
+    /// `next_row_id`, as inserted rows do.
     pub(crate) inlined_row_ids: Option<Vec<i64>>,
-    /// Parquet files of rows a `MERGE` inserts, committed after `data` and
-    /// drawing their row ids from `next_row_id`, so they can join inlined
-    /// `data` in one snapshot as official's `MERGE` commits them.
+    /// Parquet files a `MERGE` writes besides `data`: the rows its `INSERT`
+    /// actions do not inline and, when `data` is inlined, the new row
+    /// versions that are not. They commit after [`StagedTableData::Files`]
+    /// and before [`StagedTableData::Inlined`], so inlined rows draw their row
+    /// ids after every file's, as official's commit assigns them
+    /// (`DuckLakeTransactionState::GetNewDataFiles`).
     pub(crate) inserted_files: Vec<DataFileInfo>,
     /// Deletions of Parquet rows recorded in `ducklake_inlined_delete_<table_id>`.
     pub(crate) inlined_file_deletes: Vec<InlinedFileDelete>,
@@ -3169,9 +4708,24 @@ pub(crate) fn materialize_null_columns(
 }
 
 impl StagedTableWrite {
-    /// Whether the stage inserts rows: `data`, or a `MERGE`'s inserted files.
+    /// Whether the stage inserts rows: `data`, or a `MERGE`'s files besides it.
     pub(crate) fn inserts_rows(&self) -> bool {
         !matches!(self.data, StagedTableData::None) || !self.inserted_files.is_empty()
+    }
+
+    /// The row id the inlined row `row` (in row order) keeps, or `None` when
+    /// it draws one from the table's `next_row_id` (`inlined_row_ids`).
+    pub(crate) fn kept_inlined_row_id(&self, row: usize) -> Option<i64> {
+        self.inlined_row_ids
+            .as_ref()
+            .and_then(|row_ids| row_ids.get(row).copied())
+    }
+
+    /// How many of `rows` inlined rows draw their row id from the table's
+    /// `next_row_id`: those after the ones that keep theirs.
+    pub(crate) fn drawn_inlined_row_ids(&self, rows: i64) -> i64 {
+        let kept = self.inlined_row_ids.as_ref().map_or(0, Vec::len);
+        rows - i64::try_from(kept).unwrap_or(i64::MAX).min(rows)
     }
 
     /// Returns the target table id reserved during write setup.
@@ -4009,15 +5563,28 @@ pub trait MetadataWriter: Send + Sync + std::fmt::Debug {
         Ok(false)
     }
 
-    /// The first of `columns` named like a system column of this catalog's
-    /// inlined data tables (`row_id`, `begin_snapshot`, `end_snapshot` and
-    /// DuckDB's internal names in a DuckLake 1.0 catalog; their `_ducklake_`
-    /// forms in 1.1), which official refuses to create while inlining is
-    /// enabled. Writes call it before creating the table or uploading.
+    /// The first of `columns` with a name official reserves in this catalog's
+    /// DuckLake format and refuses to give a new top-level column: in 1.0,
+    /// `row_id`, `begin_snapshot`, `end_snapshot` and DuckDB's two internal
+    /// names, while inlining is enabled; in 1.1, any name starting with
+    /// `_ducklake_`, at any inlining limit (see
+    /// [`reserves_ducklake_prefix`](Self::reserves_ducklake_prefix)). Names
+    /// compare without regard to ASCII case. Writes call it before creating
+    /// the table or uploading.
     ///
     /// Default: `None`, reserving no name.
     fn reserved_inlining_column(&self, _columns: &[String]) -> Result<Option<String>> {
         Ok(None)
+    }
+
+    /// Whether this catalog's DuckLake format (1.1 on) reserves the
+    /// `_ducklake_` column-name prefix, so that a name
+    /// [`reserved_inlining_column`](Self::reserved_inlining_column) returns
+    /// is refused with inlining enabled or not.
+    ///
+    /// Default: `false`, the DuckLake 1.0 rule.
+    fn reserves_ducklake_prefix(&self) -> Result<bool> {
+        Ok(false)
     }
 
     /// Store a small insert in the catalog instead of writing a Parquet file.
@@ -4283,9 +5850,11 @@ pub trait MetadataWriter: Send + Sync + std::fmt::Debug {
     /// as [`set_delete_file`](MetadataWriter::set_delete_file), all stamped with
     /// that one snapshot; advance the catalog head LAST, so every file's delete
     /// becomes visible together (atomic multi-file DELETE) — never a half-applied
-    /// state. Aborts with [`crate::DuckLakeError::Conflict`] on the first entry
-    /// whose target data file was retired since `base_snapshot`, or whose live
-    /// delete file no longer matches `expected_prev_delete_file`.
+    /// state. Aborts with [`crate::DuckLakeError::Conflict`] when another
+    /// transaction deleted from, dropped or compacted one of the target data
+    /// files since `base_snapshot`, whether its deletion was written to a
+    /// delete file or inlined, as official DuckLake's commit does; deletions
+    /// from other data files of the table do not conflict.
     ///
     /// `deletes` must be non-empty (an empty delete is a caller-side no-op that
     /// must NOT reach here — it would create an empty snapshot); each entry must
@@ -4384,9 +5953,9 @@ pub trait MetadataWriter: Send + Sync + std::fmt::Debug {
     /// data file AND its live delete file, and record official's
     /// `merge_adjacent:<id>` (for [`SourceRetirement::Remove`]) or
     /// `rewrite_delete:<id>` (for [`SourceRetirement::Retire`]) in
-    /// `ducklake_snapshot_changes`. `ducklake_table_stats`
-    /// is left as it is: `record_count` stays the gross count of rows ever
-    /// inserted, as official's compaction leaves it.
+    /// `ducklake_snapshot_changes`. `record_count` is left as it is, as
+    /// official's compaction leaves it, and `file_size_bytes` is read back from
+    /// the live data files, as official's is.
     ///
     /// `retirement` decides how the sources are retired:
     /// [`SourceRetirement::Remove`] (merge — the partial output covers every
@@ -4395,18 +5964,18 @@ pub trait MetadataWriter: Send + Sync + std::fmt::Debug {
     /// serve time travel, so set `end_snapshot` but do NOT schedule them).
     /// Either way, no file is physically deleted here.
     ///
-    /// Compaction changes the physical file layout, not the logical rows, so the
-    /// commit is designed NOT to conflict with a concurrent append (which adds
-    /// unrelated files): for each `source`, the data file must still be live,
-    /// the live delete file must still match
-    /// [`CompactionSourceFile::delete_file_id`] (a compare-and-swap), and no new
-    /// distinct inlined-delete position may have appeared after `base_snapshot`.
-    /// A concurrent Replace/compaction that retired the file or a concurrent
-    /// DELETE/UPDATE (positional or inlined) that changed its live rows since
-    /// they were read — aborts with [`crate::DuckLakeError::Conflict`] so
-    /// retired rows can never be resurrected into an output. The new snapshot carries `schema_version`
+    /// Compaction changes the physical file layout, not the logical rows, so
+    /// the commit does not conflict with a concurrent append, nor with a
+    /// change to a data file that is not one of `sources`. As official
+    /// DuckLake's commit does, it aborts with
+    /// [`crate::DuckLakeError::Conflict`] when the table was dropped, or
+    /// another transaction deleted from (through a delete file or inlined),
+    /// dropped or compacted a source file, since `base_snapshot`; each source
+    /// must also still be live with the live delete file
+    /// [`CompactionSourceFile::delete_file_id`], so retired rows can never be
+    /// resurrected into an output. The new snapshot carries `schema_version`
     /// forward (compaction is not DDL). `base_snapshot` is the catalog head the
-    /// sources were read at, used only for the conflict diagnostic.
+    /// sources were read at.
     ///
     /// Each output is registered with `end_snapshot` NULL, `row_id_start` from
     /// [`CompactionOutputFile::file`] when it is [`RowIdStart::Preserved`] (a
@@ -4437,9 +6006,13 @@ pub trait MetadataWriter: Send + Sync + std::fmt::Debug {
     /// transaction the implementation:
     ///
     /// - aborts with [`crate::DuckLakeError::Conflict`] when a table was dropped,
-    ///   or had inlined rows deleted or flushed, after `base_snapshot`, and when
-    ///   a table whose inlined file deletions it moves was inserted into,
-    ///   altered or compacted since, as official's check refuses those
+    ///   or had inlined rows deleted or flushed, after `base_snapshot`; when
+    ///   a table whose inlined file deletions it moves was inserted into or
+    ///   altered since; and when another transaction wrote a delete file for,
+    ///   dropped or compacted a data file whose inlined deletions it moves, as
+    ///   official's check refuses those. An inlined deletion of such a file
+    ///   recorded since does not conflict: the flush moves only those at or
+    ///   before `base_snapshot`
     ///   ([`InlinedFlushFileDelete::expected_prev_delete_file`] and the data
     ///   file's liveness are compare-and-swap guards as well);
     /// - registers each [`InlinedFlushFile`] with its own `begin_snapshot`,
@@ -4475,10 +6048,11 @@ pub trait MetadataWriter: Send + Sync + std::fmt::Debug {
     /// Truncate a table: end EVERY live data file (and its live delete file) in
     /// one new snapshot, WITHOUT rewriting any data — the commit behind a SQL
     /// `DELETE FROM t` with no `WHERE`. Mirrors the file-ending drop_table
-    /// performs, but leaves the table's schema live. `ducklake_table_stats` is
-    /// left as it is, as official's `DELETE` leaves it: `record_count` stays the
-    /// gross count of rows ever inserted, and `next_row_id` is preserved (rowids
-    /// stay monotonic).
+    /// performs, but leaves the table's schema live. The ended files leave the
+    /// statistics as official's dropped files do: `record_count` falls by their
+    /// rows, and the column statistics are reset once it reaches zero and
+    /// removed while rows remain (ended inlined rows change neither).
+    /// `next_row_id` is preserved (rowids stay monotonic).
     ///
     /// Returns the number of rows removed (the table's live row count immediately
     /// before the truncate: gross `record_count` minus still-live delete counts),
@@ -4549,10 +6123,11 @@ pub trait MetadataWriter: Send + Sync + std::fmt::Debug {
     /// serialize partition DDL against this, as the contract below already requires
     /// for writes.
     ///
-    /// Leaves `ducklake_table_stats` and the table-wide column statistics as they
-    /// are, as official's `DELETE` does: `record_count` stays the gross count of
-    /// rows ever inserted, the bounds only widen, and `next_row_id` is preserved
-    /// (rowids stay monotonic — retired ranges are never reused).
+    /// The retired files leave the statistics as the files official's `DELETE`
+    /// drops do: `record_count` falls by their rows, and the column statistics
+    /// are reset once it reaches zero and removed while rows remain. Retired
+    /// inlined rows change neither, and `next_row_id` is preserved (rowids stay
+    /// monotonic — retired ranges are never reused).
     /// The snapshot records `deleted_from_table` for retired files and
     /// `inlined_delete` for retired inlined rows. Advances the catalog head LAST.
     /// Returns the new snapshot id, or `None` if nothing was appended (a no-op —
@@ -4969,12 +6544,220 @@ pub trait MetadataWriter: Send + Sync + std::fmt::Debug {
     }
 }
 
+/// Captures the `tracing` events a closure emits on its own thread, for tests
+/// of what a migration reports.
+///
+/// The subscriber is the process's global default, not a scoped one. While a
+/// single scoped dispatcher is registered, tracing evaluates a callsite that
+/// another thread registers first against that thread's default alone, and
+/// caches `never` for it: a migration test of another backend running in
+/// parallel would silence a shared log line for good.
+#[cfg(test)]
+pub(crate) mod captured_log {
+    use std::cell::RefCell;
+    use std::fmt::Write as _;
+    use std::sync::Once;
+
+    thread_local! {
+        /// The events of this thread, while it is inside [`capture`].
+        static EVENTS: RefCell<Option<Vec<String>>> = const { RefCell::new(None) };
+    }
+
+    struct Capture;
+
+    struct Fields(String);
+
+    impl tracing::field::Visit for Fields {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            let _ = write!(self.0, " {}={value:?}", field.name());
+        }
+    }
+
+    impl tracing::Subscriber for Capture {
+        /// Decided per event, by the thread that emits it.
+        fn register_callsite(
+            &self,
+            _: &'static tracing::Metadata<'static>,
+        ) -> tracing::subscriber::Interest {
+            tracing::subscriber::Interest::sometimes()
+        }
+
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            EVENTS.with(|events| events.borrow().is_some())
+        }
+
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            let mut fields = Fields(event.metadata().level().to_string());
+            event.record(&mut fields);
+            EVENTS.with(|events| {
+                if let Some(events) = events.borrow_mut().as_mut() {
+                    events.push(fields.0);
+                }
+            });
+        }
+
+        fn enter(&self, _: &tracing::span::Id) {}
+
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    /// Run `run` and return its result with one line per event it emitted:
+    /// the level, then each field as ` name=value`.
+    pub(crate) fn capture<T>(run: impl FnOnce() -> T) -> (T, Vec<String>) {
+        static INSTALL: Once = Once::new();
+        INSTALL.call_once(|| {
+            tracing::subscriber::set_global_default(Capture)
+                .expect("no other global subscriber in this crate's unit tests");
+        });
+        // A callsite registered before the subscriber was installed cached
+        // `never`; recompute every callsite with it.
+        tracing::callsite::rebuild_interest_cache();
+        EVENTS.with(|events| *events.borrow_mut() = Some(Vec::new()));
+        let result = run();
+        let events = EVENTS.with(|events| events.borrow_mut().take().unwrap_or_default());
+        (result, events)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::DuckLakeError;
     use arrow::datatypes::Field;
     use std::sync::Arc;
+
+    /// Each snapshot's watermark is the next id a later snapshot allocated,
+    /// the head's past the last one, and never below an id in use at it.
+    #[test]
+    fn snapshot_watermarks_are_the_next_id_allocated() {
+        // Snapshot 1 allocates 0..=1, 2 none, 3 allocates 2, 5 allocates
+        // 3..=4; the head (6) is at 5.
+        let created = [(5, 3, 4), (1, 0, 1), (3, 2, 2)];
+        assert_eq!(
+            snapshot_watermarks(&[0, 1, 2, 3, 4, 5], &created, 5),
+            [0, 2, 2, 3, 3, 5]
+        );
+        // The rows of the ids snapshot 3 allocated are gone: snapshot 2
+        // takes the next id that survives, which official's value is not
+        // above.
+        assert_eq!(
+            snapshot_watermarks(&[1, 2, 4], &[(1, 0, 1), (5, 3, 4)], 5),
+            [3, 3, 3]
+        );
+        // Ids not allocated in commit order: a snapshot is never below one
+        // past the ids in use at it.
+        assert_eq!(
+            snapshot_watermarks(&[1, 2], &[(1, 7, 7), (2, 5, 5)], 8),
+            [8, 8]
+        );
+        assert_eq!(snapshot_watermarks(&[], &created, 5), Vec::<i64>::new());
+        assert_eq!(snapshot_watermarks(&[0, 1], &[], 4), [4, 4]);
+    }
+
+    #[test]
+    fn snapshot_watermark_updates_set_only_unset_values_in_batches() {
+        let snapshots = (0..501).collect::<Vec<i64>>();
+        let catalog = snapshots.iter().map(|id| id + 1).collect::<Vec<_>>();
+        let file = snapshots.iter().map(|id| id + 2).collect::<Vec<_>>();
+        let updates = snapshot_watermark_updates(&snapshots, &catalog, &file);
+        assert_eq!(updates.len(), 2);
+        assert!(updates[0].contains("COALESCE(next_catalog_id, CASE snapshot_id WHEN 0 THEN 1"));
+        assert!(updates[0].contains("COALESCE(next_file_id, CASE snapshot_id WHEN 0 THEN 2"));
+        assert!(updates[1].contains("WHEN 500 THEN 501"));
+        assert!(updates[1].contains("WHERE snapshot_id IN (500)"));
+    }
+
+    /// Each case names a commit whose catalog official leaves this way, read
+    /// with its CLI; the two without a recorded schema version follow
+    /// `WriteNewInlinedData` alone.
+    #[test]
+    fn inlined_insert_table_follows_official() {
+        let state = |latest: Option<(&str, i64)>,
+                     creation: Option<i64>,
+                     last_change: Option<i64>,
+                     schema_changes: bool,
+                     commit_schema_version: i64,
+                     previous_schema_version: i64| InlinedInsertState {
+            latest: latest.map(|(name, version)| (name.to_string(), version)),
+            creation,
+            last_change,
+            schema_changes,
+            commit_schema_version,
+            previous_schema_version,
+        };
+        let new = |schema_version, snapshot_schema_version| InlinedInsertTable::New {
+            schema_version,
+            snapshot_schema_version,
+        };
+        let latest = |name: &str| InlinedInsertTable::Latest(name.to_string());
+
+        // An unchanged table with its eager table.
+        assert_eq!(
+            inlined_insert_table(&state(Some(("t_1_1", 1)), Some(1), Some(1), false, 1, 1)),
+            latest("t_1_1")
+        );
+        // No recorded schema version: the latest table is current.
+        assert_eq!(
+            inlined_insert_table(&state(Some(("t_1_1", 1)), None, None, false, 4, 4)),
+            latest("t_1_1")
+        );
+        // A column added at limit 0 (version 2), then an insert: `_1_2`, and
+        // the snapshot takes version 3.
+        assert_eq!(
+            inlined_insert_table(&state(Some(("t_1_1", 1)), Some(1), Some(2), false, 2, 2)),
+            new(2, 3)
+        );
+        // The next insert finds that table.
+        assert_eq!(
+            inlined_insert_table(&state(Some(("t_1_2", 2)), Some(1), Some(2), false, 3, 3)),
+            latest("t_1_2")
+        );
+        // Created and altered at limit 0, no inlined table.
+        assert_eq!(
+            inlined_insert_table(&state(None, Some(1), Some(2), false, 3, 3)),
+            new(2, 4)
+        );
+        // Created at limit 0 and unchanged: a version of its own.
+        assert_eq!(
+            inlined_insert_table(&state(None, Some(3), Some(3), false, 4, 4)),
+            new(5, 5)
+        );
+        // A second changed table in a commit that took a version for the
+        // first: no further version.
+        assert_eq!(
+            inlined_insert_table(&state(None, Some(3), Some(4), false, 7, 6)),
+            new(4, 7)
+        );
+        // A second unchanged table in such a commit: another version.
+        assert_eq!(
+            inlined_insert_table(&state(None, Some(6), Some(6), false, 8, 7)),
+            new(9, 9)
+        );
+        // An unchanged table in a commit that records a schema version for
+        // another table: its creation version, and no further version.
+        assert_eq!(
+            inlined_insert_table(&state(None, Some(3), Some(3), true, 5, 4)),
+            new(3, 5)
+        );
+        // The commit itself changed the table's columns.
+        assert_eq!(
+            inlined_insert_table(&state(Some(("t_1_1", 1)), Some(1), Some(5), true, 5, 4)),
+            new(5, 5)
+        );
+        // No recorded schema version and no inlined table.
+        assert_eq!(
+            inlined_insert_table(&state(None, None, None, true, 5, 4)),
+            new(6, 6)
+        );
+    }
 
     fn proposed_def(name: &str, parent_index: Option<usize>) -> CatalogColumnDef {
         CatalogColumnDef {
@@ -4988,6 +6771,73 @@ mod tests {
             default_value_type: None,
             default_value_dialect: None,
         }
+    }
+
+    /// The rows DuckDB 2.0.1 inserts for fields added to a table of two rows:
+    /// `ADD COLUMN s STRUCT(x INT, y VARCHAR)`, `ADD COLUMN l INT[]` and
+    /// `ADD COLUMN d DOUBLE DEFAULT 1.5`.
+    #[test]
+    fn added_field_stats_match_official() {
+        let column =
+            |name: &str, ty: &str, parent: Option<usize>, default: Option<&str>| CatalogColumnDef {
+                ducklake_type: ty.to_string(),
+                initial_default: default.map(str::to_string),
+                ..proposed_def(name, parent)
+            };
+        let columns = [
+            column("a", "int32", None, None),
+            column("s", "struct", None, None),
+            column("x", "int32", Some(1), None),
+            column("y", "varchar", Some(1), None),
+            column("l", "list", None, None),
+            column("element", "int32", Some(4), None),
+            column("d", "float64", None, Some("1.5")),
+        ];
+        let ids = [1, 2, 3, 4, 5, 6, 7];
+        let rows = added_field_stats(&columns, &ids, &[2, 3, 4, 5, 6, 7].into(), 2);
+        let row = |id: i64| rows.iter().find(|row| row.column_id == id);
+        // Containers get no row; their leaves read NULL in the older rows.
+        assert!(row(2).is_none() && row(5).is_none());
+        for id in [3, 4, 6] {
+            let leaf = row(id).unwrap();
+            assert_eq!(leaf.contains_null, Some(true));
+            assert_eq!((&leaf.min_value, &leaf.max_value), (&None, &None));
+        }
+        let defaulted = row(7).unwrap();
+        assert_eq!(defaulted.contains_null, Some(false));
+        assert_eq!(defaulted.contains_nan, None);
+        assert_eq!(defaulted.min_value.as_deref(), Some("1.5"));
+        assert_eq!(defaulted.max_value.as_deref(), Some("1.5"));
+        // A column that was there before gets none.
+        assert!(row(1).is_none());
+        // An empty table holds no value of the default.
+        let rows = added_field_stats(&columns, &ids, &[7].into(), 0);
+        assert_eq!(rows[0].min_value, None);
+        assert_eq!(rows[0].contains_null, Some(false));
+    }
+
+    /// Official's `ApplyDroppedFileStats` arithmetic.
+    #[test]
+    fn dropped_files_lower_table_stats() {
+        let after = table_stats_after_dropped_files(Some(3), 625, 2, 300).unwrap();
+        assert_eq!(after.record_count, Some(1));
+        assert_eq!(after.file_size_bytes, Some(325));
+        assert!(after.live_rows_remain);
+        // No row left: the size is zero whatever was stored.
+        let after = table_stats_after_dropped_files(Some(2), 10, 2, 300).unwrap();
+        assert_eq!(
+            (after.record_count, after.file_size_bytes),
+            (Some(0), Some(0))
+        );
+        assert!(!after.live_rows_remain);
+        // A stale stored size is read back from the live files.
+        let after = table_stats_after_dropped_files(Some(5), 10, 2, 300).unwrap();
+        assert_eq!(after.file_size_bytes, None);
+        // An unknown count stays unknown, and may hold rows.
+        let after = table_stats_after_dropped_files(None, 500, 2, 300).unwrap();
+        assert_eq!(after.record_count, None);
+        assert!(after.live_rows_remain);
+        assert!(table_stats_after_dropped_files(Some(1), 500, 2, 300).is_err());
     }
 
     fn live_column(
@@ -5165,7 +7015,7 @@ mod tests {
             list.iter().map(|c| Some((*c).to_string())).collect()
         };
         let message = |ours: TableChanges, list: &[&str]| {
-            table_conflict(7, ours, &changes(list)).map(|e| e.to_string())
+            commit_conflict(7, ours, None, &changes(list)).map(|e| e.to_string())
         };
         let update = TableChanges {
             inserted_into: true,
@@ -5203,15 +7053,56 @@ mod tests {
                            transaction has altered it"
                 )
         );
-        assert!(
-            message(delete, &["merge_adjacent:7"])
-                .unwrap()
-                .contains("has compacted it")
-        );
-        // Changes to other tables, and deletions of Parquet rows by another
-        // transaction (checked per file), do not conflict at table level.
+        // Changes to other tables, and another transaction's deletions of
+        // Parquet rows or compaction (both checked per file), do not conflict
+        // at table level.
         assert_eq!(
-            message(delete, &["inserted_into_table:8", "deleted_from_table:7"]),
+            message(
+                delete,
+                &[
+                    "inserted_into_table:8",
+                    "deleted_from_table:7",
+                    "merge_adjacent:7",
+                    "rewrite_delete:7"
+                ]
+            ),
+            None
+        );
+        // Inlined deletions of Parquet rows conflict per file too, so another
+        // inlined delete of the table is no table-level conflict; a flush or
+        // an insert is.
+        let inlined_file_delete = TableChanges {
+            deleted_inlined_file_rows: true,
+            ..TableChanges::default()
+        };
+        assert_eq!(message(inlined_file_delete, &["inlined_delete:7"]), None);
+        assert!(
+            message(inlined_file_delete, &["inlined_delete:7,inline_flush:7"])
+                .unwrap()
+                .contains(
+                    "delete from table with index \"7\" - but another transaction has \
+                           flushed the inlined data"
+                )
+        );
+        assert!(
+            message(inlined_file_delete, &["inlined_insert:7"])
+                .unwrap()
+                .contains("has inserted into it")
+        );
+        // A compaction conflicts at table level only with a drop.
+        assert!(
+            message(TableChanges::compaction(), &["dropped_table:7"])
+                .unwrap()
+                .contains(
+                    "attempting to compact table with index \"7\" - but another transaction \
+                     has dropped it"
+                )
+        );
+        assert_eq!(
+            message(
+                TableChanges::compaction(),
+                &["inserted_into_table:7,altered_table:7,inline_flush:7"]
+            ),
             None
         );
         let inlined_delete = TableChanges {
@@ -5257,8 +7148,8 @@ mod tests {
             None
         );
         // A flush moving inlined deletions of Parquet rows into delete files
-        // deletes from the table (official's `AddDeletes`): an insert, alter or
-        // compaction conflicts, checked before the flush's own rules.
+        // deletes from the table (official's `AddDeletes`): an insert or an
+        // alter conflicts, checked before the flush's own rules.
         let file_delete = InlinedFlushFileDelete {
             data_file_id: 3,
             data_file_end: None,
@@ -5283,8 +7174,6 @@ mod tests {
             ("inserted_into_table:7", "inserted into it"),
             ("inlined_insert:7", "inserted into it"),
             ("altered_table:7", "altered it"),
-            ("merge_adjacent:7", "compacted it"),
-            ("rewrite_delete:7", "compacted it"),
             ("inline_flush:7,altered_table:7", "altered it"),
         ] {
             for table in [&deletes_only, &both] {
@@ -5309,14 +7198,246 @@ mod tests {
             ..rows_flush.clone()
         };
         let error = inlined_flush_table_conflict(
-            &[rows_8, deletes_only],
+            &[rows_8.clone(), deletes_only.clone()],
             &changes(&["inline_flush:8,inserted_into_table:7"]),
+            &OtherFileChanges::default(),
         )
         .unwrap()
         .to_string();
         assert!(
             error.contains("attempting to delete from table with index \"7\""),
             "{error}"
+        );
+        // The data file a flush writes a delete file for is checked before
+        // any table's flush: another transaction's delete file for it
+        // conflicts, an inlined deletion of it recorded since does not.
+        let untouched = OtherFileChanges {
+            existing: HashSet::from([3]),
+            ..OtherFileChanges::default()
+        };
+        let flush_files = |other: &OtherFileChanges, list: &[&str]| {
+            inlined_flush_table_conflict(
+                &[rows_8.clone(), deletes_only.clone()],
+                &changes(list),
+                other,
+            )
+            .map(|e| e.to_string())
+        };
+        let error = flush_files(
+            &OtherFileChanges {
+                deleted_from: HashSet::from([3]),
+                ..untouched.clone()
+            },
+            &["inline_flush:8,deleted_from_table:7"],
+        )
+        .unwrap();
+        assert!(
+            error.contains(
+                "attempting to delete from file with index \"3\" - but another transaction has \
+                 deleted from it"
+            ),
+            "{error}"
+        );
+        assert_eq!(
+            flush_files(
+                &OtherFileChanges {
+                    inlined_deleted: HashSet::from([3]),
+                    ..untouched
+                },
+                &["inlined_delete:7"],
+            ),
+            None
+        );
+    }
+
+    /// Official's per-file check (`CheckFileConflicts`): deletes of one data
+    /// file conflict whether written to a delete file or inlined, a compaction
+    /// conflicts with a delete of a file it rewrites and a delete with a
+    /// compaction of its file, and other files of the table do not conflict.
+    #[test]
+    fn file_conflicts_follow_official_rules_and_wording() {
+        let kinds = |list: &[&str]| -> HashSet<String> {
+            list.iter().map(|kind| (*kind).to_string()).collect()
+        };
+        let change = |data_file_id, kind, read| FileChange {
+            data_file_id,
+            kind,
+            read_delete_file: read,
+        };
+        let existing = |ids: &[i64]| OtherFileChanges {
+            existing: ids.iter().copied().collect(),
+            base_next_file_id: Some(100),
+            ..OtherFileChanges::default()
+        };
+        let message = |ours: &FileChanges, other: &OtherFileChanges, list: &[&str]| {
+            file_conflict(7, ours, other, &kinds(list)).map(|e| e.to_string())
+        };
+        let conflict = |action: &str, file: i64, described: &str| {
+            Some(
+                DuckLakeError::Conflict(format!(
+                    "Transaction conflict - attempting to {action} with index \"{file}\" - but \
+                     another transaction has {described}"
+                ))
+                .to_string(),
+            )
+        };
+        let delete = FileChanges::from(vec![
+            change(9, FileChangeKind::Delete, Some(None)),
+            change(4, FileChangeKind::Delete, Some(None)),
+        ]);
+        // Another transaction's delete file or drop of the same file.
+        let deleted = OtherFileChanges {
+            deleted_from: HashSet::from([9]),
+            ..existing(&[4, 9])
+        };
+        assert_eq!(
+            message(&delete, &deleted, &["deleted_from_table"]),
+            conflict("delete from file", 9, "deleted from it")
+        );
+        // Its inlined deletion of the same file.
+        let inlined = OtherFileChanges {
+            inlined_deleted: HashSet::from([4, 9]),
+            ..existing(&[4, 9])
+        };
+        assert_eq!(
+            message(&delete, &inlined, &["inlined_delete"]),
+            conflict("delete from file", 4, "deleted from it")
+        );
+        // Deletions of other files of the table.
+        let elsewhere = OtherFileChanges {
+            deleted_from: HashSet::from([5]),
+            inlined_deleted: HashSet::from([6]),
+            ..existing(&[4, 9])
+        };
+        assert_eq!(
+            message(
+                &delete,
+                &elsewhere,
+                &["deleted_from_table", "inlined_delete"]
+            ),
+            None
+        );
+        // A rewrite ended the file; a merge removed its row.
+        assert_eq!(
+            message(&delete, &deleted, &["rewrite_delete"]),
+            conflict("delete from file", 9, "compacted it")
+        );
+        assert_eq!(
+            message(&delete, &existing(&[9]), &["merge_adjacent"]),
+            conflict("delete from file", 4, "compacted it")
+        );
+        // A delete file the statement did not read, begun at or before the
+        // base snapshot: a flush or a rewrite dates it to its first deletion.
+        let replaced = OtherFileChanges {
+            live_delete_files: HashMap::from([(4, 77)]),
+            ..existing(&[4, 9])
+        };
+        assert_eq!(
+            message(&delete, &replaced, &["deleted_from_table"]),
+            conflict("delete from file", 4, "deleted from it")
+        );
+        let read = FileChanges::of_delete(4, Some(77));
+        assert_eq!(message(&read, &replaced, &["deleted_from_table"]), None);
+        // A truncate reads no delete file, so it cannot name such a file; the
+        // change to its table conflicts instead, as a merge of it does.
+        let truncate = FileChanges::truncated([4]);
+        assert_eq!(message(&truncate, &replaced, &["deleted_from_table"]), None);
+        let delete_from = TableChanges {
+            deleted_from: true,
+            ..TableChanges::default()
+        };
+        for (change, described) in
+            [("deleted_from_table:7", "deleted from it"), ("merge_adjacent:7", "compacted it")]
+        {
+            let error = commit_conflict(
+                7,
+                delete_from,
+                Some((&truncate, &replaced)),
+                &[Some(change.to_string())],
+            )
+            .unwrap()
+            .to_string();
+            assert!(
+                error.contains(&format!(
+                    "attempting to delete from table with index \"7\" - but another \
+                     transaction has {described}"
+                )),
+                "{error}"
+            );
+        }
+        // A compaction against a delete, an inlined delete and a compaction.
+        let compact = FileChanges::from(vec![change(9, FileChangeKind::Compact, Some(None))]);
+        assert_eq!(
+            message(&compact, &deleted, &["deleted_from_table"]),
+            conflict("compact file", 9, "deleted from it")
+        );
+        assert_eq!(
+            message(&compact, &inlined, &["inlined_delete"]),
+            conflict("compact file", 9, "deleted from it")
+        );
+        assert_eq!(
+            message(&compact, &existing(&[]), &["merge_adjacent"]),
+            conflict("compact file", 9, "compacted it")
+        );
+        assert_eq!(message(&compact, &elsewhere, &["deleted_from_table"]), None);
+        // The delete file a flush writes: another delete file conflicts, an
+        // inlined deletion recorded since does not.
+        let flush = FileChanges::from(vec![change(9, FileChangeKind::FlushedDelete, Some(None))]);
+        assert_eq!(
+            message(&flush, &deleted, &["deleted_from_table"]),
+            conflict("delete from file", 9, "deleted from it")
+        );
+        assert_eq!(message(&flush, &inlined, &["inlined_delete"]), None);
+        // A file the catalog did not hold at the base snapshot: a merge or a
+        // flush wrote it since.
+        let later = FileChanges::of_delete(100, None);
+        assert_eq!(
+            message(&later, &existing(&[100]), &["merge_adjacent"]),
+            conflict("delete from file", 100, "compacted it")
+        );
+        assert_eq!(
+            message(&later, &existing(&[100]), &["inline_flush"]),
+            conflict("delete from table", 7, "flushed the inlined data")
+        );
+        assert_eq!(
+            message(&later, &existing(&[100]), &["deleted_from_table"]),
+            None
+        );
+        // A delete file the statement did not read conflicts whatever the
+        // ledger records, after every table rule.
+        let delete_from = TableChanges {
+            deleted_from: true,
+            ..TableChanges::default()
+        };
+        assert_eq!(
+            commit_conflict(7, delete_from, Some((&delete, &replaced)), &[]).map(|e| e.to_string()),
+            conflict("delete from file", 4, "deleted from it")
+        );
+        assert!(
+            commit_conflict(
+                7,
+                delete_from,
+                Some((&delete, &replaced)),
+                &[Some("inserted_into_table:7".to_string())]
+            )
+            .unwrap()
+            .to_string()
+            .contains("delete from table with index \"7\"")
+        );
+        // A catalog that does not record the base snapshot's file ids
+        // cannot tell such a file apart.
+        let unrecorded = OtherFileChanges {
+            base_next_file_id: None,
+            ..existing(&[100])
+        };
+        assert_eq!(message(&later, &unrecorded, &["merge_adjacent"]), None);
+        // Delete files and ended files are compared only when another
+        // transaction deleted from or compacted the table; inlined deletions
+        // are compared whatever the ledger records.
+        assert_eq!(message(&delete, &deleted, &["inserted_into_table"]), None);
+        assert_eq!(
+            message(&delete, &inlined, &[]),
+            conflict("delete from file", 4, "deleted from it")
         );
     }
 

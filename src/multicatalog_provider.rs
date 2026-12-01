@@ -15,7 +15,7 @@ use arrow::record_batch::RecordBatch;
 
 use crate::Result;
 use crate::catalog_read_transaction::ReadTransaction;
-use crate::catalog_version::{MULTICATALOG, require_readable};
+use crate::catalog_version::{MULTICATALOG, require_readable_multicatalog};
 use crate::metadata_provider::{
     ColumnTag, ColumnWithTable, ConsistentRead, DataFileChange, DeleteFileChange,
     DuckLakeFileColumnStatistics, DuckLakeFileData, DuckLakeFileMetadata, DuckLakeInlinedData,
@@ -42,7 +42,7 @@ use crate::metadata_provider_postgres::{
 };
 use crate::partition::PartitionSpec;
 use crate::sort::SortSpec;
-use crate::stats_filter::StatsFilter;
+use crate::stats_filter::{StatKind, StatsFilter, known_count_sql};
 use sqlx::AssertSqlSafe;
 use sqlx::Row;
 use sqlx::pool::PoolConnection;
@@ -691,9 +691,10 @@ impl MulticatalogProvider {
     async fn require_readable(&self) -> Result<()> {
         self.readable
             .get_or_try_init(|| async {
-                require_readable(
+                require_readable_multicatalog(
                     &crate::metadata_provider_postgres::catalog_state(&self.pool, &MULTICATALOG)
                         .await?,
+                    "migrate_multicatalog_schema",
                 )
             })
             .await?;
@@ -1204,6 +1205,8 @@ impl MulticatalogProvider {
 fn listing_page_sql(listing: &str, statistics: bool, partition_values: bool) -> String {
     const STATISTICS_ORDER: &str = "s.column_id, s.column_size_bytes, s.value_count, \
         s.null_count, s.min_value, s.max_value, s.contains_nan";
+    let value_count = known_count_sql("s.", StatKind::ValueCount);
+    let null_count = known_count_sql("s.", StatKind::NullCount);
     let (statistics_columns, statistics_join) = if statistics {
         (
             "page_statistics.column_ids, page_statistics.column_sizes,
@@ -1216,9 +1219,10 @@ fn listing_page_sql(listing: &str, statistics: bool, partition_values: bool) -> 
                  SELECT array_agg(s.column_id::bigint ORDER BY {STATISTICS_ORDER}) AS column_ids,
                         array_agg(s.column_size_bytes::bigint ORDER BY {STATISTICS_ORDER})
                             AS column_sizes,
-                        array_agg(s.value_count::bigint ORDER BY {STATISTICS_ORDER})
+                        array_agg(({value_count})::bigint ORDER BY {STATISTICS_ORDER})
                             AS value_counts,
-                        array_agg(s.null_count::bigint ORDER BY {STATISTICS_ORDER}) AS null_counts,
+                        array_agg(({null_count})::bigint ORDER BY {STATISTICS_ORDER})
+                            AS null_counts,
                         array_agg(s.min_value::text ORDER BY {STATISTICS_ORDER}) AS min_values,
                         array_agg(s.max_value::text ORDER BY {STATISTICS_ORDER}) AS max_values,
                         array_agg(s.contains_nan ORDER BY {STATISTICS_ORDER}) AS contains_nans
@@ -1514,7 +1518,7 @@ impl MetadataProvider for MulticatalogProvider {
             let rows = self
                 .read_all(
                     sqlx::query(
-                        "SELECT s.snapshot_id, s.snapshot_time, s.schema_version
+                        "SELECT s.snapshot_id, s.snapshot_time AT TIME ZONE 'UTC', s.schema_version
                  FROM ducklake_snapshot s
                  JOIN ducklake_catalog_snapshot_map m ON m.snapshot_id = s.snapshot_id
                  WHERE m.catalog_id = $1
@@ -1542,6 +1546,17 @@ impl MetadataProvider for MulticatalogProvider {
 
     fn snapshot_ids_are_consecutive(&self) -> bool {
         false
+    }
+
+    fn newest_snapshot_id(&self) -> Result<i64> {
+        block_on(async {
+            let row = self
+                .read_one(sqlx::query(
+                    "SELECT COALESCE(MAX(snapshot_id), 0) FROM ducklake_snapshot",
+                ))
+                .await?;
+            Ok(row.try_get(0)?)
+        })
     }
 
     fn table_first_snapshot(&self, table_id: i64) -> Result<Option<i64>> {
@@ -1620,7 +1635,7 @@ impl MetadataProvider for MulticatalogProvider {
                 .read_all(
                     sqlx::query(
                         "SELECT snapshot.snapshot_id,
-                        snapshot.snapshot_time::text AS snapshot_time,
+                        (snapshot.snapshot_time AT TIME ZONE 'UTC')::text AS snapshot_time,
                         changes.changes_made,
                         changes.author,
                         changes.commit_message,
@@ -1641,7 +1656,9 @@ impl MetadataProvider for MulticatalogProvider {
                 .map(|row| {
                     Ok(SnapshotChangeMetadata {
                         snapshot_id: row.try_get("snapshot_id")?,
-                        timestamp: row.try_get("snapshot_time")?,
+                        timestamp: row
+                            .try_get::<Option<String>, _>("snapshot_time")?
+                            .map(crate::metadata_provider::listed_snapshot_time),
                         changes_made: row.try_get("changes_made")?,
                         author: row.try_get("author")?,
                         commit_message: row.try_get("commit_message")?,

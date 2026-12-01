@@ -355,6 +355,14 @@ fn parse_statistic_scalar(
         return None;
     }
 
+    // A zoned timestamp bound with no UTC offset was written while the column
+    // had no zone: its instant depends on the time zone it is read in, so
+    // official leaves it unknown.
+    if matches!(data_type, DataType::Timestamp(_, Some(_))) && !zoned_bound_names_its_instant(value)
+    {
+        return None;
+    }
+
     let parsed = parse_ducklake_scalar(value, data_type);
 
     if parsed.is_none() {
@@ -366,6 +374,25 @@ fn parse_statistic_scalar(
         );
     }
     parsed
+}
+
+/// Whether `bound`, the text of a zoned timestamp bound, names one instant: an
+/// integer count since the epoch, or a date and time with a UTC offset
+/// (`+00`, `-05:30`, `Z`).
+fn zoned_bound_names_its_instant(bound: &str) -> bool {
+    let bound = bound.trim();
+    if bound.parse::<i64>().is_ok() {
+        return true;
+    }
+    // The time starts at the first space or `T` after the year.
+    bound
+        .char_indices()
+        .skip(1)
+        .find(|(_, c)| *c == ' ' || *c == 'T')
+        .is_some_and(|(index, _)| {
+            let time = bound[index + 1..].replace("(BC)", "");
+            time.contains(['+', '-', 'Z'])
+        })
 }
 
 fn validate_column_defaults(columns: &[DuckLakeTableColumn]) -> Result<HashMap<String, Expr>> {
@@ -656,7 +683,8 @@ fn build_datafusion_statistics(
 
     // Per-file row counts are snapshot-aware and exact when all required
     // counts are present. Fall back to the current-table counter, an upper
-    // bound: `ducklake_table_stats.record_count` counts every row ever inserted.
+    // bound: `ducklake_table_stats.record_count` still counts rows deleted from
+    // files that stay live, and deleted inlined rows.
     let mut row_total = Some(0usize);
     for file in table_files {
         let value = file_row_count(file, file_column_rows.get(&file.data_file_id));
@@ -699,8 +727,9 @@ fn build_datafusion_statistics(
         let output = &mut table_statistics.column_statistics[index];
 
         // Table-column rows are not snapshot-versioned. Only use them for the
-        // current table generation, and mark bounds inexact: they only widen, so
-        // deletes, retired files and truncates leave them wider than the rows.
+        // current table generation, and mark bounds inexact: they only widen
+        // while the table's files stay live, so deletes leave them wider than
+        // the rows.
         if use_current_table_statistics && let Some(raw) = table_column_rows.get(&column.column_id)
         {
             if raw.contains_null == Some(false) {
@@ -2278,8 +2307,7 @@ impl DuckLakeTable {
     /// hold rows also read inlined, so both are read again. Official DuckLake
     /// reads a scan's inlined rows and files in this order where each of its
     /// statements commits on its own (`DuckLakeMultiFileList::ReadCommittedFiles`
-    /// under `CommitsEachStatement`, in official DuckLake newer than the
-    /// extension DuckDB 1.5.5 loads).
+    /// under `CommitsEachStatement`).
     fn scan_catalog_reads(
         &self,
         with_row_ids: bool,
@@ -2369,9 +2397,9 @@ impl DuckLakeTable {
     }
 
     fn hive_partition_raw_value<'a>(resolved_path: &'a str, source_name: &str) -> Option<&'a str> {
-        // Match DuckDB v1.5.5 HivePartitioning::Parse: scan the raw object key,
+        // Match DuckDB v2.0.1 HivePartitioning::Parse: scan the raw object key,
         // compare raw keys, and leave URL decoding to the value conversion
-        // https://github.com/duckdb/duckdb/blob/v1.5.5/src/common/hive_partitioning.cpp
+        // https://github.com/duckdb/duckdb/blob/v2.0.1/src/common/hive_partitioning.cpp
         let mut partition_start = 0;
         let mut equality_sign = 0;
         let mut candidate_partition = true;
@@ -8026,8 +8054,9 @@ mod tests {
         )?;
         assert_eq!(provider.eager_file_reads.load(Ordering::Relaxed), 0);
         let statistics = table.statistics().unwrap();
-        // `record_count` counts every row ever inserted and the table-wide
-        // bounds only widen, so both are upper bounds.
+        // `record_count` still counts deleted rows of live files and the
+        // table-wide bounds only widen while rows remain, so both are upper
+        // bounds.
         assert_eq!(statistics.num_rows, Precision::Inexact(1_000_000));
         assert_eq!(
             statistics.column_statistics[0].min_value,
@@ -9555,8 +9584,8 @@ mod tests {
             let column = &statistics.column_statistics[0];
             // Both bounds are gated: negative NaN sits below a recorded min just
             // as positive NaN sits above a recorded max, and `contains_nan`
-            // does not record the sign. Table-wide bounds only widen, so a
-            // usable bound is inexact.
+            // does not record the sign. Table-wide bounds only widen while the
+            // table's files stay live, so a usable bound is inexact.
             let expected_min = if max_usable {
                 Precision::Inexact(ScalarValue::Float64(Some(1.0)))
             } else {
@@ -9710,6 +9739,23 @@ mod tests {
         let msg = err.to_string();
         assert!(msg.contains("bad.parquet"));
         assert!(msg.contains(&i64::MIN.to_string()));
+    }
+
+    #[test]
+    fn a_zoned_bound_without_an_offset_is_unknown() {
+        for (bound, names) in [
+            ("2020-06-15 12:00:00", false),
+            ("2020-06-15T12:00:00.5", false),
+            ("2020-06-15", false),
+            ("0044-03-15 (BC) 00:00:00", false),
+            ("2020-06-15 12:00:00+00", true),
+            ("2020-06-15 12:00:00-05:30", true),
+            ("2020-06-15T12:00:00Z", true),
+            ("0044-03-15 (BC) 00:00:00+00", true),
+            ("1592222400000000000", true),
+        ] {
+            assert_eq!(zoned_bound_names_its_instant(bound), names, "{bound}");
+        }
     }
 
     #[test]

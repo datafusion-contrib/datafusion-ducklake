@@ -158,18 +158,19 @@ async fn geometry_is_never_inlined(metadata: &Metadata, data: &Path, side: &Side
         "a staged commit wrote Parquet"
     );
 
-    // The deletion of the old version is an inlined file deletion.
+    // The old version was its file's only row, so that file ends, as
+    // official's does.
     run_sql(side, "UPDATE lake.main.g SET id = id + 10 WHERE id = 1").await;
     assert_eq!(
         storage(metadata, "g"),
-        (0, 4),
+        (0, 3),
         "UPDATE wrote its new row version to Parquet"
     );
 
     run_sql(side, "UPDATE lake.main.n SET id = 5").await;
     assert_eq!(
         storage(metadata, "n"),
-        (0, 2),
+        (0, 1),
         "a nested GEOMETRY is refused too"
     );
 
@@ -180,7 +181,7 @@ async fn geometry_is_never_inlined(metadata: &Metadata, data: &Path, side: &Side
         &format!("INSERT INTO lake.main.g VALUES (4, X'{POINT_1_2}')"),
     )
     .await;
-    assert_eq!(storage(metadata, "g"), (0, 5));
+    assert_eq!(storage(metadata, "g"), (0, 4));
 
     run_sql(side, "INSERT INTO lake.main.plain VALUES (2, X'02')").await;
     assert_eq!(storage(metadata, "plain"), (1, 0), "BLOB still inlines");

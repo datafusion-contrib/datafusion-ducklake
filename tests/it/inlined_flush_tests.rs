@@ -1076,9 +1076,8 @@ mod sqlite {
     }
 
     /// A change-feed window spanning flushed history reports what it reported
-    /// before the flush: each update as its pre- and postimage, once. Official
-    /// DuckLake (DuckDB 1.5.5) diverges here — after the flush its window repeats
-    /// the first update's rows and reports the second update as an insert.
+    /// before the flush: each update as its pre- and postimage, once, as
+    /// official DuckLake's does.
     #[tokio::test(flavor = "multi_thread")]
     async fn change_feed_across_a_flush_is_unchanged() {
         let dir = TempDir::new().unwrap();
@@ -1832,7 +1831,7 @@ mod sqlite {
     }
 
     /// With `hive_file_pattern` off, a partitioned flush writes flat files that
-    /// still carry their partition values (official DuckDB 1.5.6's fixed flush).
+    /// still carry their partition values, as official's flush does (DuckDB 2.0.1).
     #[tokio::test(flavor = "multi_thread")]
     async fn flush_honours_hive_file_pattern() {
         let dir = TempDir::new().unwrap();

@@ -73,20 +73,85 @@ commands schedule and delete every path the expiring catalog holds.
 
 ### Catalog layout version and migration
 
-Writers migrate only catalogs this crate created, and only when asked. **This differs from
-official DuckLake**, which records the DuckLake version it wrote in `ducklake_metadata.version`
-and migrates from it when attached with `AUTOMATIC_MIGRATION`.
+A catalog carries two versions: official's **DuckLake format** in `ducklake_metadata.version`,
+and **this crate's layout version**. `docs/catalog-format-and-migration.md` has the full model.
 
-- A catalog this crate creates records its own layout version in `ducklake_metadata`, under
+Writers follow a catalog's DuckLake format, as official does, and convert it only when asked.
+Writers migrate only catalogs this crate created, and only when asked. **This differs from
+official DuckLake**, which has one `version` and migrates from it when attached with
+`AUTOMATIC_MIGRATION`.
+
+- A catalog this crate creates has the DuckLake 1.1 shape and records `version = 1.1`, so
+  official DuckDB reads and writes it in that format. DuckDB 1.5 cannot attach it.
+  `new_with_init_format` creates a `1.0` catalog instead, as official's `DUCKLAKE_VERSION '1.0'`
+  does; it has official's 1.0 tables and records `version = 1.0`.
+- A single-catalog writer writes the format the catalog records: `1.0` or `1.1`. A catalog that
+  records none is `1.0`, as official treats it; that is every catalog a release before this one
+  created. It stays `1.0` and stays writable.
+- A catalog this crate created that records any other format (official migrated it further) is
+  refused by writers.
+- `migrate_to_ducklake_format` on each single-catalog writer converts a `1.0` catalog to `1.1`
+  with the steps of official's own migration; its result is compared with official's table by
+  table. It is opt-in and idempotent, and no release requires it. It is the only way to convert
+  a catalog an earlier release of this crate created: such a catalog records no `version`, which
+  official reads as `1.0` and never migrates, so attaching it with `AUTOMATIC_MIGRATION`
+  changes nothing, although official's own error for a 1.1-only feature suggests that. Official's
+  migration also fails on a DuckDB-file catalog with an index from `set_inlined_index_columns`.
+- A `1.0` catalog refuses a new `TIMESTAMPTZ_NS` column, as official does; the columns it has
+  keep working. Convert the catalog to `1.1` to create one.
+- A schema nested in another, which official creates only in a `1.1` catalog, reads under its
+  path: `b` in `a` is the schema `a.b`. A plain name is a top-level schema. **Writers differ
+  from official:** they commit nothing to a catalog while it holds a nested schema.
+- Comments official stores on a view's columns (`ducklake_view_column_tag`) are not read.
+- A catalog this crate creates also records its own layout version in `ducklake_metadata`, under
   `datafusion_ducklake_version` (single-catalog layouts) or
-  `datafusion_ducklake_multicatalog_version` (PostgreSQL multicatalog). It never writes
-  official's `version`. The crate's layout versions follow its own releases, not official's.
+  `datafusion_ducklake_multicatalog_version` (PostgreSQL multicatalog). The crate's layout
+  versions follow its own releases, not official's, and `migrate` never changes the format.
   Beside it, `datafusion_ducklake_min_version` (or
   `datafusion_ducklake_multicatalog_min_version`) records the oldest layout version whose
   release may still read and write the catalog. A release raises it only for a change an older
   release would read, write or clean up wrongly; an addition older releases can ignore, such
   as an index or a nullable column whose NULL keeps the old meaning, leaves it. It never goes
   down. Official has one `version` that must match exactly; it has no minimum.
+- Single-catalog layout version 3, with minimum version 3, does what follows; the writer's
+  `migrate` brings a catalog an earlier release created to it, so stop every older release
+  before migrating. There is no rollback. Release 0.9 checks no layout version and must not
+  open the catalog again.
+  - Snapshot and deletion-schedule times (`snapshot_time`, `schedule_start`) are declared as
+    official declares them: `TIMESTAMPTZ` on DuckDB and PostgreSQL, text with a UTC offset on
+    SQLite. Official reads and writes them as the same instants in any session time zone.
+    `migrate` keeps every stored instant. A time official wrote into a crate catalog from a
+    session not in UTC before the migration was that session's wall time; it cannot be told
+    apart and is converted as UTC. A MySQL catalog holds them in `DATETIME(6)`, as official's
+    does: official writes its session's wall time and reads in the reader's zone, and this crate
+    writes and reads UTC, so run official in a UTC session there.
+  - The inlined `timestamptz` columns of a DuckDB-file catalog are declared `TIMESTAMPTZ`, as
+    official declares them.
+  - `ducklake_schema_versions` has no unique constraint, as official's has none.
+  - Table column statistics cover inlined rows. Release 0.9 left inlined rows out of them on
+    SQLite, DuckDB and MySQL, where it inlined, and official, which trusts them, then skipped
+    those rows under a filter; `migrate` merges them in. Its PostgreSQL writer never inlined.
+  - Every snapshot records `next_catalog_id` and `next_file_id`, which official reads on time
+    travel and expiry: on SQLite, MySQL and PostgreSQL an earlier release left them empty on all
+    but the newest snapshot. A DuckDB-file catalog's older snapshots keep the values `1` and `0`
+    its column defaults gave them; official reads those without error. A table whose older inlined rows hold no value for a column added since keeps that
+    column's bounds unknown.
+- A PostgreSQL multicatalog store has one shape, DuckLake 1.1's, and records `version = 1.1` for
+  the shared writer code; official still cannot attach it. It has no 1.0 form and no
+  `migrate_to_ducklake_format`: `migrate_multicatalog_schema` converts a store an earlier release
+  created (multicatalog layout version 3, minimum 3), and declares `snapshot_time` and
+  `schedule_start` `TIMESTAMPTZ`, keeping every instant. The migration runs in several
+  transactions, under an advisory lock, and renames inlined-data columns in batches, since
+  PostgreSQL's lock table is bounded, so it is resumable, not atomic: stop every reader and
+  writer first, rerun it after an interruption, and do not roll back. Its time grows with the
+  number of inlined data tables (`SELECT count(*) FROM ducklake_inlined_data_tables`); time it
+  on a copy of a large store first. Until it finishes, readers and writers of this release
+  refuse the store with `MigrationRequired`. A store holding an inlined data table with a user
+  column named like a 1.1 system column cannot be converted, as official refuses it.
+  `ducklake_view_column_tag` is `ducklake_catalog_view_column_tag` there.
+  `ducklake_snapshot.next_file_id` is the position of the store's shared data-file id sequence
+  at the snapshot's commit, not a per-catalog counter; the per-file conflict rule reads it as
+  official reads its own.
 - Opening a writer reads those rows and official's `version` and runs no DDL. A catalog at the
   current layout version opens as it is. `initialize_schema` (and `new_with_init`,
   `initialize_multicatalog_schema`, `MulticatalogManager::connect`) creates a catalog in a
@@ -105,9 +170,10 @@ and migrates from it when attached with `AUTOMATIC_MIGRATION`.
   (it has `version` and no crate layout version) is refused, and nothing changes it. A
   single-catalog writer also refuses a multicatalog store, and the reverse.
 - Official DuckDB can read and write a catalog this crate created (see *Official DuckDB can
-  write a catalog this crate created* below), but neither engine migrates the other's
-  catalogs: official sees no `version` on one this crate created and applies none of its own
-  migrations to it.
+  write a catalog this crate created* below). This crate never migrates a catalog official
+  created. Official applies no migration to a catalog that records no `version`; one that
+  records a format is official's to migrate when the user attaches it with
+  `AUTOMATIC_MIGRATION`.
 - Read providers check the version once, before their first catalog read, as official checks
   once per `ATTACH`; `MulticatalogProvider` checks when it is built. A reader refuses only a
   catalog a newer release wrote whose minimum version is above this release's. A catalog at an
@@ -181,6 +247,7 @@ the read backend: `--no-default-features --features metadata-duckdb` (requires
 | Decimal (precision & scale)           |    ✅     |                                                              |
 | Geometry                              |    ✅     | Mapped to `Binary` (WKB)                                     |
 | Complex / nested (list, struct, map)  | Supported | Recursive types, nullable evolution, inlining; no pruning       |
+| `NULL` type                           | Read only | An Arrow `Null` column is written as `varchar`                  |
 | Variant                               |    ❌     | Tables with a `VARIANT` column cannot be read                |
 
 ### Column defaults
@@ -479,11 +546,14 @@ settings, including `execution.time_zone`, are not inherited.
   reach its update, so its choice follows its join plan: the first source
   row when the source is larger than the target, often the last otherwise.
 - **Storage**: everything commits in one snapshot. Updated rows keep their row
-  IDs and are inlined under the scoped `data_inlining_row_limit`; inserted
-  rows draw new row IDs and go to Parquet, one file set per `INSERT` action,
-  in the table's partition layout and in source order. Like official's
-  `MERGE`, it does not sort them by `SET SORTED BY`; official writes them in
-  its join's output order, so their row IDs can differ.
+  IDs; inserted rows draw new ones. Each action stores its rows as a statement
+  of its own would: inlined when the action writes at most the scoped
+  `data_inlining_row_limit` (the limit applies per action, not to their sum),
+  else written to Parquet in the table's partition layout. An `INSERT`
+  action's rows are laid out in the table's `SET SORTED BY` order wherever an
+  `INSERT` sorts. Parquet files draw their row IDs before inlined rows. On an
+  unsorted table inserted rows keep source order; official writes them in its
+  join's output order, so their row IDs can differ.
 - **Backends**: SQLite, DuckDB, MySQL, and multi‑catalog PostgreSQL. The
   single‑catalog PostgreSQL writer runs a `MERGE` that only inserts.
 
@@ -544,7 +614,7 @@ Empty transactions, zero-row staging calls, and empty delete sets are no-ops.
 They add no result entry or snapshot. Staged inline deletes group row IDs by
 physical table, ignore missing identities, and exclude rows inserted in the
 same snapshot. Separate checks reject concurrent changes, including inline
-deletes and flushes. New inline-delete paths leave the gross metadata record
+deletes and flushes. New inline-delete paths leave the metadata record
 count unchanged; query counts come from the visible rows.
 
 MySQL resolves the inline schema version while holding the commit's counter
@@ -574,9 +644,8 @@ built with `SQLOptions::with_allow_dml(false)`. DataFusion hands a table functio
 arguments without their names, so it takes only the catalog name and flushes every
 table.
 
-The flush matches official (DuckDB 1.5.5, with DuckDB 1.5.6's `hive_file_pattern`
-fix) on every writable backend. One snapshot covers every table and records
-`deleted_from_table:<id>` and `inline_flush:<id>`. Each inlined table becomes
+The flush matches official (DuckDB 2.0.1) on every writable backend. One snapshot covers
+every table and records `deleted_from_table:<id>` and `inline_flush:<id>`. Each inlined table becomes
 Parquet files: one per partition of the spec in effect when its rows were inserted,
 in Hive directories unless `hive_file_pattern` is `false`, or for an unpartitioned
 table files rolled over at the table's `target_file_size`. Rows are ordered by the table's current sort order,
@@ -609,26 +678,16 @@ official's binder rejects the column.
 
 Differences from official:
 
-- When the retired file's delete file has ended, official writes a second delete
-  file that never ends beside it (duckdb/ducklake#1406, fixed on upstream main by
-  duckdb/ducklake#1489, not in 1.5.6), and time travel to the snapshots both cover reads
-  duplicated rows and resurrects the ended file's deletions; its change feeds report
-  those deletions again at the rewrite's snapshot, and in every window starting after
-  the second delete file begins, dated at the first one's begin snapshot. Repro with
-  DuckDB 1.5.5
-  on SQLite metadata: with the limit at `0`, insert six rows and delete one; set the
-  limit to `10` and delete another; run `ducklake_rewrite_data_files` with
-  `delete_threshold => 0.0`, then flush; `AT (VERSION => 4)` goes from
-  `[1, 2, 3, 4]` to `[1, 1, 2, 2, 3, 3, 4, 4, 5, 6]`. Here the deletions merge into
-  the ended delete file, which the merged file replaces with the same end. When the
-  merged file would overlap an earlier delete file of the data file (a chain an older
-  writer left), or a deletion is later than the delete file's end, the deletions stay
-  inlined and every snapshot reads them correctly; if DuckDB later flushes such a
-  catalog, it hits official's bug.
-- A position both an inlined deletion and the existing delete file record (official
-  commits two concurrent `DELETE`s of one row so) keeps the earlier snapshot in the
+- When the retired file's delete file has ended, the deletions merge into it, as in
+  official, and the merged file that replaces it keeps its end (the retirement's
+  snapshot), where official's merged file has no end; every snapshot reads the same
+  rows either way. When the merged file would overlap an earlier delete file of the
+  data file (a chain an older writer left), or a deletion is later than the delete
+  file's end, the deletions stay inlined and every snapshot reads them correctly.
+- A position both an inlined deletion and the existing delete file record (a catalog
+  an older writer left can hold one) keeps the earlier snapshot in the
   merged file. Official keeps the inlined deletion's, so time travel to the snapshots
-  between them reads the row again after the flush. Repro with DuckDB 1.5.5, two
+  between them reads the row again after the flush. DuckDB 1.5.5 makes such a pair, with two
   sessions on one catalog with the limit at `5`: insert 100 rows; in one session
   `BEGIN` and delete row 5; in the other delete rows below 20 (a delete file); commit
   the first; after `CALL ducklake_flush_inlined_data`, the snapshot of the delete
@@ -642,25 +701,6 @@ Differences from official:
 - Arrow 59 cannot write `Interval(MonthDayNano)` to Parquet, so a catalog holding
   such inlined values fails the flush with an `Unsupported` error and keeps its
   rows inlined.
-- A change feed over a window that spans flushed history reports what it reported
-  before the flush. Official's does not, an upstream bug (duckdb/ducklake#1572): after a flush, its
-  `ducklake_table_changes` over a window holding two `UPDATE`s of one inlined row
-  repeats the first update's rows and reports the second as an `insert`. Windows of
-  one snapshot agree. Repro with DuckDB 1.5.5: set the limit to `5`, insert one
-  row, update it twice, and compare `ducklake_table_changes('lake', 'main', 't', 3, 4)`
-  before and after `CALL ducklake_flush_inlined_data('lake')`.
-- Official's change feeds date a deletion that a delete file without per-row
-  snapshots (the first delete from the file) records against a data file with
-  `partial_max` (one a flush or `merge_adjacent_files` wrote) at the deleted row's
-  insert snapshot, and over a window holding the insert report it as an
-  `update_preimage`/`update_postimage` pair of equal values; and where the file holds
-  a row id twice (a row updated while inlined, then flushed), over a window holding
-  the deletions of both, they repeat the update pairs and report the later change as
-  an `insert` (duckdb/ducklake#1603). A delete file with per-row snapshots, such as a
-  flush's, which begins at its earliest deletion, reads right in every window. This
-  crate dates each deletion at its own snapshot. Repro with DuckDB 1.5.5: insert two rows inlined, flush, set the limit to
-  `0`, delete one row; `ducklake_table_changes` from snapshot 0 reports an update pair
-  at the insert snapshot instead of a delete at the last.
 
 `DuckLakeCatalog::checkpoint` runs official `CHECKPOINT`'s six phases in its order
 (`ducklake_checkpoint.cpp`), each committing before the next begins: flush; snapshot expiry
@@ -689,19 +729,19 @@ overflows fails with `InvalidConfig`. A negative `expire_older_than` is accepted
 official (its cutoff is in the future, so every snapshot but the latest can expire).
 `merge_adjacent_files` (and so `checkpoint`) keeps every row's `rowid`: its output embeds
 the row id column, and a merge of rowid-adjacent files also keeps the first file's
-`row_id_start`, as official does since duckdb/ducklake#1611. The DuckDB extension the
-parity tests pin predates that fix and renumbers the rows of such a merge by position.
+`row_id_start`, as official does.
 
 Difference from official: a negative `delete_older_than` is refused with
 `InvalidConfig`. Its cutoff would be in the future, so cleanup and orphan deletion
 would remove the files of commits still in flight, losing their data. Setting the
 row limit to zero affects future writes and does not flush existing rows.
 
-Maintenance reclaims inlined storage as official DuckLake 1.5.5 does. Expire
+Maintenance reclaims inlined storage as official DuckLake does. Expire
 drops a fully expired table's inlined data tables and
-`ducklake_inlined_delete_<table_id>` with its registry rows. Inlined rows that no
-surviving snapshot can read stay in tables that are still live, as DuckDB 1.5.5
-and 1.5.6 keep them. After a flush
+`ducklake_inlined_delete_<table_id>` with its registry rows, and deletes the inlined
+rows of live tables that no surviving snapshot can read. It keeps the expired snapshots'
+`ducklake_snapshot_changes` rows, as official does, so a transaction that began before them
+still conflicts with them; nothing removes those rows. After a flush
 commits, the empty superseded inlined data tables are dropped.
 `MulticatalogManager::drop_catalog` drops the catalog's inlined storage. Each step
 runs in one transaction, except on MySQL, which commits DDL implicitly: there,
@@ -718,30 +758,30 @@ Every write honors the scoped `data_inlining_row_limit`, which defaults to `10` 
 official DuckLake's does; the threshold is inclusive, and a table setting overrides a
 schema setting, which overrides the global one, which overrides the writer's limit. Set it
 to `0` to write every insert to Parquet. Unsupported schemas or writer capabilities fall back
-to Parquet. As in official, while inlining is
-enabled a table cannot be created, or gain a column, named like an inlined data
-table's system column (`row_id`, `begin_snapshot`, `end_snapshot`, and DuckDB's
-`_ducklake_internal_row_id` / `_ducklake_internal_snapshot_id`; in a DuckLake 1.1
-catalog the `_ducklake_`-prefixed `row_id` / `begin_snapshot` / `end_snapshot`
-instead), and enabling inlining (`data_inlining_row_limit` above `0`, at table scope or
-catalog-wide) over a table that has such a column fails; a table with one keeps
-writing Parquet. This crate has no column rename. Inline inserts, deletes, and flushes retain the merged
+to Parquet. As in official, a table cannot be created with, or gain, a top-level
+column of a reserved name. In a DuckLake 1.0 catalog the names are `row_id`,
+`begin_snapshot`, `end_snapshot` and DuckDB's `_ducklake_internal_row_id` /
+`_ducklake_internal_snapshot_id`, refused only while inlining is enabled. In a 1.1 catalog
+every name starting with `_ducklake_` is refused, with inlining on or off. A nested field's
+name is not checked. Enabling inlining (`data_inlining_row_limit` above `0`, at table scope
+or catalog-wide) over a table that has an inlined system column's name fails; a table with
+one keeps writing Parquet. This crate has no column rename. Inline inserts, deletes, and flushes retain the merged
 `inlined_insert`, `inlined_delete`, and `inline_flush` ledger tokens.
 
 As official does, `CREATE TABLE` and each change of a table's columns (add, drop, type
 change, partition change) create its inlined data table for the new schema version, on
 every backend, unless the limit is `0` or the columns cannot be inlined, and inlined
 inserts go to the table's newest inlined data table. A column change made while the
-limit is `0` gets no inlined table, so after the limit is raised official's next inlined
-insert fails on the older table's columns (duckdb/ducklake#1606); this crate refuses that
-insert too, deliberately, until upstream settles the fix. A MySQL insert holding a value
-MySQL's inlined columns cannot hold goes to Parquet instead, inlines nothing, and commits.
+limit is `0` gets no inlined table then; once the limit is raised, the next inlined insert
+creates it, as official's does. A MySQL insert holding a value MySQL's inlined columns
+cannot hold goes to Parquet instead, inlines nothing, and commits.
 `CREATE TABLE` writes no table-wide statistics row; the table's first write does.
 
-SQL `UPDATE` and `DELETE` follow official DuckLake 1.5.5 (`DuckLakeDelete::FlushDelete`)
+SQL `UPDATE` and `DELETE` follow official DuckLake 2.0.1 (`DuckLakeDelete::FlushDelete`)
 on SQLite, DuckDB, MySQL, and multi-catalog PostgreSQL, with or without a limit, and
-a `DELETE` without `WHERE` deletes every row the same way. A statement's deletions
-of one data file that number at most the limit go to
+a `DELETE` without `WHERE` deletes every row the same way. A data file without a
+delete file whose every row a statement deletes is ended, however few its rows.
+Otherwise a statement's deletions of one data file that number at most the limit go to
 `ducklake_inlined_delete_<table_id>`, which is created on first use. Otherwise a
 data file whose rows the deletions and its delete file then cover is ended, its
 delete file left as it is; a file with a delete file gets a new one carrying every
@@ -757,9 +797,8 @@ lists `inserted_into_table`, `deleted_from_table`, `inlined_insert`, and
 official's `CheckForConflicts` does, when a snapshot committed since it read the
 table: an `UPDATE`'s new row versions conflict with a drop, alter, or delete, from
 Parquet files or inlined data, of the table; deleting Parquet rows with a drop,
-alter, compaction (`merge_adjacent`, `rewrite_delete`, or this crate's
-`compacted_table`) or insert; and deleting inlined rows or recording inlined
-deletions with a drop, alter, inlined delete, flush or insert. The changes are
+alter or insert; and deleting inlined rows with a drop, alter, inlined delete, flush
+or insert. The changes are
 checked in that order, before any check of the files the statement touches, so an
 `UPDATE` of a table dropped since reports `attempting to insert into table`. Every
 commit of a `DELETE` or `UPDATE` checks them, whether staged or through
@@ -768,30 +807,34 @@ commit of a `DELETE` or `UPDATE` checks them, whether staged or through
 commits; a refused commit removes the files it wrote. Such a conflict is not retried. The single-catalog PostgreSQL
 writer supports neither statement.
 
-A `DELETE` that writes or rewrites a delete file commits beside an inlined deletion
-of other rows of the same data file committed since it read the table, as official
-does: its conflict check never compares the two. An inlined deletion of a row the
-`DELETE` deletes too, a position of its delete file or any row of a file it drops,
-aborts it with a conflict. Difference from official, which commits both, an upstream
-data bug: with a row deleted twice, DuckDB 1.5.5 reads other deleted rows of a file
-with a delete file back and miscounts `count(*)`; for a dropped file, its change
-feeds lose the drop's deletions in windows starting at the inlined deletion. Through
-`MetadataWriter::commit_deletes` and `commit_positional_deletes`, a delete file
-whose positions are not recorded (`DeleteFileInfo::with_deleted_positions`, which
-`DuckLakeTableWriter::write_delete_file` sets) aborts on any such inlined deletion.
-In the other order, a `DELETE` or `UPDATE` recording inlined deletions of a data
-file's rows commits beside a delete file the file got since it read the table, as
-official does: the commit reads that delete file and retries, within the 10 commit
-attempts below. One that deletes a row the statement deletes too, or that cannot be
-read (an encrypted one among them), aborts it with a conflict, since
-official, which commits both, reads a row deleted by both wrong as above. An
-inlined deletion of a data file that compaction (`merge_adjacent_files`,
-`rewrite_data_files`) retired since the statement read the table aborts it too.
-Difference from official, an upstream data bug: its conflict check lets an inlined
-deletion through beside a compaction, recorded against the retired file, so the
-compacted file still holds the row and every later snapshot reads it again. An
-`UPDATE` aborts on a concurrent inlined deletion of the rows it deletes, as
-official's insert check does. Inserts are checked the same way: an append or
+Deletions are compared per data file, as official DuckLake compares them
+(`CheckFileConflicts`). A `DELETE` or `UPDATE` conflicts when another transaction,
+since the statement's base snapshot, deleted from one of the data files it deletes
+from or drops: through a delete file, an inlined deletion or by dropping the file,
+and whichever rows each deletes. Deletions from different data files of one table do
+not conflict. A compaction (`merge_adjacent_files`, `rewrite_data_files`) conflicts
+with another transaction's deletion from, or compaction of, a file it rewrites, and a
+deletion conflicts with a compaction of its file; changes to the table's other files
+conflict with neither. `ducklake_flush_inlined_data` moves only the inlined deletions
+committed before it, so the delete file it writes conflicts with another delete file
+for the same data file but not with an inlined deletion of it recorded since. The
+error is official's, naming the data file: `Transaction conflict - attempting to
+delete from file with index "<data_file_id>" - but another transaction has deleted
+from it` (or `compacted it`; `attempting to compact file` for a compaction).
+`DeleteFileInfo::with_deleted_positions` does not change this. An `UPDATE` also
+inserts, so it conflicts with any deletion from its table, as official's insert check
+does. A conflict is never retried.
+
+A statement reads its table's files at its base snapshot when it runs. A file written
+since by a merge or a flush, which holds that snapshot's rows, is treated as official
+treats the files it replaced: deleting from it conflicts. **The multi-catalog
+PostgreSQL layout differs from official here:** it does not record which files a
+snapshot held, so a statement planned before a merge and run after it commits against
+the merged file. `MetadataWriter::commit_truncate` reads no file; when another
+transaction merged the table it conflicts on the table (`attempting to delete from
+table … compacted it`) where official names the file.
+
+Inserts are checked the same way: an append or
 inlined insert, staged or through `register_data_file*` and `register_inlined_data`,
 aborts when the table was dropped, altered or deleted from, from Parquet files or
 inlined data, since its base snapshot; concurrent inserts do not conflict. A SQL
@@ -799,48 +842,49 @@ inlined data, since its base snapshot; concurrent inserts do not conflict. A SQL
 positional delete committed through `MetadataWriter::set_delete_file` checks the
 deletion rules above, so an insert into the table since its base snapshot aborts it.
 
-Difference from official: a statement that rewrites a delete file dates its
-deletions to the id the catalog's next snapshot is expected to take when it writes
-the file (the snapshot after the latest; on PostgreSQL, the snapshot sequence's next
-value), where official dates them to the snapshot after the one it read
-(`FlushDeleteWithSnapshots`). When another snapshot takes that id first, the commit is
+A statement that rewrites a delete file dates its deletions to the snapshot it
+commits at, as official does. How it gets there differs: it dates them to the id the
+catalog's next snapshot is expected to take when it writes the file (the snapshot
+after the latest; on PostgreSQL, the snapshot sequence's next value), where official
+dates them to the snapshot after the one it read (`FlushDeleteWithSnapshots`) and
+replaces the file at commit when other snapshots landed first. Here, when another
+snapshot takes that id first, the commit is
 refused, the deletions are re-dated to the snapshot after the catalog's latest, the
 delete file is written again (the refused attempt's file is removed), and the commit
 retried after official's backoff (`100 ms × [0.5, 1) × 1.5^attempt`), for at most
 official's default `ducklake_max_retry_count` of 10 attempts, after which it fails
 with official's "Exceeded the maximum retry count" error. Commits to other tables or
-other files do not abort it; a concurrent rewrite of the same delete file,
-or the data file ended or dropped, aborts it with a conflict. On PostgreSQL,
+other files do not abort it; a concurrent rewrite of the same delete file, any
+other deletion from the same data file, inlined ones included, or the data file
+ended or dropped, aborts it with a conflict. On PostgreSQL,
 snapshot ids come from a sequence that a refused commit and, on multi-catalog
 PostgreSQL, every other catalog's commits draw from too: the commit is refused
 unless its snapshot takes the id the deletions are dated to, and a retry dates them
-to the sequence's next value. Verified against DuckDB 1.5.5 with PostgreSQL
-metadata and two sessions, official is wrong twice here
-(`ducklake_delete.cpp`, `ducklake_transaction_state.cpp`), both fixed on upstream
-main and not in 1.5.6: it commits at the later snapshot with the deletions still
-dated to a snapshot that only inserted into another table, so time travel to it
-applies them (duckdb/ducklake#1573, fixed by duckdb/ducklake#1584); and its
-conflict check compares a delete file's `begin_snapshot` with the base, which a
-rewritten file's earliest deletion precedes, so two concurrent `DELETE`s rewriting
-one delete file both commit, leaving two live delete files for the data file,
-whose rows scans then return twice (duckdb/ducklake#1481, fixed by
-duckdb/ducklake#1555).
+to the sequence's next value.
 
 Table-wide column statistics (`ducklake_table_column_stats`) are kept as official keeps
-them. Each commit of Parquet files or inlined rows merges their statistics into the
-stored rows as official's `MergeStats` does: NULL counts and NaN flags combine, unknown
-once either side is; values that are all NULL leave the bounds alone; a stored row with
-neither bound, which official reads as holding no valid value, takes the write's bounds;
-otherwise each bound widens. A table's first write creates a row per field it has
-statistics for; after that only existing rows are updated, so a column added later
-gets none. Deletes and `merge_adjacent_files` leave the rows unchanged, so a
-time-travel read through them still covers rows of files ended since. Bounds compare as
+them (DuckDB 2.0.1). Each commit of Parquet files or inlined rows merges their statistics
+into the stored rows as official's `MergeStats` does: NULL counts and NaN flags combine,
+unknown once either side is; values that are all NULL leave the bounds alone; otherwise
+each bound widens. A stored row with neither bound holds no valid value while the table is
+empty (`record_count` is zero), and takes the write's bounds. In a table that holds rows
+its bounds are unknown, and stay unknown unless no live row holds a value of the column
+(official's `ResolveNullOnlyBounds`, which checks the live files' statistics, the files
+written before the column was added and the live inlined rows); then it takes the write's
+bounds too. A table's first write creates a row per field it has statistics for; after
+that only existing rows are updated. A field added to a table that has statistics gets
+its row in the commit that adds it, as official's `WriteAddedFieldStats` writes it: the
+older rows read its initial default, so a top-level column with a default other than NULL
+gets that default as both bounds, and a field that reads NULL gets no bounds with
+`contains_null` set. A file flushed from inlined rows written before a column was added
+records no statistics of it and leaves its row as it is. Bounds compare as
 official's `RequiresValueComparison` decides: numbers, booleans and `DATE`, `TIME` and
 `TIMESTAMP` values by value, everything else as text. Parquet files this crate writes
 record statistics per leaf field of a `STRUCT`, `LIST` or `MAP`, and float bounds that
 leave NaN out with `contains_nan` set, as official's do. Predicates on struct fields can
 use leaf bounds to prune files during scan planning. Inlined bounds are DuckDB's text of
-each value (`nan`, `TIME`, escaped `BLOB`, strings of any length) with no NaN flag.
+each value (`nan`, `TIME`, escaped `BLOB`, strings of any length), with `contains_nan` set
+or cleared for `FLOAT` and `DOUBLE` columns and NULL for the others.
 The bounds for `UUID`, `INTERVAL`, and other types without a DuckDB text encoding remain
 unknown. File statistics spell `BOOLEAN` bounds `0`/`1`, blob bounds in hex and
 `TIME` bounds as text, as official's Parquet statistics do. A file's string and blob
@@ -849,22 +893,30 @@ to its first 256 bytes (back to a character boundary for a string), a maximum to
 last byte in its first 256 below `0x7F` (`0xFF` for a blob), incremented; a file whose
 maximum has no such byte keeps no bounds for the column. A file's string bound holding a
 NUL byte is kept as official keeps it, except on PostgreSQL, whose text holds none: there
-the file records no bound. Official's `extra_stats` (its
-`GEOMETRY` and `VARIANT` statistics) are kept as they are.
+the file records no bound. A table-wide bound holding a NUL byte is stored as NULL, as
+official stores it. Official's `extra_stats` (its `GEOMETRY` and `VARIANT` statistics) are
+kept as they are.
 
-`ducklake_table_stats.record_count` counts every row ever inserted, as official's
-does: inserts and inlined inserts add their rows, and deletes, truncates, `Replace`'s
-retirement of the prior rows, flushes, compaction and `retire_appends_since` leave it.
-DuckDB answers `MIN`/`MAX` from the table-wide bounds only while `record_count` equals
-the live row count, which holds only when no row has left. This crate's own `count(*)`
-comes from the files' counts, and `DuckLakeTable::statistics()` reports the row count
-and table-wide bounds as inexact.
+`ducklake_table_stats.record_count` follows official's (DuckDB 2.0.1): inserts and
+inlined inserts add their rows, and a commit that drops data files subtracts the rows
+those files held (`ApplyDroppedFileStats`). Files are dropped by a truncate, by
+`Replace`'s retirement of the prior files, by `retire_appends_since` and by a `DELETE` or
+`UPDATE` that drops a file. While the table still holds rows after such a commit, its
+column statistics rows are removed, and the commit's own new data writes none; once
+`record_count` reaches zero each row is reset to no bounds and unknown NULL and NaN
+flags, and takes the bounds of the next data written. Rows deleted from files that stay
+live, deleted inlined rows, flushes and `merge_adjacent_files` leave `record_count` and
+the column statistics as they are, so a time-travel read through them still covers rows
+deleted since; a compaction reads `file_size_bytes` back from the live files. DuckDB
+answers `MIN`/`MAX` from the table-wide bounds only while `record_count` equals the live
+row count. This crate's own `count(*)` comes from the files' counts, and
+`DuckLakeTable::statistics()` reports the row count and table-wide bounds as inexact.
 
-A row with neither bound, no NaN and no `extra_stats`, while a live file of the column
-is not known to hold only NULLs, is unknown: the next write drops it instead of
-narrowing it to its own bounds. Releases up to 0.9 wrote such a row when a live file
-was all NULL or had no statistics. A row over only all-NULL files is kept, as official
-keeps it.
+A committed file that records no statistics for a live column (one registered without
+them, or a type this crate does not harvest) while the column has a stored row leaves
+that row without bounds and with unknown NULL and NaN flags. Releases up to 0.9 wrote a
+row with neither bound when a live file was all NULL or had no statistics; it reads as
+unknown, and stays so until no live row holds a value of the column.
 
 Releases up to 0.9 left inlined rows out of the table-wide bounds. In a catalog where
 they inlined rows, run a flush (or `checkpoint`) once, with each table's `auto_compact`
@@ -872,76 +924,20 @@ unset or `true` (the flush skips the others), so the bounds cover those rows.
 
 Differences from official:
 
-- `rewrite_data_files` leaves the statistics and `record_count` as they were. The
-  pinned DuckDB 1.5.x recomputes them from the remaining files after a rewrite that
-  leaves the table free of deletes (`RecomputeGlobalStatsAfterRewrite`), which narrows
-  them, and prunes time-travel scans by them (duckdb/ducklake#1377). Repro with DuckDB
-  1.5.5: with the limit at `0`, insert `a` = 1..10 and `(50)` in two files, delete
-  `a >= 8`, and run `ducklake_rewrite_data_files` with `delete_threshold => 0`; at the
-  snapshot of the second insert `count(*)` is 11 but `WHERE a = 9` finds no row.
-  Upstream main fixed the time-travel side (duckdb/ducklake#1378, not in 1.5.x); this
-  crate keeps the statistics widen-only, so current and time-travel scans stay
-  correct, and DuckDB scans for `MIN`/`MAX` after a rewrite rather than answering
-  from the statistics. This crate's reader uses the table-wide rows only at the
-  current snapshot and never to prune a scan.
-- A committed file that records no statistics for a column (one registered without
-  them, or a type this crate does not harvest), or values with no bounds other than
-  for NaN, leaves the column with no stored row, which reads as unknown. Official
-  stores a row with neither bound for a string holding a NUL byte, for a file
-  whose string or blob maximum it cannot truncate, and for a float column once a write
-  holds only NaN or NULL values of it; here the column then gets no row. DuckDB 1.5.5 reads that row as
-  holding no valid value and narrows it to the next write's bounds, after which it
-  prunes rows that match; 1.5.6 keeps the row unbounded and finds them. Repro with
-  DuckDB 1.5.5: with the limit at `0`, insert `repeat('é', 300)`, then `'a'`;
-  `WHERE c0 > 'b'` finds no row.
-- After a column is widened (`promote_column_type`, official's `ALTER ... SET DATA TYPE`),
-  DuckDB 1.5.5 drops its bounds at the next statistics merge (a flush, or an insert in a
-  session that read the table before) and narrows them on the write after, so it
-  prunes rows that match; 1.5.6 keeps them, as this crate does. Repro with DuckDB 1.5.5: inline `0`
-  into an `INTEGER` column, widen it to `BIGINT`, flush, then insert `5` to Parquet;
-  `WHERE c2 = 0` finds no row.
-- When a column is widened while the table's inlining limit is `0`, no inlined table is
-  created for the new schema version, and official's later inlined inserts go to the older
-  inlined table, whose column keeps the narrower type. On DuckDB metadata a value past that
-  type fails official's commit; on SQLite metadata the insert commits and every later read
-  of the table fails (not filed upstream). Repro with DuckDB 1.5.5: create an `INTEGER`
-  column, set the limit to `0`, insert `1`, widen the column to `BIGINT`, set the limit to
-  `10`, and insert `9223372036854775807`. This crate's SQLite catalogs commit the insert and read the older
-  table at the widened type. The same holds for a partition spec set while the limit is
-  `0`: official's flush writes the rows inlined after it unpartitioned, under the older
-  table's layout; this crate's flush writes them under the live spec, as its partition
-  fence requires of every file it commits.
-- Official compares a `FLOAT` file bound against a constant that prints with an exponent
-  (`1e20`, `1e-7`, `FLT_MAX`) as a `DOUBLE`, so it drops the file holding the match and
-  `WHERE c = 1e20::FLOAT` finds no row (duckdb/ducklake#1604, open on 1.5.6 and main).
-  This crate compares through the range of doubles each `FLOAT` spelling reads as and
-  returns the row on every backend.
-- Official splices a `DOUBLE` constant into its file listing as its shortest text,
-  which for a magnitude DuckDB prints without an exponent is fixed-point
-  (`0.48024702758086213`). DuckDB parses that as a `DECIMAL`, whose conversion to
-  `DOUBLE` is not correctly rounded past 15 significant digits, so the constant reads
-  as a neighbouring double and official drops the file holding the match (not filed
-  upstream). Repro with DuckDB 1.5.5: with the limit at `0`, insert
-  `'0.48024702758086213'::DOUBLE`, then `5.0`; `WHERE d = '0.48024702758086213'::DOUBLE`
-  finds no row. This crate splices the constant with an exponent
-  (`4.8024702758086213e-1`), which every catalog engine reads as the double it names.
-- When one partitioned insert writes the NULL partition's file before a file holding
-  values, DuckDB 1.5.5 merges the NULL file first and keeps neither bound, and a later
-  write narrows them. Upstream main keeps the values' bounds, as this crate does. Repro with DuckDB 1.5.5:
-  partition by `c1`, insert eleven rows of which one has `c1 = 4` and the rest NULL,
-  update another row's `c1` to `-8` inlined; `WHERE c1 > 0` finds no row.
-- DuckDB 1.5.5's rewrite recomputes the statistics (above) by aggregating each current
-  column over every inlined data table, and fails when an older one lacks a column
-  added since (duckdb/ducklake#1490, fixed on upstream main by duckdb/ducklake#1577).
-  This crate does not recompute them, so the rewrite commits, as upstream main's does. Repro with
-  DuckDB 1.5.5: insert eleven rows to Parquet, delete eight, insert one row inlined,
-  add a column, and rewrite with `delete_threshold => 0.0`.
-- The same aggregate reads an inlined column's maximum as `VARCHAR`, which DuckDB 1.5.5
-  renders for the greatest `TIMESTAMPTZ` one millisecond past it
-  (`294247-01-10 04:00:54.776806+00`); the statistics merge cannot cast that text back,
-  so the rewrite fails. This crate's rewrite commits. Repro with DuckDB 1.5.5: insert
-  twenty rows to Parquet, insert `TIMESTAMPTZ '294247-01-10 04:00:54.775806+00'` inlined,
-  delete three rows, and rewrite with `delete_threshold => 0.0`.
+- `rewrite_data_files` leaves the statistics and `record_count` as they were. Official
+  (DuckDB 2.0.1) recomputes them from the remaining files after a rewrite that leaves the
+  table free of deletes (`RecomputeGlobalStatsAfterRewrite`): `record_count` becomes the
+  live row count and the stored rows' bounds narrow to the live values, so DuckDB answers
+  `MIN`/`MAX` from them again. Over this crate's catalog DuckDB scans for them after a
+  rewrite. This crate's reader uses the table-wide rows only at the current snapshot and
+  never to prune a scan.
+- After a rewrite commits, official sets no table-wide bounds for a column whose table-wide
+  row had none, such as one added since the table's files were written, whatever later
+  inserts hold: its `min_value` and `max_value` stay NULL. Its reads stay correct; it only
+  loses pruning on that column. This crate records the bounds of later inserts there, and
+  does not copy that behaviour. Repro with DuckDB 2.0.1: create a table and insert rows, run
+  an inlined `UPDATE`, add a column, rewrite with `delete_threshold => 0`, insert a row with
+  a value in the new column.
 
 Migrating a SQLite or multicatalog PostgreSQL catalog creates a missing inline
 registry; standard PostgreSQL staged commits create it on demand. Migrating SQLite
@@ -1022,8 +1018,11 @@ Known edges:
   - *Ids:* schema, table, partition, and sort ids come from official's `next_catalog_id`
     namespace and file ids from its `next_file_id` one. Each commit raises the watermarks of the
     snapshot it writes past every id in use, and a commit that inlines rows advances
-    `next_file_id` once per table, as official's does. Only `migrate` raises those of a
-    committed snapshot: a head an earlier writer left without them, so official can attach. A column the
+    `next_file_id` once per table, as official's does. Only `migrate` sets those of committed
+    snapshots an earlier writer left without them: the head's past every id in use, and on
+    SQLite, MySQL and PostgreSQL each older one's from the ids created up to it, never below what
+    official would have recorded where ids were allocated in commit order, so official can attach
+    and time travel to any of them. A column the
     crate adds to a table takes an id past the table's, as official numbers a table's columns.
   - *Conflicts:* a table id reserved when a write begins is checked at its commit, which
     conflicts when official took it meanwhile, for another table or one of the same name. A write
@@ -1033,9 +1032,9 @@ Known edges:
   - *Paths:* a file the crate writes goes to the directory the table's stored path names, which
     a rename by official keeps; a table's first file goes under its schema's stored path, which
     official may have stored under another name.
-  - *Migration:* `migrate` only adds what an older catalog lacks, so a release before 0.10
-    keeps writing it, and the writers take ids past the counters and sequences older releases
-    allocate from. `migrate_to_official_layout` then rebuilds it into official's layout
+  - *Migration:* `migrate` adds what an older catalog lacks, and the writers take ids past the
+    counters and sequences older releases allocate from. Layout version 3 is the minimum, so
+    an older release must not write the catalog afterwards. `migrate_to_official_layout` then rebuilds it into official's layout
     (idempotent, lossless, blocking the tables' writers while it runs). On PostgreSQL the rebuilt
     tables keep their owner, grants and indexes, and a table a view depends on is refused; on
     MySQL 8.0 reordering columns copies the table (`ALGORITHM=COPY`); a write it interrupts
@@ -1102,7 +1101,7 @@ catalog or stored in Parquet; each handles both as official DuckLake's SQL does.
   (`-0.0` equals `0`, NaN equals NaN), as DuckDB's `DISTINCT` compares them. Refusing a type
   changes no catalog data, so official DuckLake reads every table these APIs write unchanged.
   `upsert_by_keys` lays its rows out as official's insert does under the table's stored
-  `sort_on_insert`; `update_by_keys` sorts none, as official's `UPDATE` and `MERGE` do not.
+  `sort_on_insert`; `update_by_keys` sorts none, as official's `UPDATE` does not.
 - **Positional deletes** (`DuckLakeTable::delete_positions`, `delete_rowids`): delete given
   positions of live data files, or the live rows with given `rowid`s wherever they are, as a SQL
   `DELETE` records them: at most the limit's positions of a file go to
@@ -1142,12 +1141,10 @@ catalog or stored in Parquet; each handles both as official DuckLake's SQL does.
   `deleted_from_table`, `inlined_insert`, `inlined_delete`), `dropped_table` or a token this
   crate does not know is a change without reading data. Only snapshots recording just a flush
   or a compaction (`inline_flush`, `flushed_inlined`, `merge_adjacent`, `rewrite_delete`,
-  `compacted_table`) read the feed, each feed up to its first row: a `DELETE` committed after
-  official's flush in one transaction records only `inline_flush`, and the feed lists the
-  deletion; a rewrite, a pure flush and a merge list nothing, so none of them is a change on
-  its own (for a rewrite the feed follows official's main branch; the pinned extension's
-  `ducklake_rewrite_data_files` lists the rows it rewrote as `UPDATE` pairs, see the change
-  feeds below). One case errs
+  `compacted_table`) read the feed, each feed up to its first row: a rewrite, a pure flush
+  and a merge list nothing, so none of them is a change on its own, while a `DELETE` a
+  catalog records under the `inline_flush` token of the flush it committed with is listed.
+  One case errs
   towards a change: official's flush of inlined deletions of Parquet rows records
   `deleted_from_table`, as a `DELETE` does, with nothing in the feed. `layout_changed` adds
   every flush and compaction from the tokens alone. A snapshot without a
@@ -1237,6 +1234,14 @@ catalog or stored in Parquet; each handles both as official DuckLake's SQL does.
 
 ## Limitations
 
+- **`skip_stats_columns` is not supported.** Official's table option stops recording bounds for
+  the columns it names. `set_option` refuses it here, and a write to a table official set it on
+  records the bounds anyway.
+- **DuckDB 2.0.1 misreads `isnan()` on files this crate wrote.** A Parquet file written here
+  records footer bounds that leave NaN out and no NaN count, as arrow-rs writes them. DuckDB
+  2.0.1 then skips a row group that holds NaN for an `isnan(column)` filter and returns no row
+  of it, read directly or through DuckLake. DuckDB's own files omit the bounds and record the
+  NaN count. Reads through this crate are not affected.
 - **`CatalogReadMemo` is not DuckLake behavior.** Official DuckLake lists a scan's files again
   in every transaction, at the snapshot that the transaction pinned. The opt-in memo keeps a
   table's listing, inlined deletions and inlined rows across queries. It serves them only while
@@ -1363,7 +1368,7 @@ catalog or stored in Parquet; each handles both as official DuckLake's SQL does.
   DuckDB's whole date and timestamp range, `(BC)` years included, and record NULL for
   `infinity`. An inlined partitioned insert takes row ids in insert order; a Parquet one
   by partition, in the order partitions first appear.
-- **Mapped Hive partition paths follow DuckDB 1.5.5 parsing.** The raw object key is
+- **Mapped Hive partition paths follow DuckDB 2.0.1 parsing.** The raw object key is
   split on `/` and `\`; a query marker, newline, or second `=` invalidates that path
   segment. Keys are compared without percent decoding, while values are decoded.
 - **Reachable mapped numeric literals match DuckDB.** Hexadecimal integers and
@@ -1493,37 +1498,27 @@ catalog or stored in Parquet; each handles both as official DuckLake's SQL does.
   deletes and UPDATEs of inlined rows (paired into `update_preimage` /
   `update_postimage` by row id), and inlined deletions of Parquet rows
   (`ducklake_inlined_delete_<table_id>`) surface in all three feeds, on every
-  metadata backend. In three cases the feeds follow official's main branch rather than
-  the extension this crate pins, whose behaviour there is a data bug
-  (duckdb/ducklake#1571), and so differ from DuckDB 1.5.5:
+  metadata backend. Three cases, each as official reports it:
   - A rewrite (`ducklake_rewrite_data_files`, `rewrite_data_files`) changes no row, so
     the feeds report nothing for its snapshot (a snapshot whose ledger records
     `rewrite_delete:<table_id>`): not the data files it ends, not the ordinary files it
     writes, and not the rows of its outputs a later merge carries in a partial file. A
     rewritten file's inlined deletions in the window are still reported, once, at their own
-    snapshots. The pinned extension reports a window holding an inlined deletion and the
-    rewrite with the deletion and the rewritten rows as inserts, a window of the rewrite
-    alone with every row of the file as an update pair (the row deleted earlier as a
-    deletion again), identical update pairs after an inlined `UPDATE`, and, when the file
-    also had a delete file, each inlined deletion or update twice. Repro with DuckDB 1.5.5:
-    insert 20 rows to Parquet, delete one inlined at snapshot `S`, rewrite with
-    `delete_threshold => 0.0` at `S+1`; `ducklake_table_changes` over `[S, S+1]` reports the
-    deletion and 19 inserts, and over `[S+1, S+1]` the deletion again with 19 update
-    pairs. Upstream main (and this crate): the deletion, and nothing at `S+1`. Upstream
-    main has these since duckdb/ducklake commits `be064992`, `8afaf1a9` and `24967334`.
+    snapshots.
   - A data file retired whole other than by a rewrite (this crate's `Replace` write, for
     example) reports its inlined deletions in the window at their own snapshots and every
-    other row at the retirement, except the rows deleted inlined before the window. The
-    pinned extension reports only the inlined deletions when the window holds some, and
-    otherwise every row, those deleted inlined earlier again.
+    other row at the retirement, except the rows deleted inlined before the window.
   - A data file dropped by the snapshot that also wrote a delete file for it (a transaction
     that deletes part of a file, then the rest) reports each row once: the drop leaves out
-    the rows of every delete file up to its own snapshot. The pinned extension reports the
-    delete file's rows twice. Repro with DuckDB 1.5.5: insert two rows, then in one
-    transaction delete one and then the other; `ducklake_table_changes` over that snapshot
-    reports the first row twice.
+    the rows of every delete file up to its own snapshot.
   As in official, whose `ducklake_table_changes` left-joins the window's insertions and
   deletions on snapshot and row id, a row that shares that key with several rows of the
-  other side is reported once per such row. On
+  other side is reported once per such row. An integer bound must name a snapshot the
+  catalog holds: official's `No snapshot found at version N` otherwise, the end checked
+  before the start, and a negative one fails. A window that ends before it starts is empty
+  when both exist. A catalog this crate created starts at snapshot 1. A PostgreSQL
+  multi-catalog store accepts any id as a bound, since its catalogs share one id sequence.
+  `DuckLakeCatalog::with_snapshot` accepts an id the catalog does not hold, where official's
+  `SNAPSHOT_VERSION` refuses it. On
   encrypted (PME) catalogs, where the feed reads inserts only, inlined inserts surface as
   `insert` rows; inlined deletes do not surface there.

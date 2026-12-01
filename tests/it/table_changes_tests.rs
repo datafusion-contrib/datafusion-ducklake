@@ -16,6 +16,24 @@ use datafusion::prelude::*;
 use datafusion_ducklake::{DuckLakeCatalog, DuckdbMetadataProvider, register_ducklake_functions};
 use tempfile::TempDir;
 
+/// The catalog's newest snapshot, the latest version a change feed window
+/// can end at.
+async fn head_snapshot(ctx: &SessionContext) -> i64 {
+    let batches = ctx
+        .sql("SELECT max(snapshot_id) FROM ducklake_snapshots()")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<arrow::array::Int64Array>()
+        .expect("snapshot_id is an Int64")
+        .value(0)
+}
+
 /// Helper to get i32 values from a column
 fn get_int32_column(batch: &RecordBatch, col_idx: usize) -> Vec<i32> {
     let column = batch.column(col_idx);
@@ -151,7 +169,7 @@ mod integration_tests {
         let df = ctx
             .sql(
                 "SELECT id, event_type, value, snapshot_id, change_type \
-                 FROM ducklake_table_changes('main.events', 0, 10) \
+                 FROM ducklake_table_changes('main.events', 0, 4) \
                  WHERE change_type = 'insert' ORDER BY id",
             )
             .await?;
@@ -302,8 +320,8 @@ mod integration_tests {
             .map_err(common::to_datafusion_error)?;
 
         for sql in [
-            "SELECT * FROM ducklake_table_changes('main.events', 0, 100)",
-            "SELECT * FROM ducklake_table_deletions('main.events', 0, 100)",
+            "SELECT * FROM ducklake_table_changes('main.events', 0, 4)",
+            "SELECT * FROM ducklake_table_deletions('main.events', 0, 4)",
         ] {
             let log = Arc::new(RequestLog {
                 inner: object_store::local::LocalFileSystem::new(),
@@ -356,7 +374,7 @@ mod integration_tests {
         let df = ctx
             .sql(
                 "SELECT id, event_type, value FROM \
-                 ducklake_table_changes('main.events', 0, 100) \
+                 ducklake_table_changes('main.events', 0, 4) \
                  WHERE change_type = 'delete'",
             )
             .await?;
@@ -389,7 +407,7 @@ mod integration_tests {
 
         // Query using just table name (should default to 'main' schema)
         let df = ctx
-            .sql("SELECT * FROM ducklake_table_changes('events', 0, 10)")
+            .sql("SELECT * FROM ducklake_table_changes('events', 0, 4)")
             .await?;
 
         let batches: Vec<RecordBatch> = df.collect().await?;
@@ -412,7 +430,7 @@ mod integration_tests {
         let ctx = create_context_with_functions(catalog_path.to_str().unwrap()).await?;
 
         let df = ctx
-            .sql("SELECT * FROM ducklake_table_changes('main.events', 0, 10)")
+            .sql("SELECT * FROM ducklake_table_changes('main.events', 0, 4)")
             .await?;
 
         let schema = df.schema();
@@ -473,7 +491,7 @@ mod integration_tests {
 
         // Query a non-existent table
         let result = ctx
-            .sql("SELECT * FROM ducklake_table_changes('main.nonexistent', 0, 10)")
+            .sql("SELECT * FROM ducklake_table_changes('main.nonexistent', 0, 4)")
             .await;
 
         assert!(result.is_err(), "Should error for non-existent table");
@@ -494,7 +512,7 @@ mod integration_tests {
 
         // Query a non-existent schema
         let result = ctx
-            .sql("SELECT * FROM ducklake_table_changes('nonexistent.events', 0, 10)")
+            .sql("SELECT * FROM ducklake_table_changes('nonexistent.events', 0, 4)")
             .await;
 
         assert!(result.is_err(), "Should error for non-existent schema");
@@ -502,9 +520,12 @@ mod integration_tests {
         Ok(())
     }
 
-    /// Test error handling for invalid snapshot range (start > end)
+    /// A window whose start is after its end holds no change when both
+    /// snapshots exist, as official `ducklake_table_changes(…, 2, 1)` returns
+    /// no rows. One that names a snapshot the catalog does not hold is
+    /// refused, as official refuses `(10, 5)`.
     #[tokio::test]
-    async fn test_table_changes_invalid_snapshot_range() -> DataFusionResult<()> {
+    async fn test_table_changes_reversed_snapshot_range_is_empty() -> DataFusionResult<()> {
         let temp_dir = TempDir::new().unwrap();
         let catalog_path = temp_dir.path().join("multi_snapshot.ducklake");
 
@@ -513,24 +534,204 @@ mod integration_tests {
 
         let ctx = create_context_with_functions(catalog_path.to_str().unwrap()).await?;
 
-        // Query with start_snapshot > end_snapshot
-        let result = ctx
+        let batches = ctx
+            .sql("SELECT * FROM ducklake_table_changes('main.events', 2, 1)")
+            .await?
+            .collect()
+            .await?;
+        assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), 0);
+
+        let error = ctx
             .sql("SELECT * FROM ducklake_table_changes('main.events', 10, 5)")
-            .await;
-
-        assert!(
-            result.is_err(),
-            "Should error when start_snapshot > end_snapshot"
-        );
-
-        let err_msg = result.unwrap_err().to_string();
-        assert!(
-            err_msg.contains("start_snapshot") && err_msg.contains("end_snapshot"),
-            "Error message should mention snapshot range, got: {}",
-            err_msg
-        );
+            .await
+            .map(|_| ())
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("No snapshot found at version 5"), "{error}");
 
         Ok(())
+    }
+
+    /// What a change feed call gives: its row count, or the first line of its
+    /// error without the error class.
+    type FeedOutcome = Result<i64, String>;
+
+    /// The windows of [`change_feeds_check_snapshot_versions_as_official_does`]
+    /// over a catalog whose snapshots are 0 to 4: bounds past the head,
+    /// negative, NULL, reversed, and whole.
+    const WINDOWS: [(&str, &str); 18] = [
+        ("2", "99"),
+        ("99", "100"),
+        ("5", "5"),
+        ("5", "4"),
+        ("4", "5"),
+        ("10", "5"),
+        ("-1", "4"),
+        ("2", "-1"),
+        ("-1", "99"),
+        ("99", "-1"),
+        ("NULL", "4"),
+        ("2", "NULL"),
+        ("3", "2"),
+        ("4", "1"),
+        ("0", "4"),
+        ("1", "4"),
+        ("2", "4"),
+        ("4", "4"),
+    ];
+
+    /// The windows after snapshot 2 is expired: starting at it, ending at it,
+    /// reversed onto it, and around it.
+    const WINDOWS_AFTER_EXPIRY: [(&str, &str); 5] =
+        [("2", "4"), ("1", "2"), ("3", "2"), ("2", "2"), ("3", "4")];
+
+    const FEEDS: [&str; 3] =
+        ["ducklake_table_changes", "ducklake_table_insertions", "ducklake_table_deletions"];
+
+    /// Official's outcome of every feed over every window, in order.
+    fn official_feed_outcomes(
+        catalog_path: &std::path::Path,
+        windows: &[(&str, &str)],
+        expire: Option<i64>,
+    ) -> Vec<FeedOutcome> {
+        let conn = duckdb::Connection::open_in_memory().unwrap();
+        common::ensure_ducklake_installed();
+        conn.execute_batch(&format!(
+            "LOAD ducklake; ATTACH 'ducklake:{}' AS lake;",
+            catalog_path.display()
+        ))
+        .unwrap();
+        if let Some(version) = expire {
+            conn.execute_batch(&format!(
+                "CALL ducklake_expire_snapshots('lake', versions => [{version}]);"
+            ))
+            .unwrap();
+        }
+        let mut outcomes = Vec::new();
+        for feed in FEEDS {
+            for (start, end) in windows {
+                let sql = format!(
+                    "SELECT count(*) FROM {feed}('lake', 'main', 'events', {start}, {end})"
+                );
+                outcomes.push(
+                    conn.query_row(&sql, [], |row| row.get::<_, i64>(0))
+                        .map_err(|error| {
+                            let message = error.to_string();
+                            let first = message.lines().next().unwrap_or_default();
+                            first
+                                .split_once("Error: ")
+                                .map_or(first, |(_, text)| text)
+                                .to_string()
+                        }),
+                );
+            }
+        }
+        outcomes
+    }
+
+    /// This crate's outcome of every feed over every window, in order.
+    async fn crate_feed_outcomes(
+        catalog_path: &std::path::Path,
+        windows: &[(&str, &str)],
+    ) -> Vec<FeedOutcome> {
+        let ctx = create_context_with_functions(catalog_path.to_str().unwrap())
+            .await
+            .unwrap();
+        let mut outcomes = Vec::new();
+        for feed in FEEDS {
+            for (start, end) in windows {
+                let sql = format!("SELECT * FROM {feed}('main.events', {start}, {end})");
+                let outcome = match ctx.sql(&sql).await {
+                    Ok(frame) => frame
+                        .collect()
+                        .await
+                        .map(|batches| batches.iter().map(|batch| batch.num_rows() as i64).sum()),
+                    Err(error) => Err(error),
+                };
+                outcomes.push(outcome.map_err(|error| error.to_string()));
+            }
+        }
+        outcomes
+    }
+
+    /// Every feed over every window gives what official gives: the same row
+    /// count, or official's error.
+    fn assert_same_feed_outcomes(
+        windows: &[(&str, &str)],
+        official: &[FeedOutcome],
+        ours: &[FeedOutcome],
+    ) {
+        let calls = FEEDS
+            .iter()
+            .flat_map(|feed| windows.iter().map(move |window| (feed, window)));
+        for (((feed, (start, end)), official), ours) in calls.zip(official).zip(ours) {
+            let call = format!("{feed}({start}, {end})");
+            match (official, ours) {
+                (Ok(official), Ok(ours)) => assert_eq!(official, ours, "{call}"),
+                (Err(official), Err(ours)) => {
+                    assert!(
+                        ours.contains(official.as_str()),
+                        "{call}: {ours} vs {official}"
+                    )
+                },
+                _ => panic!("{call}: official {official:?}, this crate {ours:?}"),
+            }
+        }
+    }
+
+    /// An integer snapshot bound has to name a snapshot the catalog holds:
+    /// official refuses one past the head or expired with `No snapshot found
+    /// at version N`, naming the end before the start, and a negative one with
+    /// its cast error; a reversed window is empty only when both ends exist.
+    /// Each feed is run over each window by official DuckDB and by this crate.
+    #[tokio::test]
+    async fn change_feeds_check_snapshot_versions_as_official_does() {
+        let temp_dir = TempDir::new().unwrap();
+        let catalog_path = temp_dir.path().join("multi_snapshot.ducklake");
+        common::create_catalog_multiple_snapshots(&catalog_path).unwrap();
+
+        let official = official_feed_outcomes(&catalog_path, &WINDOWS, None);
+        // The table of official's answers, so a change in either side shows.
+        let missing = |version: i64| Err(format!("No snapshot found at version {version}"));
+        let negative = || {
+            Err(
+                "Failed to cast value: Type INT64 with value -1 can't be cast because the \
+                 value is out of range for the destination type UINT64"
+                    .to_string(),
+            )
+        };
+        let null = || Err("Snapshot identifier cannot be NULL".to_string());
+        let expected_changes: [FeedOutcome; 18] = [
+            missing(99),
+            missing(100),
+            missing(5),
+            missing(5),
+            missing(5),
+            missing(5),
+            negative(),
+            negative(),
+            missing(99),
+            negative(),
+            null(),
+            null(),
+            Ok(0),
+            Ok(0),
+            Ok(6),
+            Ok(6),
+            Ok(6),
+            Ok(1),
+        ];
+        assert_eq!(&official[..WINDOWS.len()], &expected_changes[..]);
+        let ours = crate_feed_outcomes(&catalog_path, &WINDOWS).await;
+        assert_same_feed_outcomes(&WINDOWS, &official, &ours);
+
+        let official = official_feed_outcomes(&catalog_path, &WINDOWS_AFTER_EXPIRY, Some(2));
+        assert_eq!(official[0], missing(2));
+        assert_eq!(official[1], missing(2));
+        assert_eq!(official[2], missing(2));
+        assert_eq!(official[3], missing(2));
+        let ours = crate_feed_outcomes(&catalog_path, &WINDOWS_AFTER_EXPIRY).await;
+        assert_same_feed_outcomes(&WINDOWS_AFTER_EXPIRY, &official, &ours);
     }
 }
 
@@ -568,7 +769,10 @@ mod table_deletions_tests {
 
         // Query deletions - should be empty since no rows were deleted
         let df = ctx
-            .sql("SELECT * FROM ducklake_table_deletions('main.users', 0, 100)")
+            .sql(&format!(
+                "SELECT * FROM ducklake_table_deletions('main.users', 0, {})",
+                head_snapshot(&ctx).await
+            ))
             .await?;
 
         let batches: Vec<RecordBatch> = df.collect().await?;
@@ -595,7 +799,10 @@ mod table_deletions_tests {
 
         // Query all deletions - products table has: id, name, price, in_stock, snapshot_id, change_type
         let df = ctx
-            .sql("SELECT * FROM ducklake_table_deletions('main.products', 0, 100) ORDER BY id")
+            .sql(&format!(
+                "SELECT * FROM ducklake_table_deletions('main.products', 0, {}) ORDER BY id",
+                head_snapshot(&ctx).await
+            ))
             .await?;
 
         let batches: Vec<RecordBatch> = df.collect().await?;
@@ -642,7 +849,10 @@ mod table_deletions_tests {
 
         // Query all deletions across all snapshots - items table has: id, snapshot_id, change_type
         let df = ctx
-            .sql("SELECT * FROM ducklake_table_deletions('main.items', 0, 100) ORDER BY id")
+            .sql(&format!(
+                "SELECT * FROM ducklake_table_deletions('main.items', 0, {}) ORDER BY id",
+                head_snapshot(&ctx).await
+            ))
             .await?;
 
         let batches: Vec<RecordBatch> = df.collect().await?;
@@ -680,7 +890,10 @@ mod table_deletions_tests {
         let ctx = create_context_with_functions(catalog_path.to_str().unwrap()).await?;
 
         let df = ctx
-            .sql("SELECT * FROM ducklake_table_deletions('main.products', 0, 100)")
+            .sql(&format!(
+                "SELECT * FROM ducklake_table_deletions('main.products', 0, {})",
+                head_snapshot(&ctx).await
+            ))
             .await?;
 
         let schema = df.schema();

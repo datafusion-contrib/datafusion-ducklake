@@ -290,10 +290,17 @@ async fn stored_text(path: &Path) -> Vec<String> {
     .unwrap();
     let mut lines = Vec::new();
     for table in tables {
+        // A catalog DuckDB created is in the 1.1 layout, one this crate created in the 1.0 one.
+        let row_id: String = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT name FROM pragma_table_info('{table}') WHERE cid = 0"
+        )))
+        .fetch_one(&pool)
+        .await
+        .unwrap();
         let rows: Vec<TextRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT CAST(d AS TEXT), CAST(ts AS TEXT), CAST(tsn AS TEXT), \
                  CAST(tss AS TEXT), CAST(tsm AS TEXT), CAST(tz AS TEXT) \
-                 FROM \"{table}\" ORDER BY row_id"
+                 FROM \"{table}\" ORDER BY \"{row_id}\""
         )))
         .fetch_all(&pool)
         .await
@@ -585,7 +592,7 @@ async fn multicatalog_inlines_values_beyond_the_calendar_as_text() {
     for table in tables {
         let rows: Vec<TextRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT d::TEXT, ts::TEXT, tsn::TEXT, tss::TEXT, tsm::TEXT, tz::TEXT \
-                 FROM \"{table}\" ORDER BY row_id"
+                 FROM \"{table}\" ORDER BY _ducklake_row_id"
         )))
         .fetch_all(&pool)
         .await

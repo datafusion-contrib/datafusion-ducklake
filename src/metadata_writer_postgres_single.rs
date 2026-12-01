@@ -20,7 +20,10 @@
 //! that has no single-catalog equivalent.
 
 use crate::Result;
-use crate::catalog_version::{CatalogState, SINGLE_CATALOG, require_migratable, require_writable};
+use crate::catalog_version::{
+    CatalogState, DUCKLAKE_FORMAT, DUCKLAKE_FORMAT_KEY, DuckLakeFormat, SINGLE_CATALOG,
+    require_migratable, require_writable,
+};
 use crate::error::{TypeChangeOperation, TypeChangeWriteMode};
 use crate::metadata_provider::{TagObjectType, TagTarget};
 use crate::metadata_writer::{
@@ -44,8 +47,8 @@ use crate::metadata_writer_postgres::{
     apply_positional_deletes_at_snapshot, apply_row_mutation_at_snapshot, check_staged_conflicts,
     commit_files_at_snapshot, commit_guarded, commit_inlined_at_snapshot, commit_networked_guarded,
     detect_inlined_delete_since, detect_replace_conflict as detect_staged_conflict,
-    detect_row_mutation_conflicts, drop_empty_superseded_inlined_tables_in, quote_ident,
-    set_postgres_table_setting, validate_staged_table, with_postgres_commit_lock,
+    drop_empty_superseded_inlined_tables_in, quote_ident, set_postgres_table_setting,
+    validate_staged_table, with_postgres_commit_lock,
 };
 use crate::partition::PartitionTransform;
 use sqlx::postgres::{PgPool, PgPoolOptions};
@@ -67,7 +70,7 @@ const SQL_CREATE_TABLES: &[&str] = &[
     )"#,
     r#"CREATE TABLE IF NOT EXISTS ducklake_snapshot (
         snapshot_id BIGINT NOT NULL PRIMARY KEY,
-        snapshot_time TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        snapshot_time TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
         schema_version BIGINT NOT NULL DEFAULT 0,
         next_catalog_id BIGINT,
         next_file_id BIGINT
@@ -85,8 +88,7 @@ const SQL_CREATE_TABLES: &[&str] = &[
     r#"CREATE TABLE IF NOT EXISTS ducklake_schema_versions (
         begin_snapshot BIGINT NOT NULL,
         schema_version BIGINT NOT NULL,
-        table_id BIGINT NOT NULL,
-        UNIQUE (table_id, begin_snapshot)
+        table_id BIGINT NOT NULL
     )"#,
     // Bare table (no PRIMARY KEY), mirroring upstream: a versioned column needs
     // several rows sharing one `column_id`. The `*default*` columns and
@@ -170,7 +172,7 @@ const SQL_CREATE_TABLES: &[&str] = &[
         data_file_id BIGINT NOT NULL,
         path VARCHAR NOT NULL,
         path_is_relative BOOLEAN NOT NULL DEFAULT TRUE,
-        schedule_start TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        schedule_start TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
     )"#,
     // Partition spec generations (DuckLake spec); end_snapshot NULL == active.
     r#"CREATE TABLE IF NOT EXISTS ducklake_partition_info (
@@ -468,6 +470,130 @@ impl PostgresSingleCatalogMetadataWriter {
         Ok(writer)
     }
 
+    /// Open a writer and, where the database holds no catalog, create one in
+    /// the DuckLake `format`, as official DuckDB's `DUCKLAKE_VERSION` option
+    /// on `ATTACH` does. An existing catalog keeps its format.
+    pub async fn new_with_init_format(
+        connection_string: &str,
+        format: DuckLakeFormat,
+    ) -> Result<Self> {
+        let writer = Self::new(connection_string).await?;
+        writer.create_catalog(format)?;
+        Ok(writer)
+    }
+
+    /// Create the catalog tables in `format` in a database without a
+    /// catalog; an existing catalog is checked to be writable and left as it
+    /// is.
+    fn create_catalog(&self, format: DuckLakeFormat) -> Result<()> {
+        self.block_on(async {
+            match catalog_state(&self.pool).await? {
+                CatalogState::Absent => upgrade_and_stamp(&self.pool, Some(format)).await,
+                state => require_writable(&state, "PostgresSingleCatalogMetadataWriter::migrate"),
+            }
+        })
+    }
+
+    /// Convert the catalog at `connection_string` to the DuckLake
+    /// [`DUCKLAKE_FORMAT`] format; see [`Self::migrate_pool_to_ducklake_format`].
+    pub async fn migrate_to_ducklake_format(connection_string: &str) -> Result<()> {
+        Self::migrate_pool_to_ducklake_format(
+            &connect(connection_string, DEFAULT_MAX_CONNECTIONS).await?,
+        )
+        .await
+    }
+
+    /// Convert the catalog behind `pool`, which this crate created, to the DuckLake
+    /// [`DUCKLAKE_FORMAT`] format, as official DuckDB converts a catalog it
+    /// attaches with `AUTOMATIC_MIGRATION`: the inlined data tables' system
+    /// columns are renamed, the catalog tables get the format's columns, and
+    /// the catalog records the format. One transaction. A catalog already in the format is
+    /// left alone. Stop every writer of the catalog first: a release that does
+    /// not write the format cannot write the catalog afterwards.
+    pub async fn migrate_pool_to_ducklake_format(pool: &PgPool) -> Result<()> {
+        use crate::metadata_writer as shared;
+        const MIGRATION: &str = "migrate_to_ducklake_format";
+        use crate::metadata_writer_postgres::quote_ident;
+        let state = catalog_state(pool).await?;
+        if state == CatalogState::Absent {
+            return Err(crate::DuckLakeError::InvalidConfig(
+                "no DuckLake catalog to convert; create one with new_with_init".to_string(),
+            ));
+        }
+        require_writable(&state, "PostgresSingleCatalogMetadataWriter::migrate")?;
+        let mut tx = pool.begin().await?;
+        if crate::metadata_provider_postgres::catalog_inlined_system_columns(&mut *tx).await?
+            == crate::metadata_provider::InlinedSystemColumns::PREFIXED
+        {
+            shared::log_migration_not_needed(BACKEND, MIGRATION, &state);
+            return Ok(());
+        }
+        shared::log_migration_start(BACKEND, MIGRATION, &state);
+        let before = catalog_shape(&mut *tx).await?;
+        let mut renamed_tables = 0u64;
+        // No commit runs while the catalog converts.
+        sqlx::query("LOCK TABLE ducklake_snapshot IN EXCLUSIVE MODE")
+            .execute(&mut *tx)
+            .await?;
+        let tables: Vec<(String, String)> =
+            sqlx::query_as(shared::SQL_INLINED_TABLES_WITH_USER_TABLE)
+                .fetch_all(&mut *tx)
+                .await?;
+        for (table, user_table) in tables {
+            let columns: Vec<String> = sqlx::query_scalar(
+                "SELECT column_name::TEXT FROM information_schema.columns
+                 WHERE table_schema = current_schema() AND table_name = $1
+                 ORDER BY ordinal_position",
+            )
+            .bind(&table)
+            .fetch_all(&mut *tx)
+            .await?;
+            let pending = shared::inlined_system_column_renames(
+                &table,
+                &user_table,
+                &columns,
+                &shared::FORMAT_1_1_SYSTEM_COLUMN_RENAMES,
+            )?;
+            renamed_tables += u64::from(!pending.is_empty());
+            for (from, to) in pending {
+                sqlx::query(AssertSqlSafe(format!(
+                    "ALTER TABLE {} RENAME COLUMN {from} TO {to}",
+                    quote_ident(&table)
+                )))
+                .execute(&mut *tx)
+                .await?;
+            }
+        }
+        shared::log_migration_step(
+            BACKEND,
+            MIGRATION,
+            "rename inlined system columns",
+            renamed_tables,
+            "tables",
+        );
+        apply_format_1_1_data_fixes(
+            &mut tx,
+            BACKEND,
+            MIGRATION,
+            shared::SQL_FORMAT_1_1_INLINED_SCHEMA_VERSIONS,
+        )
+        .await?;
+        add_format_1_1(&mut tx).await?;
+        sqlx::query("DELETE FROM ducklake_metadata WHERE key = $1 AND scope IS NULL")
+            .bind(DUCKLAKE_FORMAT_KEY)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("INSERT INTO ducklake_metadata (key, value, scope) VALUES ($1, $2, NULL)")
+            .bind(DUCKLAKE_FORMAT_KEY)
+            .bind(DUCKLAKE_FORMAT)
+            .execute(&mut *tx)
+            .await?;
+        let after = catalog_shape(&mut *tx).await?;
+        tx.commit().await?;
+        shared::log_migration_finished(BACKEND, MIGRATION, &before, &after);
+        Ok(())
+    }
+
     /// Bring the catalog at `connection_string` to the layout this release
     /// writes, and record its layout version; see [`Self::migrate_pool`].
     pub async fn migrate(connection_string: &str) -> Result<()> {
@@ -484,10 +610,22 @@ impl PostgresSingleCatalogMetadataWriter {
             CatalogState::Absent => Err(crate::DuckLakeError::InvalidConfig(
                 "no DuckLake catalog to migrate; create one with new_with_init".to_string(),
             )),
-            CatalogState::Current | CatalogState::NewerCompatible(_) => Ok(()),
+            CatalogState::Current | CatalogState::NewerCompatible(_) => {
+                crate::metadata_writer::log_migration_not_needed(BACKEND, "migrate", &state);
+                Ok(())
+            },
             _ => {
                 require_migratable(&state)?;
-                upgrade_and_stamp(pool).await
+                crate::metadata_writer::log_migration_start(BACKEND, "migrate", &state);
+                let before = catalog_shape(pool).await?;
+                upgrade_and_stamp(pool, None).await?;
+                crate::metadata_writer::log_migration_finished(
+                    BACKEND,
+                    "migrate",
+                    &before,
+                    &catalog_shape(pool).await?,
+                );
+                Ok(())
             },
         }
     }
@@ -692,6 +830,47 @@ async fn raise_head_watermarks(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>) -
     Ok(())
 }
 
+/// Give each snapshot a release before the id watermarks wrote its
+/// `next_catalog_id` and `next_file_id`, which official reads on every
+/// snapshot it time-travels to or expires; see
+/// [`crate::metadata_writer::snapshot_watermarks`]. Runs after the head's are
+/// raised, on `conn`'s transaction, and sets only unset values, so running
+/// it again changes nothing.
+async fn fill_snapshot_watermarks(conn: &mut sqlx::PgConnection) -> Result<()> {
+    use crate::metadata_writer as shared;
+    let snapshots: Vec<i64> = sqlx::query_scalar(shared::SQL_SNAPSHOTS_WITHOUT_WATERMARKS)
+        .fetch_all(&mut *conn)
+        .await?;
+    if snapshots.is_empty() {
+        return Ok(());
+    }
+    let (catalog_head, file_head): (Option<i64>, Option<i64>) =
+        sqlx::query_as(shared::SQL_HEAD_WATERMARKS)
+            .fetch_one(&mut *conn)
+            .await?;
+    let catalog_ids: Vec<(i64, i64, i64)> = sqlx::query_as(shared::SQL_CATALOG_IDS_BY_SNAPSHOT)
+        .fetch_all(&mut *conn)
+        .await?;
+    let file_ids: Vec<(i64, i64, i64)> = sqlx::query_as(shared::SQL_FILE_IDS_BY_SNAPSHOT)
+        .fetch_all(&mut *conn)
+        .await?;
+    let catalog = shared::snapshot_watermarks(&snapshots, &catalog_ids, catalog_head.unwrap_or(0));
+    let file = shared::snapshot_watermarks(&snapshots, &file_ids, file_head.unwrap_or(0));
+    for update in shared::snapshot_watermark_updates(&snapshots, &catalog, &file) {
+        sqlx::query(AssertSqlSafe(update))
+            .execute(&mut *conn)
+            .await?;
+    }
+    shared::log_migration_step(
+        BACKEND,
+        "migrate",
+        "record the id watermarks of earlier snapshots",
+        snapshots.len() as u64,
+        "snapshots",
+    );
+    Ok(())
+}
+
 async fn connect(connection_string: &str, max_connections: u32) -> Result<PgPool> {
     let url = connection_string.to_string();
     Ok(
@@ -728,12 +907,178 @@ const COUNTERS: [(&str, &str); 4] = [
     ),
 ];
 
+/// The data fixes of official's migration of a 1.0 catalog to DuckLake 1.1,
+/// run on `conn`'s transaction and reported as steps of `migration` on
+/// `backend`: the schema versions of inlined data tables
+/// (`schema_versions_sql`, which a layout with several catalogs scopes to
+/// each), the defaults of renamed struct fields, and the file and table bounds
+/// that are stale under the format. Idempotent.
+pub(crate) async fn apply_format_1_1_data_fixes(
+    conn: &mut sqlx::PgConnection,
+    backend: &'static str,
+    migration: &'static str,
+    schema_versions_sql: &'static str,
+) -> Result<()> {
+    use crate::metadata_writer as shared;
+    let schema_versions = sqlx::query(schema_versions_sql)
+        .execute(&mut *conn)
+        .await?
+        .rows_affected();
+    shared::log_migration_step(
+        backend,
+        migration,
+        "record inlined tables' schema versions",
+        schema_versions,
+        "rows",
+    );
+    let defaults = sqlx::query(shared::SQL_FORMAT_1_1_RENAMED_FIELD_DEFAULTS)
+        .execute(&mut *conn)
+        .await?
+        .rows_affected();
+    shared::log_migration_step(
+        backend,
+        migration,
+        "restore renamed fields' defaults",
+        defaults,
+        "rows",
+    );
+    let floats: Vec<shared::FloatBoundCandidate> =
+        sqlx::query_as(shared::SQL_FORMAT_1_1_FLOAT_BOUND_CANDIDATES)
+            .fetch_all(&mut *conn)
+            .await?;
+    let timestamps: Vec<shared::TimestampBoundCandidate> =
+        sqlx::query_as(shared::SQL_FORMAT_1_1_TIMESTAMP_BOUND_CANDIDATES)
+            .fetch_all(&mut *conn)
+            .await?;
+    let mut stale_bounds = 0;
+    for update in shared::format_1_1_stale_bound_updates(&floats, &timestamps) {
+        stale_bounds += sqlx::query(AssertSqlSafe(update))
+            .execute(&mut *conn)
+            .await?
+            .rows_affected();
+    }
+    for update in shared::SQL_FORMAT_1_1_CLEAR_MERGED_BOUNDS {
+        stale_bounds += sqlx::query(update)
+            .execute(&mut *conn)
+            .await?
+            .rows_affected();
+    }
+    shared::log_migration_step(
+        backend,
+        migration,
+        "clear bounds stale under the format",
+        stale_bounds,
+        "rows",
+    );
+    Ok(())
+}
+
+/// Give the catalog tables the DuckLake 1.1 shape: what official's migration
+/// adds to a 1.0 catalog. Idempotent.
+async fn add_format_1_1(conn: &mut sqlx::PgConnection) -> Result<()> {
+    add_format_1_1_columns(conn).await?;
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS ducklake_view_column_tag (
+            view_id BIGINT,
+            column_name VARCHAR,
+            begin_snapshot BIGINT,
+            end_snapshot BIGINT,
+            key VARCHAR,
+            value VARCHAR
+        )",
+    )
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+/// Add the columns DuckLake 1.1 adds to the tables of a 1.0 catalog
+/// ([`crate::metadata_writer::FORMAT_1_1_COLUMNS`]). Idempotent.
+pub(crate) async fn add_format_1_1_columns(conn: &mut sqlx::PgConnection) -> Result<()> {
+    for (table, column, boolean) in crate::metadata_writer::FORMAT_1_1_COLUMNS {
+        let column_type = if boolean {
+            "BOOLEAN"
+        } else {
+            "BIGINT"
+        };
+        sqlx::query(AssertSqlSafe(format!(
+            "ALTER TABLE {table} ADD COLUMN IF NOT EXISTS {column} {column_type}"
+        )))
+        .execute(&mut *conn)
+        .await?;
+    }
+    Ok(())
+}
+
+/// The backend name migrations report under.
+const BACKEND: &str = "postgres";
+
+/// The columns of the catalog's own tables, for reporting what a migration
+/// changed.
+pub(crate) async fn catalog_shape<'e, E>(
+    executor: E,
+) -> Result<crate::metadata_writer::CatalogShape>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Postgres>,
+{
+    let columns: Vec<(String, String)> = sqlx::query_as(
+        "SELECT table_name::TEXT, column_name::TEXT FROM information_schema.columns
+         WHERE table_schema = current_schema()",
+    )
+    .fetch_all(executor)
+    .await?;
+    Ok(columns
+        .into_iter()
+        .filter(|(table, _)| crate::metadata_writer::in_catalog_shape(table))
+        .collect())
+}
+
 /// Create or upgrade every table, column, function and counter this writer
 /// uses, then record the layout ([`crate::catalog_version::Layout::stamp`]),
 /// in one transaction. It creates and alters only what the catalog lacks, so a
-/// failed run changes nothing.
-async fn upgrade_and_stamp(pool: &PgPool) -> Result<()> {
+/// failed run changes nothing. Runs under a transaction-level advisory lock,
+/// so concurrent runs go one after another, and one that finds the catalog
+/// created or at this layout leaves it alone.
+///
+/// `create` is the format of a catalog to create in a database without one:
+/// its tables get that format's shape and it records the format. An existing
+/// catalog keeps its format, and one that records [`DUCKLAKE_FORMAT`] gets the
+/// tables and columns of that format it lacks.
+async fn upgrade_and_stamp(pool: &PgPool, create: Option<DuckLakeFormat>) -> Result<()> {
     let mut tx = pool.begin().await?;
+    // Creations and migrations of the catalog run one after another: each
+    // holds this lock until its transaction ends. It is the two-key form,
+    // keyed by this layout and the schema, and blocks no reader or writer.
+    sqlx::query(
+        "SELECT pg_advisory_xact_lock(hashtext('datafusion_ducklake_single_catalog_layout'),
+                                      hashtext(current_schema()))",
+    )
+    .execute(&mut *tx)
+    .await?;
+    // Another process may have created or migrated the catalog while this
+    // one waited.
+    let exists: bool = sqlx::query_scalar("SELECT to_regclass('ducklake_metadata') IS NOT NULL")
+        .fetch_one(&mut *tx)
+        .await?;
+    if exists {
+        if create.is_some() {
+            drop(tx);
+            return require_writable(
+                &catalog_state(pool).await?,
+                "PostgresSingleCatalogMetadataWriter::migrate",
+            );
+        }
+        let recorded: Option<String> = sqlx::query_scalar(
+            "SELECT value FROM ducklake_metadata WHERE key = $1 AND scope IS NULL",
+        )
+        .bind(SINGLE_CATALOG.key)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let recorded = recorded.and_then(|version| version.trim().parse::<u64>().ok());
+        if recorded.is_some_and(|version| version >= SINGLE_CATALOG.current) {
+            return Ok(());
+        }
+    }
     create_missing_tables(&mut tx).await?;
     let function: bool =
         sqlx::query_scalar("SELECT to_regprocedure('ducklake_next_file_id()') IS NOT NULL")
@@ -778,8 +1123,129 @@ async fn upgrade_and_stamp(pool: &PgPool) -> Result<()> {
     // A catalog this writer created before it kept the id watermarks has
     // none; raise the head's past every id in use.
     raise_head_watermarks(&mut tx).await?;
+    fill_snapshot_watermarks(&mut tx).await?;
+    declare_catalog_times_timestamptz(&mut tx, BACKEND, "migrate").await?;
+    drop_schema_versions_unique(&mut tx, BACKEND, "migrate").await?;
+    let recorded: Option<String> =
+        sqlx::query_scalar("SELECT value FROM ducklake_metadata WHERE key = $1 AND scope IS NULL")
+            .bind(DUCKLAKE_FORMAT_KEY)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let format = create.map(DuckLakeFormat::as_str).or(recorded.as_deref());
+    if format == Some(DUCKLAKE_FORMAT) {
+        add_format_1_1(&mut tx).await?;
+    }
+    if let Some(format) = create {
+        sqlx::query("INSERT INTO ducklake_metadata (key, value, scope) VALUES ($1, $2, NULL)")
+            .bind(DUCKLAKE_FORMAT_KEY)
+            .bind(format.as_str())
+            .execute(&mut *tx)
+            .await?;
+    }
     crate::metadata_writer_postgres::stamp(&mut tx, &SINGLE_CATALOG).await?;
     tx.commit().await?;
+    Ok(())
+}
+
+/// Declare `ducklake_snapshot.snapshot_time` and
+/// `ducklake_files_scheduled_for_deletion.schedule_start` `TIMESTAMPTZ`, as
+/// official declares them, where a release before layout version 3 declared
+/// them `TIMESTAMP`. The stored values are UTC times and keep their instants,
+/// whatever the session's `TimeZone`. A value official DuckDB wrote there from
+/// a session in another time zone is that session's wall time, which nothing
+/// tells apart from a UTC one; it is converted as UTC. Idempotent: a column
+/// already declared `TIMESTAMPTZ`, read under a lock on its table, is left
+/// alone. Reported as a step of
+/// `migration` on `backend`.
+pub(crate) async fn declare_catalog_times_timestamptz(
+    conn: &mut sqlx::PgConnection,
+    backend: &'static str,
+    migration: &'static str,
+) -> Result<()> {
+    let mut retyped = 0u64;
+    for (table, column) in crate::metadata_writer::CATALOG_TIME_COLUMNS {
+        let zoneless: Option<bool> = sqlx::query_scalar(
+            "SELECT atttypid = 'timestamp'::regtype FROM pg_attribute
+             WHERE attrelid = to_regclass($1) AND attname = $2 AND NOT attisdropped",
+        )
+        .bind(table)
+        .bind(column)
+        .fetch_optional(&mut *conn)
+        .await?;
+        if zoneless != Some(true) {
+            continue;
+        }
+        // The column's type is read again once no other transaction can
+        // change it: `AT TIME ZONE 'UTC'` on a column already `TIMESTAMPTZ`
+        // would move every instant by the session's offset.
+        sqlx::query(AssertSqlSafe(format!(
+            "LOCK TABLE {table} IN ACCESS EXCLUSIVE MODE"
+        )))
+        .execute(&mut *conn)
+        .await?;
+        let zoneless: Option<bool> = sqlx::query_scalar(
+            "SELECT atttypid = 'timestamp'::regtype FROM pg_attribute
+             WHERE attrelid = to_regclass($1) AND attname = $2 AND NOT attisdropped",
+        )
+        .bind(table)
+        .bind(column)
+        .fetch_optional(&mut *conn)
+        .await?;
+        if zoneless != Some(true) {
+            continue;
+        }
+        // The default is set again: PostgreSQL would keep it as the session's
+        // wall time cast to the new type.
+        sqlx::query(AssertSqlSafe(format!(
+            "ALTER TABLE {table}
+                 ALTER COLUMN {column} DROP DEFAULT,
+                 ALTER COLUMN {column} TYPE TIMESTAMPTZ USING {column} AT TIME ZONE 'UTC',
+                 ALTER COLUMN {column} SET DEFAULT CURRENT_TIMESTAMP"
+        )))
+        .execute(&mut *conn)
+        .await?;
+        retyped += 1;
+    }
+    crate::metadata_writer::log_migration_step(
+        backend,
+        migration,
+        "declare snapshot_time and schedule_start TIMESTAMPTZ",
+        retyped,
+        "columns",
+    );
+    Ok(())
+}
+
+/// Drop the `UNIQUE (table_id, begin_snapshot)` constraint a release before
+/// layout version 3 declared on `ducklake_schema_versions`, which official's
+/// table does not have. Idempotent. Reported as a step of `migration` on
+/// `backend`.
+pub(crate) async fn drop_schema_versions_unique(
+    conn: &mut sqlx::PgConnection,
+    backend: &'static str,
+    migration: &'static str,
+) -> Result<()> {
+    let constraints: Vec<String> = sqlx::query_scalar(
+        "SELECT conname::TEXT FROM pg_constraint
+         WHERE conrelid = to_regclass('ducklake_schema_versions') AND contype = 'u'",
+    )
+    .fetch_all(&mut *conn)
+    .await?;
+    for constraint in &constraints {
+        sqlx::query(AssertSqlSafe(format!(
+            "ALTER TABLE ducklake_schema_versions DROP CONSTRAINT {}",
+            crate::metadata_writer_postgres::quote_ident(constraint)
+        )))
+        .execute(&mut *conn)
+        .await?;
+    }
+    crate::metadata_writer::log_migration_step(
+        backend,
+        migration,
+        "drop the unique constraint of ducklake_schema_versions",
+        constraints.len() as u64,
+        "tables",
+    );
     Ok(())
 }
 
@@ -1177,13 +1643,25 @@ async fn detect_created_table_conflict(
 
 /// Retire the prior generation's still-visible data files at `snapshot_id`. The `begin_snapshot < snapshot_id` guard spares files
 /// registered for *this* snapshot, so a multi-file write does not retire its
-/// own siblings. `ducklake_table_stats` is left as it is, as official's `DELETE`
-/// leaves it: `record_count` counts every row ever inserted.
+/// own siblings. The retired files leave `ducklake_table_stats` and the column
+/// statistics as official's dropped files do (see
+/// [`crate::metadata_writer_postgres::apply_dropped_file_stats`]).
 async fn retire_prior_generation(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     table_id: i64,
     snapshot_id: i64,
 ) -> Result<()> {
+    let (files, rows, bytes) = crate::metadata_writer_postgres::dropped_file_totals(
+        tx,
+        table_id,
+        "begin_snapshot < $2",
+        snapshot_id,
+    )
+    .await?;
+    if files > 0 {
+        crate::metadata_writer_postgres::apply_dropped_file_stats(tx, table_id, rows, bytes)
+            .await?;
+    }
     sqlx::query(
         "UPDATE ducklake_data_file SET end_snapshot = $1
          WHERE table_id = $2 AND end_snapshot IS NULL AND begin_snapshot < $1",
@@ -1210,6 +1688,23 @@ async fn seed_table_stats(
     .execute(&mut **tx)
     .await?;
     Ok(())
+}
+
+/// Refuse a commit to a catalog that holds a nested schema; see
+/// [`crate::metadata_writer::nested_schemas_unsupported`].
+async fn refuse_nested_schemas(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>) -> Result<()> {
+    let system =
+        crate::metadata_provider_postgres::catalog_inlined_system_columns(&mut **tx).await?;
+    if system != crate::metadata_provider::InlinedSystemColumns::PREFIXED {
+        return Ok(());
+    }
+    let nested: Option<i64> = sqlx::query_scalar(crate::metadata_writer::SQL_LIVE_NESTED_SCHEMA)
+        .fetch_optional(&mut **tx)
+        .await?;
+    match nested {
+        Some(_) => Err(crate::metadata_writer::nested_schemas_unsupported()),
+        None => Ok(()),
+    }
 }
 
 /// Insert the next `ducklake_snapshot` row, carrying `schema_version` forward.
@@ -1263,6 +1758,8 @@ async fn insert_snapshot(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>) -> Resu
     .bind(snapshot_id)
     .execute(&mut **tx)
     .await?;
+    // After the commit's first write, which takes its lock.
+    refuse_nested_schemas(tx).await?;
     Ok((snapshot_id, schema_version))
 }
 
@@ -1748,6 +2245,12 @@ async fn finalize_table_snapshot(
             column_ids,
         );
     if is_ddl {
+        crate::metadata_writer::require_format_holds_new_columns(
+            &existing_catalog_columns,
+            &proposed,
+            column_ids,
+            crate::metadata_provider_postgres::catalog_inlined_system_columns(&mut **tx).await?,
+        )?;
         crate::metadata_writer_postgres::reject_new_reserved_columns(
             tx,
             None,
@@ -1890,6 +2393,22 @@ async fn finalize_table_snapshot(
         }
     }
 
+    let added_fields: std::collections::BTreeSet<i64> = column_ids
+        .iter()
+        .copied()
+        .filter(|id| !current_by_id.contains_key(id))
+        .collect();
+    if !current_by_id.is_empty() && !added_fields.is_empty() {
+        crate::metadata_writer_postgres::write_added_field_stats(
+            tx,
+            table_id,
+            &proposed,
+            column_ids,
+            &added_fields,
+        )
+        .await?;
+    }
+
     if mode == WriteMode::Replace {
         // Abort if a concurrent writer published a newer generation since this
         // write began.
@@ -1906,6 +2425,7 @@ async fn finalize_table_snapshot(
             table_id,
             base_snapshot,
             crate::metadata_writer::TableChanges::append(),
+            &crate::metadata_writer::FileChanges::default(),
         )
         .await?;
     }
@@ -1968,10 +2488,10 @@ impl MetadataWriter for PostgresSingleCatalogMetadataWriter {
             let (snapshot_id, _) = insert_snapshot(&mut tx).await?;
             let mut had_data = Vec::with_capacity(writes.len());
             for write in writes {
-                // Official checks the table-level conflicts first.
+                // Official checks its conflicts first.
                 check_staged_conflicts(&mut tx, write, Some(snapshot_id)).await?;
                 validate_staged_table(&mut tx, write).await?;
-                detect_row_mutation_conflicts(&mut tx, write).await?;
+                crate::metadata_writer::validate_row_mutation_stage(write)?;
                 if let Some(expected) = expected_base_snapshot_id {
                     detect_staged_conflict(
                         write.table_id,
@@ -2020,17 +2540,23 @@ impl MetadataWriter for PostgresSingleCatalogMetadataWriter {
             for ((write, ids), (files, inline)) in writes.iter().zip(&tables).zip(had_data) {
                 let mut write = write.clone();
                 write.table_id = ids.table_id;
-                match &write.data {
-                    StagedTableData::Files(files) => {
-                        commit_files_at_snapshot(&mut tx, snapshot_id, &write, files).await?;
-                    },
-                    StagedTableData::Inlined(batches) => {
-                        commit_inlined_at_snapshot(&mut tx, snapshot_id, &write, batches).await?;
-                    },
-                    StagedTableData::None => {},
+                crate::metadata_writer_postgres::apply_dropped_data_file_stats(
+                    &mut tx,
+                    write.table_id,
+                    &write.dropped_files,
+                )
+                .await?;
+                // Files commit before inlined rows, so inlined rows draw their row
+                // ids after every file's, as official's commit assigns them.
+                if let StagedTableData::Files(files) = &write.data {
+                    commit_files_at_snapshot(&mut tx, snapshot_id, &write, files).await?;
                 }
                 if !write.inserted_files.is_empty() {
                     commit_files_at_snapshot(&mut tx, snapshot_id, &write, &write.inserted_files)
+                        .await?;
+                }
+                if let StagedTableData::Inlined(batches) = &write.data {
+                    commit_inlined_at_snapshot(&mut tx, None, snapshot_id, &write, batches)
                         .await?;
                 }
                 apply_positional_deletes_at_snapshot(
@@ -2104,8 +2630,15 @@ impl MetadataWriter for PostgresSingleCatalogMetadataWriter {
         )?;
         Ok(columns
             .iter()
-            .find(|column| system.conflicts_with(column))
+            .find(|column| system.reserves(column))
             .cloned())
+    }
+
+    fn reserves_ducklake_prefix(&self) -> Result<bool> {
+        let system = self.block_on(
+            crate::metadata_provider_postgres::catalog_inlined_system_columns(&self.pool),
+        )?;
+        Ok(system.reserves_prefix())
     }
 
     fn table_data_inlining_row_limit(&self, schema_name: &str, table_name: &str) -> Result<usize> {
@@ -2365,6 +2898,14 @@ impl MetadataWriter for PostgresSingleCatalogMetadataWriter {
             // Transaction for atomicity: if column insertion fails, we don't leave
             // existing columns marked as ended.
             let mut tx = self.pool.begin().await?;
+            let catalog_columns = catalog_column_defs(columns)?;
+            crate::metadata_writer_postgres::reject_reserved_set_columns(
+                &mut tx,
+                None,
+                table_id,
+                &catalog_columns,
+            )
+            .await?;
 
             sqlx::query(
                 "UPDATE ducklake_column SET end_snapshot = $1
@@ -2377,12 +2918,18 @@ impl MetadataWriter for PostgresSingleCatalogMetadataWriter {
 
             // Reserve a contiguous column_id block from the monotonic counter and
             // insert with explicit ids, keeping the allocator authoritative.
-            let catalog_columns = catalog_column_defs(columns)?;
             let n = catalog_columns.len() as i64;
             reserve_ids(&mut tx, "next_column_id", n).await?;
             let last_column_id = raise_column_ids_past_table(&mut tx, table_id, n).await?;
             let first_column_id = last_column_id - n + 1;
             let field_ids = (first_column_id..=last_column_id).collect::<Vec<_>>();
+            // Every column of the generation this call writes is new.
+            crate::metadata_writer::require_format_holds_new_columns(
+                &[],
+                &catalog_columns,
+                &field_ids,
+                crate::metadata_provider_postgres::catalog_inlined_system_columns(&mut *tx).await?,
+            )?;
             for (column, column_id) in catalog_columns.iter().zip(field_ids.iter()) {
                 let parent_id = column.parent_index.map(|index| field_ids[index]);
                 sqlx::query(
@@ -3200,12 +3747,25 @@ impl MetadataWriter for PostgresSingleCatalogMetadataWriter {
     }
 
     fn end_table_files(&self, table_id: i64, snapshot_id: i64) -> Result<u64> {
-        // Used by WriteMode::Replace. `ducklake_table_stats` is left as it is, as
-        // official's `DELETE` leaves it: `record_count` stays the gross count of
-        // rows ever inserted, and `next_row_id` stays monotonic so historical
-        // snapshots still resolve uniquely.
+        // End-snapshotting every visible file lowers the table's statistics as
+        // official's dropped files do. `next_row_id` stays monotonic so
+        // historical snapshots still resolve uniquely.
         self.block_on(async {
             let mut tx = self.pool.begin().await?;
+
+            let (files, rows, bytes) = crate::metadata_writer_postgres::dropped_file_totals(
+                &mut tx,
+                table_id,
+                "begin_snapshot >= $2",
+                0,
+            )
+            .await?;
+            if files > 0 {
+                crate::metadata_writer_postgres::apply_dropped_file_stats(
+                    &mut tx, table_id, rows, bytes,
+                )
+                .await?;
+            }
 
             let result = sqlx::query(
                 "UPDATE ducklake_data_file SET end_snapshot = $1
@@ -3334,12 +3894,7 @@ impl MetadataWriter for PostgresSingleCatalogMetadataWriter {
     }
 
     fn initialize_schema(&self) -> Result<()> {
-        self.block_on(async {
-            match catalog_state(&self.pool).await? {
-                CatalogState::Absent => upgrade_and_stamp(&self.pool).await,
-                state => require_writable(&state, "PostgresSingleCatalogMetadataWriter::migrate"),
-            }
-        })
+        self.create_catalog(DuckLakeFormat::default())
     }
 
     fn begin_write_transaction(

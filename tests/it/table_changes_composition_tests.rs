@@ -201,8 +201,9 @@ async fn run_history(lake: &Lake, seed: u64, steps: usize) -> usize {
 
     let (ctx, _, provider) = lake.session().await;
     let head = provider.get_current_snapshot().unwrap();
+    let first = first_snapshot(&provider, head);
     let mut compared = replay(&ctx, &provider, seed, created, head).await;
-    for a in 0..=head {
+    for a in first..=head {
         for b in a.max(created)..=head {
             let feed = |name: &str| format!("{name}('main.t', {a}, {b})");
             let (insertions, deletions) = (
@@ -243,6 +244,13 @@ async fn run_history(lake: &Lake, seed: u64, steps: usize) -> usize {
         }
     }
     compared
+}
+
+/// The catalog's oldest snapshot, the earliest version a change feed window
+/// can start at.
+fn first_snapshot(provider: &Arc<dyn MetadataProvider>, head: i64) -> i64 {
+    let ids = provider.snapshot_ids_between(0, head).unwrap();
+    *ids.first().expect("a catalog has a snapshot")
 }
 
 /// The table's rows at `snapshot`, by rowid, read from the table itself.
@@ -292,7 +300,7 @@ async fn replay(
         states.push(state_at(provider, created, snapshot).await);
     }
     let mut replayed = 0;
-    for a in 0..=head {
+    for a in first_snapshot(provider, head)..=head {
         for b in a.max(created)..=head {
             let feed = rows(
                 ctx,

@@ -118,8 +118,7 @@ impl Default for MergeOptions {
 pub struct RewriteOptions {
     /// Rewrite a data file only when the fraction of its rows masked by its live
     /// delete file is not below this value. DuckDB's default is `0.95`. Must be
-    /// in `[0.0, 1.0]`, or NaN, which rewrites every file with deletions, as
-    /// official reads a stored `nan`.
+    /// in `[0.0, 1.0]`; NaN is refused, as official refuses it.
     pub delete_threshold: f64,
     /// When set, rewrite only these currently-live data files, regardless of
     /// their delete fraction. This supports explicit physical maintenance such
@@ -1626,10 +1625,7 @@ impl DuckLakeTable {
                 .rewrite_delete_threshold
                 .unwrap_or(opts.delete_threshold);
         }
-        // `threshold < 0 || threshold > 1`, which a NaN passes, as official's
-        // `ducklake_set_option` checks it.
-        #[allow(clippy::manual_range_contains)]
-        if opts.delete_threshold < 0.0 || opts.delete_threshold > 1.0 {
+        if !(0.0..=1.0).contains(&opts.delete_threshold) {
             return Err(DuckLakeError::InvalidConfig(format!(
                 "rewrite_data_files: delete_threshold must be in [0.0, 1.0], got {}",
                 opts.delete_threshold
@@ -1681,13 +1677,9 @@ impl DuckLakeTable {
                         .get(&tf.data_file_id)
                         .map_or(0, |positions| positions.len() as i64);
                     let delete_count = tf.delete_count.unwrap_or(0) + inlined_count;
-                    // Official keeps a file only when `delete_ratio <
-                    // threshold`, which a NaN threshold never is.
                     delete_count > 0
                         && record_count > 0
-                        && (delete_count as f64 / record_count as f64)
-                            .partial_cmp(&opts.delete_threshold)
-                            != Some(std::cmp::Ordering::Less)
+                        && delete_count as f64 / record_count as f64 >= opts.delete_threshold
                 },
             })
             .collect();
@@ -2056,16 +2048,13 @@ fn rewrite_delete_threshold(table: &DuckLakeTable, schema_id: Option<i64>) -> Re
     let Some(value) = settings.get("rewrite_delete_threshold") else {
         return Ok(0.95);
     };
-    // Read with DuckDB's `VARCHAR` cast, as official reads a stored `DOUBLE`
-    // (`nan` included).
+    // Read with DuckDB's `VARCHAR` cast, as official reads a stored `DOUBLE`.
     let threshold = crate::duckdb_cast::varchar_to_double(value).ok_or_else(|| {
         DuckLakeError::InvalidConfig(format!(
             "rewrite_delete_threshold '{value}' is not a number"
         ))
     })?;
-    // `threshold < 0 || threshold > 1`, which a NaN passes.
-    #[allow(clippy::manual_range_contains)]
-    if threshold < 0.0 || threshold > 1.0 {
+    if !(0.0..=1.0).contains(&threshold) {
         return Err(DuckLakeError::InvalidConfig(
             "The delete_threshold option must be between 0 and 1".to_string(),
         ));

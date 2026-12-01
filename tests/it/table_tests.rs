@@ -297,8 +297,8 @@ async fn test_catalog_statistics_are_exposed_to_datafusion() -> DataFusionResult
     assert_eq!(file_a.min_value.as_deref(), Some("0"));
     assert_eq!(file_a.max_value.as_deref(), Some("999"));
 
-    // Table-wide statistics are upper bounds: `record_count` counts every row
-    // ever inserted and the bounds only widen.
+    // Table-wide statistics are upper bounds: `record_count` still counts rows
+    // deleted from live files, and the bounds only widen while files stay live.
     let table_stats = table.statistics().expect("table statistics");
     assert_eq!(table_stats.num_rows, Precision::Inexact(1000));
     assert!(matches!(

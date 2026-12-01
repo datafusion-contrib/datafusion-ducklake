@@ -95,7 +95,8 @@ fn duckdb_type_name_at_depth(data_type: &DataType, depth: usize) -> Option<Strin
         DataType::Time64(TimeUnit::Microsecond) => "TIME",
         DataType::Timestamp(TimeUnit::Second, _) => "TIMESTAMP_S",
         DataType::Timestamp(TimeUnit::Millisecond, _) => "TIMESTAMP_MS",
-        DataType::Timestamp(TimeUnit::Microsecond, _) => "TIMESTAMP",
+        DataType::Timestamp(TimeUnit::Microsecond, Some(_)) => "TIMESTAMPTZ",
+        DataType::Timestamp(TimeUnit::Microsecond, None) => "TIMESTAMP",
         DataType::Timestamp(TimeUnit::Nanosecond, _) => "TIMESTAMP_NS",
         DataType::Interval(IntervalUnit::MonthDayNano) => "INTERVAL",
         DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => "VARCHAR",
@@ -441,8 +442,10 @@ impl<'a> Parser<'a> {
                 self.skip_whitespace();
                 let name = self.parse_quoted()?;
                 let index = fields.iter().position(|field| field.name() == &name)?;
-                // A field named twice takes its last value, as DuckDB's cast
-                // from text takes it.
+                // A field named twice fails the cast, as DuckDB's from text does.
+                if values[index].is_some() {
+                    return None;
+                }
                 self.expect(b':')?;
                 values[index] =
                     Some(self.parse_value(fields[index].data_type(), depth + 1, b",}")?);
@@ -967,8 +970,8 @@ mod tests {
     }
 
     /// A struct's text names its fields in any order and may leave one out,
-    /// which reads as NULL, or name one twice, taking the last value, as
-    /// DuckDB's cast from text to a struct reads it.
+    /// which reads as NULL. Text naming a field twice is no struct, as DuckDB's
+    /// cast from text to a struct refuses it.
     #[test]
     fn struct_text_matches_fields_by_name() {
         let struct_type = DataType::Struct(Fields::from(vec![
@@ -986,20 +989,8 @@ mod tests {
             "{a:1,b:}"
         );
         assert!(parse_text("{'z': 1}", &struct_type).is_none());
-        // `'{''a'': 1, ''b'': 3, ''a'': 2}'::STRUCT(a INT, b INT)` is
-        // `{'a': 2, 'b': 3}` in DuckDB 1.5.5.
-        assert_eq!(
-            parse_text("{'a': 1, 'b': 3, 'a': 2}", &struct_type)
-                .unwrap()
-                .to_string(),
-            "{a:2,b:3}"
-        );
-        assert_eq!(
-            parse_text("{'a': 1, 'a': NULL}", &struct_type)
-                .unwrap()
-                .to_string(),
-            "{a:,b:}"
-        );
+        assert!(parse_text("{'a': 1, 'b': 3, 'a': 2}", &struct_type).is_none());
+        assert!(parse_text("{'a': 1, 'a': NULL}", &struct_type).is_none());
     }
 
     #[cfg(feature = "write")]

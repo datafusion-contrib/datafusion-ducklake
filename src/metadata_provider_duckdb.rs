@@ -16,22 +16,23 @@ use crate::metadata_provider::{
     SQL_GET_COLUMN_TAGS, SQL_GET_DATA_FILES, SQL_GET_DATA_FILES_ADDED_BETWEEN_SNAPSHOTS,
     SQL_GET_DELETE_FILES_ADDED_BETWEEN_SNAPSHOTS, SQL_GET_FILE_COLUMN_STATS,
     SQL_GET_FILE_PARTITION_VALUES, SQL_GET_LATEST_SNAPSHOT, SQL_GET_NAME_MAPPING,
-    SQL_GET_OBJECT_TAGS, SQL_GET_PARTITION_SPEC, SQL_GET_SCHEMA_BY_NAME, SQL_GET_SORT_SPEC,
-    SQL_GET_TABLE_BY_NAME, SQL_GET_TABLE_COLUMN_STATS, SQL_GET_TABLE_STATS, SQL_GET_VIEW_BY_NAME,
-    SQL_LIST_ALL_FILES, SQL_LIST_ALL_TABLES, SQL_LIST_ALL_VIEWS, SQL_LIST_COLUMN_TAGS,
-    SQL_LIST_OBJECT_TAGS, SQL_LIST_SCHEMAS, SQL_LIST_SNAPSHOTS, SQL_LIST_TABLES, SQL_LIST_VIEWS,
-    SQL_TABLE_EXISTS, SchemaMetadata, SchemaVersionLedger, SnapshotChangeMetadata,
-    SnapshotMetadata, TableMetadata, TableWithSchema, TagTarget, ViewMetadata, ViewWithSchema,
-    build_inlined_batch, inlined_delete_table_name, inlined_file_delete_change,
-    inlined_file_deletes_between_sql, inlined_file_deletes_for_flush_sql, inlined_missing_scalar,
-    inlined_version_columns_sql, inlined_version_snapshot_sql, is_inlined_data_table,
-    reconstruct_columns, reconstruct_columns_with_table, resolve_metadata_settings, sql_id_list,
+    SQL_GET_OBJECT_TAGS, SQL_GET_PARTITION_SPEC, SQL_GET_SORT_SPEC, SQL_GET_TABLE_BY_NAME,
+    SQL_GET_TABLE_COLUMN_STATS, SQL_GET_TABLE_STATS, SQL_GET_VIEW_BY_NAME, SQL_LIST_ALL_FILES,
+    SQL_LIST_ALL_TABLES, SQL_LIST_ALL_VIEWS, SQL_LIST_COLUMN_TAGS, SQL_LIST_OBJECT_TAGS,
+    SQL_LIST_SNAPSHOTS, SQL_LIST_TABLES, SQL_LIST_VIEWS, SQL_TABLE_EXISTS, SchemaMetadata,
+    SchemaVersionLedger, SnapshotChangeMetadata, SnapshotMetadata, TableMetadata, TableWithSchema,
+    TagTarget, ViewMetadata, ViewWithSchema, build_inlined_batch, inlined_delete_table_name,
+    inlined_file_delete_change, inlined_file_deletes_between_sql,
+    inlined_file_deletes_for_flush_sql, inlined_missing_scalar, inlined_version_columns_sql,
+    inlined_version_snapshot_sql, is_inlined_data_table, reconstruct_columns,
+    reconstruct_columns_with_table, resolve_metadata_settings, sql_id_list,
 };
 use crate::metadata_provider::{SQL_FILE_SCHEMA_VERSION, SQL_NEXT_FILE_ID};
 use crate::partition::PartitionSpec;
 use crate::sort::SortSpec;
 use crate::stats_filter::{
-    RenderedColumnFilter, RenderedPartitionPrefilter, StatsFilter, StatsLiteral, StatsSqlDialect,
+    RenderedColumnFilter, RenderedPartitionPrefilter, StatKind, StatsFilter, StatsLiteral,
+    StatsSqlDialect, known_count_sql,
 };
 use arrow::datatypes::{DataType, SchemaRef, TimeUnit};
 use arrow::record_batch::RecordBatch;
@@ -42,6 +43,27 @@ use duckdb::{Config, Connection, OptionalExt, params, params_from_iter};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+
+/// Lets the transactions `conn` begins from here on survive a statement that
+/// fails to bind, such as one naming a table an older catalog lacks. This
+/// provider reads optional tables that way, as official DuckLake does
+/// (`DuckLakeTransaction::BeginMetadataTransaction`). DuckDB 2.0 ends the
+/// transaction on any error unless told otherwise; an engine without the
+/// setting never ended it on a bind error.
+pub(crate) fn keep_transaction_after_bind_errors(conn: &Connection) -> duckdb::Result<()> {
+    match conn.execute_batch(
+        "SET default_transaction_invalidation_policy = 'SYNTACTIC_ERRORS_DO_NOT_INVALIDATE'",
+    ) {
+        Err(error)
+            if error
+                .to_string()
+                .contains("unrecognized configuration parameter") =>
+        {
+            Ok(())
+        },
+        result => result,
+    }
+}
 
 fn is_missing_statistics_table(error: &duckdb::Error) -> bool {
     let message = error.to_string().to_ascii_lowercase();
@@ -59,25 +81,13 @@ fn quote_ident(name: &str) -> String {
 /// `VARCHAR` collation is already byte-wise, and `contains_nan` is a real
 /// `BOOLEAN`. The other backends have to work to reproduce these; this one is
 /// the reference.
+///
+/// The statistics CTEs carry no materialization modifier, as official's carry
+/// none in DuckDB: each is read by one join, and DuckDB plans that join the
+/// same inlined or materialized (`docs/stats-filter.md`).
 struct DuckdbStatsDialect;
 
 impl StatsSqlDialect for DuckdbStatsDialect {
-    /// DuckDB accepts `AS MATERIALIZED`, which keeps the shape gate and the
-    /// `TRY_CAST` below to one evaluation per file rather than one per
-    /// comparison per file.
-    ///
-    /// Emitted unconditionally, where the SQLite and PostgreSQL dialects probe
-    /// first. Those two are reached over a connection string and can meet a
-    /// library or server of any age, so the modifier's availability is a
-    /// property of the deployment rather than of this build. DuckDB comes
-    /// through the `duckdb` crate, whose version fixes the C API a build links
-    /// against — bundled or a system `libduckdb` — so the oldest engine this
-    /// dialect can address is 1.x, and `AS MATERIALIZED` has been accepted
-    /// since 0.10.
-    fn cte_materialization(&self) -> &'static str {
-        "MATERIALIZED "
-    }
-
     /// The *stat* is gated on its shape before it is cast, by
     /// [`duckdb_castable_pattern`]. `TRY_CAST` on its own is not sufficient:
     /// DuckDB reads text this crate never writes — `nan`, `epoch`, `0x10` — into
@@ -485,6 +495,40 @@ fn convert_time(value: i64, from: DuckdbTimeUnit, to: TimeUnit) -> Option<i64> {
         TimeUnit::Nanosecond => 1,
     };
     i64::try_from(i128::from(value) * from_nanos / to_nanos).ok()
+}
+
+/// The `ducklake_schema` rows visible at `snapshot_id`, those named `name`
+/// when it is given, each with the parent a DuckLake 1.1 catalog records for a
+/// nested schema.
+fn schema_rows(
+    conn: &Connection,
+    snapshot_id: i64,
+    name: Option<&str>,
+) -> crate::Result<Vec<crate::metadata_provider::SchemaRow>> {
+    let mut stmt = conn.prepare(
+        "SELECT * FROM ducklake_schema
+         WHERE ? >= begin_snapshot AND (? < end_snapshot OR end_snapshot IS NULL)
+           AND (? IS NULL OR schema_name = ?)",
+    )?;
+    let rows = stmt
+        .query_map(params![snapshot_id, snapshot_id, name, name], |row| {
+            let parent_schema_id = match row.get::<_, Option<i64>>("parent_schema_id") {
+                Ok(parent) => parent,
+                Err(duckdb::Error::InvalidColumnName(_)) => None,
+                Err(error) => return Err(error),
+            };
+            Ok(crate::metadata_provider::SchemaRow {
+                schema: SchemaMetadata {
+                    schema_id: row.get("schema_id")?,
+                    schema_name: row.get("schema_name")?,
+                    path: row.get("path")?,
+                    path_is_relative: row.get("path_is_relative")?,
+                },
+                parent_schema_id,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
 }
 
 /// The system column names DuckLake gives a new inlined data table in this
@@ -1454,6 +1498,7 @@ impl MetadataProvider for DuckdbMetadataProvider {
             return Ok(Some(ConsistentRead::within(Arc::new(self.clone()))));
         }
         let conn = self.connection()?.try_clone()?;
+        keep_transaction_after_bind_errors(&conn)?;
         conn.execute_batch("BEGIN TRANSACTION")?;
         let conn = Arc::new(Mutex::new(conn));
         let open = Arc::new(AtomicBool::new(true));
@@ -1538,10 +1583,11 @@ impl MetadataProvider for DuckdbMetadataProvider {
         let snapshots = stmt
             .query_map([], |row| {
                 let snapshot_id: i64 = row.get(0)?;
+                // DuckDB prints a `TIMESTAMPTZ` with the session's offset.
                 let timestamp: Option<String> = row.get(1)?;
                 Ok(SnapshotMetadata {
                     snapshot_id,
-                    timestamp,
+                    timestamp: timestamp.map(crate::metadata_provider::listed_snapshot_time),
                     schema_version: row.get(2)?,
                 })
             })?
@@ -1613,7 +1659,9 @@ impl MetadataProvider for DuckdbMetadataProvider {
             .query_map([], |row| {
                 Ok(SnapshotChangeMetadata {
                     snapshot_id: row.get(0)?,
-                    timestamp: row.get(1)?,
+                    timestamp: row
+                        .get::<_, Option<String>>(1)?
+                        .map(crate::metadata_provider::listed_snapshot_time),
                     changes_made: row.get(2)?,
                     author: row.get(3)?,
                     commit_message: row.get(4)?,
@@ -1649,24 +1697,8 @@ impl MetadataProvider for DuckdbMetadataProvider {
 
     fn list_schemas(&self, snapshot_id: i64) -> crate::Result<Vec<SchemaMetadata>> {
         let conn = self.connection()?;
-        let mut stmt = conn.prepare(SQL_LIST_SCHEMAS)?;
-
-        let schemas = stmt
-            .query_map([snapshot_id, snapshot_id], |row| {
-                let schema_id: i64 = row.get(0)?;
-                let schema_name: String = row.get(1)?;
-                let path: String = row.get(2)?;
-                let path_is_relative: bool = row.get(3)?;
-                Ok(SchemaMetadata {
-                    schema_id,
-                    schema_name,
-                    path,
-                    path_is_relative,
-                })
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-
-        Ok(schemas)
+        let rows = schema_rows(&conn, snapshot_id, None)?;
+        Ok(crate::metadata_provider::schemas_by_path(rows))
     }
 
     fn list_tables(&self, schema_id: i64, snapshot_id: i64) -> crate::Result<Vec<TableMetadata>> {
@@ -2124,9 +2156,11 @@ impl MetadataProvider for DuckdbMetadataProvider {
                 format!("\n               AND {column} IN ({ids})")
             })
         };
+        let value_count = known_count_sql("stats.", StatKind::ValueCount);
+        let null_count = known_count_sql("stats.", StatKind::NullCount);
         let statistics = match conn.prepare(&format!(
             "SELECT stats.data_file_id, stats.column_id,
-                    stats.column_size_bytes, stats.value_count, stats.null_count,
+                    stats.column_size_bytes, {value_count}, {null_count},
                     stats.min_value, stats.max_value, stats.contains_nan
              FROM ducklake_file_column_stats AS stats
              INNER JOIN ducklake_data_file AS data
@@ -2570,24 +2604,15 @@ impl MetadataProvider for DuckdbMetadataProvider {
         snapshot_id: i64,
     ) -> crate::Result<Option<SchemaMetadata>> {
         let conn = self.connection()?;
-        let mut stmt = conn.prepare(SQL_GET_SCHEMA_BY_NAME)?;
-
-        let mut rows = stmt.query(params![name, snapshot_id, snapshot_id])?;
-
-        if let Some(row) = rows.next()? {
-            let schema_id: i64 = row.get(0)?;
-            let schema_name: String = row.get(1)?;
-            let path: String = row.get(2)?;
-            let path_is_relative: bool = row.get(3)?;
-            Ok(Some(SchemaMetadata {
-                schema_id,
-                schema_name,
-                path,
-                path_is_relative,
-            }))
-        } else {
-            Ok(None)
+        let rows = schema_rows(&conn, snapshot_id, Some(name))?;
+        if let Some(schema) = crate::metadata_provider::top_level_schema(rows) {
+            return Ok(Some(schema));
         }
+        if !name.contains('.') {
+            return Ok(None);
+        }
+        let rows = schema_rows(&conn, snapshot_id, None)?;
+        Ok(crate::metadata_provider::nested_schema_at(rows, name))
     }
 
     fn get_table_by_name(
@@ -3264,8 +3289,10 @@ mod tests {
         let sql = filtered_listing_sql(predicate, 7, 3);
         assert!(
             sql.starts_with(
-                "WITH col_7_stats AS MATERIALIZED (\n        SELECT data_file_id, \
-                 min_value, max_value, value_count, \
+                "WITH col_7_stats AS (\n        SELECT data_file_id, \
+                 min_value, max_value, \
+                 CASE WHEN value_count = 0 AND null_count = 0 THEN NULL \
+                 ELSE value_count END AS value_count, \
                  CASE WHEN regexp_full_match(min_value, '^-?[0-9]{1,20}$') \
                  THEN TRY_CAST(min_value AS INTEGER) END AS min_value_1, \
                  CASE WHEN regexp_full_match(max_value, '^-?[0-9]{1,20}$') \

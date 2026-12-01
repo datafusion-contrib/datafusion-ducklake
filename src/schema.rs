@@ -507,16 +507,20 @@ pub(crate) fn publish_empty_table(
     existing: ExistingTable,
 ) -> DataFusionResult<CommitIds> {
     crate::metadata_writer::with_inlining_limit(inlining_limit, || {
-        // Official refuses a column named like an inlined data table's system
-        // column while inlining is enabled, before the table exists.
-        if writer.table_data_inlining_row_limit(schema_name, table_name)? > 0 {
-            let names = columns
-                .iter()
-                .map(|column| column.name().to_string())
-                .collect::<Vec<_>>();
-            if let Some(column) = writer.reserved_inlining_column(&names)? {
-                return Err(crate::metadata_writer::reserved_inlining_column_error(
+        // Official refuses a reserved column name before the table exists:
+        // the `_ducklake_` prefix in a DuckLake 1.1 catalog, an inlined system
+        // column name in a 1.0 one while inlining is enabled.
+        let names = columns
+            .iter()
+            .map(|column| column.name().to_string())
+            .collect::<Vec<_>>();
+        if let Some(column) = writer.reserved_inlining_column(&names)? {
+            let reserves_prefix = writer.reserves_ducklake_prefix()?;
+            if reserves_prefix || writer.table_data_inlining_row_limit(schema_name, table_name)? > 0
+            {
+                return Err(crate::metadata_writer::reserved_column_error(
                     &column,
+                    reserves_prefix,
                 ));
             }
         }

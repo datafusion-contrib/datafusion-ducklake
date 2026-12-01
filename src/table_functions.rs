@@ -8,8 +8,8 @@ use std::sync::Arc;
 
 use crate::information_schema::{FilesTable, SnapshotsTable, TableInfoTable};
 use crate::metadata_provider::{
-    MetadataProvider, parse_snapshot_timestamp, require_snapshot, resolve_snapshot_at_or_after,
-    resolve_snapshot_at_or_before,
+    MetadataProvider, parse_snapshot_timestamp, require_snapshot, require_snapshot_in_sequence,
+    resolve_snapshot_at_or_after, resolve_snapshot_at_or_before,
 };
 use crate::path_resolver::{parse_object_store_url, resolve_path};
 use crate::table::DuckLakeTable;
@@ -119,9 +119,8 @@ impl TableFunctionImpl for DucklakeTableAtFunction {
             FN_NAME,
             "version_or_timestamp",
             false,
-        )?;
-        require_snapshot(self.provider.as_ref(), snapshot_id)
-            .map_err(|error| datafusion::error::DataFusionError::Plan(error.to_string()))?;
+        )?
+        .require(self.provider.as_ref())?;
 
         let schema = self
             .provider
@@ -198,26 +197,69 @@ fn parse_table_name(table_name: &str) -> (&str, &str) {
     }
 }
 
+/// A snapshot bound argument, resolved to a snapshot id.
+#[derive(Debug, Clone, Copy)]
+struct SnapshotBound {
+    snapshot_id: i64,
+    /// Whether the argument was an integer version, which has to name a
+    /// snapshot the catalog holds. A timestamp resolves to one that exists, or
+    /// for a START later than every snapshot to the id after the newest.
+    is_version: bool,
+}
+
+impl SnapshotBound {
+    /// The bound's snapshot id. An integer version that is negative, past the
+    /// head or expired fails as official's does (`No snapshot found at version
+    /// N`).
+    fn require(self, provider: &dyn MetadataProvider) -> DataFusionResult<i64> {
+        if !self.is_version {
+            return Ok(self.snapshot_id);
+        }
+        require_snapshot(provider, self.snapshot_id)
+            .map_err(|error| datafusion::error::DataFusionError::Plan(error.to_string()))
+    }
+
+    /// [`Self::require`] for a catalog whose snapshot ids are not
+    /// consecutive: an integer version has to lie inside its id sequence.
+    fn require_in_sequence(self, provider: &dyn MetadataProvider) -> DataFusionResult<i64> {
+        if !self.is_version {
+            return Ok(self.snapshot_id);
+        }
+        require_snapshot_in_sequence(provider, self.snapshot_id)
+            .map_err(|error| datafusion::error::DataFusionError::Plan(error.to_string()))
+    }
+}
+
 /// Resolve a snapshot bound argument: an integer snapshot id, or a timestamp
 /// (a string literal or a `TIMESTAMP '...'` cast) resolved against the
 /// catalog's snapshot times: a START bound resolves to the FIRST snapshot
 /// at-or-after the timestamp, an END bound to the LAST snapshot at-or-before
-/// it.
+/// it. A timestamp later than the current time is refused, and a START later
+/// than every snapshot resolves to the id after the newest one. A NULL is
+/// refused. An integer id is returned unchecked; [`SnapshotBound::require`]
+/// checks it.
 fn resolve_snapshot_bound(
     provider: &Arc<dyn MetadataProvider>,
     expr: &Expr,
     fn_name: &str,
     arg_name: &str,
     is_start: bool,
-) -> DataFusionResult<i64> {
+) -> DataFusionResult<SnapshotBound> {
+    let version = |snapshot_id: i64| SnapshotBound {
+        snapshot_id,
+        is_version: true,
+    };
     // `TIMESTAMP '...'` parses as a cast around a literal; unwrap it.
     let mut expr = expr;
     while let Expr::Cast(cast) = expr {
         expr = cast.expr.as_ref();
     }
     let ts: chrono::NaiveDateTime = match expr {
-        Expr::Literal(ScalarValue::Int64(Some(v)), _) => return Ok(*v),
-        Expr::Literal(ScalarValue::Int32(Some(v)), _) => return Ok(*v as i64),
+        Expr::Literal(value, _) if value.is_null() => {
+            return plan_err!("Snapshot identifier cannot be NULL");
+        },
+        Expr::Literal(ScalarValue::Int64(Some(v)), _) => return Ok(version(*v)),
+        Expr::Literal(ScalarValue::Int32(Some(v)), _) => return Ok(version(*v as i64)),
         Expr::Literal(ScalarValue::Utf8(Some(s)), _) => match parse_snapshot_timestamp(s) {
             Some(ts) => ts,
             None => {
@@ -272,6 +314,10 @@ fn resolve_snapshot_bound(
         resolve_snapshot_at_or_before(provider.as_ref(), ts)
     };
     resolved
+        .map(|snapshot_id| SnapshotBound {
+            snapshot_id,
+            is_version: false,
+        })
         .map_err(|error| datafusion::error::DataFusionError::Plan(format!("{fn_name}(): {error}")))
 }
 
@@ -297,17 +343,25 @@ fn parse_cdc_args(
             );
         },
     };
-    let start_snapshot =
-        resolve_snapshot_bound(provider, &exprs[1], fn_name, "start_snapshot", true)?;
-    let end_snapshot = resolve_snapshot_bound(provider, &exprs[2], fn_name, "end_snapshot", false)?;
-    if start_snapshot > end_snapshot {
-        return plan_err!(
-            "start_snapshot ({}) must be less than or equal to end_snapshot ({})",
-            start_snapshot,
-            end_snapshot
-        );
-    }
-
+    let start_bound = resolve_snapshot_bound(provider, &exprs[1], fn_name, "start_snapshot", true)?;
+    let end_bound = resolve_snapshot_bound(provider, &exprs[2], fn_name, "end_snapshot", false)?;
+    // Official checks the end version, resolves the table at it, and then
+    // checks the start version, so an error names what official's names. A
+    // window whose start is after its end holds no change, when both exist.
+    // A multi-catalog store, which official does not have, numbers the
+    // snapshots of all its catalogs in one sequence: an id inside that
+    // sequence that is none of this catalog's snapshots is still a point in
+    // its history, and bounds a window there. A negative id, or one past the
+    // newest snapshot of the store, fails as official's does.
+    let versions_name_snapshots = provider.snapshot_ids_are_consecutive();
+    let require = |bound: SnapshotBound| {
+        if versions_name_snapshots {
+            bound.require(provider.as_ref())
+        } else {
+            bound.require_in_sequence(provider.as_ref())
+        }
+    };
+    let end_snapshot = require(end_bound)?;
     // A change feed reports against the schema as of the window's END snapshot —
     // the table and its schema included, not only its columns. Resolving them at
     // the CURRENT snapshot instead makes a window over a since-dropped table
@@ -333,6 +387,7 @@ fn parse_cdc_args(
                  {end_snapshot}"
             ))
         })?;
+    let start_snapshot = require(start_bound)?;
     Ok((
         start_snapshot,
         end_snapshot,

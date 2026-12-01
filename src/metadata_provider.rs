@@ -472,7 +472,8 @@ pub const SQL_LIST_ALL_FILES: &str = "
 pub struct SnapshotMetadata {
     /// Unique identifier for this snapshot
     pub snapshot_id: i64,
-    /// Timestamp when the snapshot was created (optional)
+    /// When the snapshot was created: its UTC time as
+    /// `YYYY-MM-DD HH:MM:SS.ffffff`, as the built-in providers list it.
     pub timestamp: Option<String>,
     /// Catalog schema version in effect for this snapshot
     pub schema_version: Option<i64>,
@@ -483,7 +484,7 @@ pub struct SnapshotMetadata {
 pub struct SnapshotChangeMetadata {
     /// Unique identifier for the snapshot.
     pub snapshot_id: i64,
-    /// Timestamp when the snapshot was created.
+    /// When the snapshot was created, as [`SnapshotMetadata::timestamp`].
     pub timestamp: Option<String>,
     /// Comma-separated DuckLake change tokens.
     pub changes_made: Option<String>,
@@ -515,6 +516,25 @@ pub(crate) fn parse_snapshot_timestamp(raw: &str) -> Option<chrono::NaiveDateTim
                 .and_then(|date| date.and_hms_opt(0, 0, 0))
         })?;
     parsed.checked_sub_signed(chrono::TimeDelta::seconds(offset_seconds))
+}
+
+/// `raw`, a snapshot time as a backend prints it, as the providers list it:
+/// its UTC time as `YYYY-MM-DD HH:MM:SS.ffffff`, without an offset. Text that
+/// is not a time is listed as it is.
+pub(crate) fn listed_snapshot_time(raw: String) -> String {
+    match parse_snapshot_timestamp(&raw) {
+        Some(instant) => instant.format("%Y-%m-%d %H:%M:%S%.6f").to_string(),
+        None => raw,
+    }
+}
+
+/// `raw`, a stored catalog time ([`parse_snapshot_timestamp`]), as the text of
+/// its UTC instant with the offset: `YYYY-MM-DD HH:MM:SS.ffffff+00`, which is
+/// how a SQLite catalog holds a `TIMESTAMPTZ`. `None` for text that is not a
+/// time.
+pub(crate) fn utc_offset_text(raw: &str) -> Option<String> {
+    parse_snapshot_timestamp(raw)
+        .map(|instant| format!("{}+00", instant.format("%Y-%m-%d %H:%M:%S%.6f")))
 }
 
 /// `raw` split into its local date and time and its UTC offset in seconds
@@ -586,13 +606,24 @@ pub(crate) fn resolve_snapshot_at_or_after(
     resolve_snapshot_at(provider, timestamp, true)
 }
 
+/// The snapshot a timestamp bound selects, as official DuckLake's
+/// `DuckLakeMetadataManager::GetSnapshot` resolves an `AT (TIMESTAMP => …)`
+/// clause: a timestamp later than the current time is refused, and a lower
+/// bound later than every snapshot selects the id after the newest one, so a
+/// window starting there holds no change.
 fn resolve_snapshot_at(
     provider: &dyn MetadataProvider,
     timestamp: chrono::NaiveDateTime,
     at_or_after: bool,
 ) -> Result<i64> {
+    if timestamp > chrono::Utc::now().naive_utc() {
+        return Err(crate::error::DuckLakeError::InvalidSnapshot(format!(
+            "Cannot time travel to a future timestamp: {timestamp}"
+        )));
+    }
+    let snapshots = provider.list_snapshots()?;
     let mut best: Option<(chrono::NaiveDateTime, i64)> = None;
-    for snapshot in provider.list_snapshots()? {
+    for snapshot in &snapshots {
         let Some(candidate_time) = snapshot
             .timestamp
             .as_deref()
@@ -620,30 +651,70 @@ fn resolve_snapshot_at(
             best = Some((candidate_time, snapshot.snapshot_id));
         }
     }
-    best.map(|(_, snapshot_id)| snapshot_id).ok_or_else(|| {
-        crate::error::DuckLakeError::InvalidSnapshot(format!(
+    if let Some((_, snapshot_id)) = best {
+        return Ok(snapshot_id);
+    }
+    let newest = snapshots.iter().map(|snapshot| snapshot.snapshot_id).max();
+    match newest {
+        Some(newest) if at_or_after => Ok(newest + 1),
+        _ => Err(crate::error::DuckLakeError::InvalidSnapshot(format!(
             "No snapshot found {} timestamp {timestamp}",
             if at_or_after {
                 "at or after"
             } else {
                 "at or before"
             }
-        ))
-    })
+        ))),
+    }
 }
 
+/// `snapshot_id` when the catalog holds a snapshot of that version, else the
+/// error official raises for a version past the head, expired, or negative.
 pub(crate) fn require_snapshot(provider: &dyn MetadataProvider, snapshot_id: i64) -> Result<i64> {
+    refuse_negative_snapshot(snapshot_id)?;
     if provider
-        .list_snapshots()?
-        .iter()
-        .any(|snapshot| snapshot.snapshot_id == snapshot_id)
+        .snapshot_ids_between(snapshot_id, snapshot_id)?
+        .contains(&snapshot_id)
     {
         Ok(snapshot_id)
     } else {
-        Err(crate::error::DuckLakeError::InvalidSnapshot(format!(
-            "Snapshot {snapshot_id} does not exist"
-        )))
+        Err(no_snapshot_at_version(snapshot_id))
     }
+}
+
+/// `snapshot_id` when it lies inside the id sequence of a catalog whose
+/// snapshot ids are not consecutive (a multi-catalog store): from `0` through
+/// [`MetadataProvider::newest_snapshot_id`]. An id inside that range that is
+/// none of this catalog's snapshots is still a point in its history. A
+/// negative id or one past the newest fails with official's messages, as
+/// [`require_snapshot`] does.
+pub(crate) fn require_snapshot_in_sequence(
+    provider: &dyn MetadataProvider,
+    snapshot_id: i64,
+) -> Result<i64> {
+    refuse_negative_snapshot(snapshot_id)?;
+    if snapshot_id > provider.newest_snapshot_id()? {
+        return Err(no_snapshot_at_version(snapshot_id));
+    }
+    Ok(snapshot_id)
+}
+
+/// Official's error for a negative version, which its `UBIGINT` parameter
+/// cannot hold.
+fn refuse_negative_snapshot(snapshot_id: i64) -> Result<()> {
+    if snapshot_id < 0 {
+        return Err(crate::error::DuckLakeError::InvalidSnapshot(format!(
+            "Failed to cast value: Type INT64 with value {snapshot_id} can't be cast because \
+             the value is out of range for the destination type UINT64"
+        )));
+    }
+    Ok(())
+}
+
+fn no_snapshot_at_version(snapshot_id: i64) -> crate::error::DuckLakeError {
+    crate::error::DuckLakeError::InvalidSnapshot(format!(
+        "No snapshot found at version {snapshot_id}"
+    ))
 }
 
 /// Metadata for a schema in the DuckLake catalog
@@ -657,6 +728,69 @@ pub struct SchemaMetadata {
     pub path: String,
     /// Whether the path is relative to the catalog's data_path
     pub path_is_relative: bool,
+}
+
+/// A `ducklake_schema` row visible at a snapshot, with the parent schema a
+/// DuckLake 1.1 catalog records for a nested schema.
+#[derive(Debug, Clone)]
+pub(crate) struct SchemaRow {
+    pub(crate) schema: SchemaMetadata,
+    pub(crate) parent_schema_id: Option<i64>,
+}
+
+/// The schemas of `rows`, each named by its path: a schema `b` nested in `a`
+/// is `a.b`, as official DuckDB names it in a snapshot's changes. A schema
+/// whose parent is not among `rows` is left out.
+pub(crate) fn schemas_by_path(rows: Vec<SchemaRow>) -> Vec<SchemaMetadata> {
+    let by_id: std::collections::HashMap<i64, (String, Option<i64>)> = rows
+        .iter()
+        .map(|row| {
+            (
+                row.schema.schema_id,
+                (row.schema.schema_name.clone(), row.parent_schema_id),
+            )
+        })
+        .collect();
+    rows.into_iter()
+        .filter_map(|row| {
+            let mut names = vec![row.schema.schema_name.clone()];
+            let mut parent = row.parent_schema_id;
+            while let Some(parent_id) = parent {
+                // A chain longer than the schema count is a cycle.
+                if names.len() > by_id.len() {
+                    return None;
+                }
+                let (name, grandparent) = by_id.get(&parent_id)?;
+                names.push(name.clone());
+                parent = *grandparent;
+            }
+            names.reverse();
+            Some(SchemaMetadata {
+                schema_name: names.join("."),
+                ..row.schema
+            })
+        })
+        .collect()
+}
+
+/// The top-level schema among `rows`, which all carry the name looked up.
+pub(crate) fn top_level_schema(rows: Vec<SchemaRow>) -> Option<SchemaMetadata> {
+    rows.into_iter()
+        .find(|row| row.parent_schema_id.is_none())
+        .map(|row| row.schema)
+}
+
+/// The nested schema at the dotted path `name` among `rows`, a snapshot's
+/// schemas.
+pub(crate) fn nested_schema_at(rows: Vec<SchemaRow>, name: &str) -> Option<SchemaMetadata> {
+    let nested: std::collections::HashSet<i64> = rows
+        .iter()
+        .filter(|row| row.parent_schema_id.is_some())
+        .map(|row| row.schema.schema_id)
+        .collect();
+    schemas_by_path(rows)
+        .into_iter()
+        .find(|schema| nested.contains(&schema.schema_id) && schema.schema_name == name)
 }
 
 /// Metadata for a table in the DuckLake catalog
@@ -973,6 +1107,9 @@ impl InlinedSystemColumns {
         end_snapshot: "_ducklake_end_snapshot",
     };
 
+    /// The column-name prefix DuckLake 1.1 reserves for its own use.
+    pub(crate) const RESERVED_PREFIX: &'static str = "_ducklake_";
+
     /// The layout of a new table in a catalog whose `ducklake_metadata` `version` is
     /// `version`: prefixed from DuckLake 1.1 on. A catalog without a version
     /// entry, as this crate initializes one, is not a 1.1 catalog.
@@ -1002,6 +1139,25 @@ impl InlinedSystemColumns {
         ]
         .iter()
         .any(|reserved| name.eq_ignore_ascii_case(reserved))
+    }
+
+    /// Whether this layout's format reserves every top-level column name that
+    /// starts with `_ducklake_`, at any inlining limit, as DuckLake 1.1 does.
+    /// DuckLake 1.0 reserves the names of [`Self::conflicts_with`] and only
+    /// while inlining is enabled.
+    pub(crate) fn reserves_prefix(&self) -> bool {
+        *self == Self::PREFIXED
+    }
+
+    /// Whether `name` is one official refuses to give a new top-level column
+    /// in a catalog of this layout's format (`IsInlinedSystemColumn`).
+    pub(crate) fn reserves(&self, name: &str) -> bool {
+        if self.reserves_prefix() {
+            name.get(..Self::RESERVED_PREFIX.len())
+                .is_some_and(|start| start.eq_ignore_ascii_case(Self::RESERVED_PREFIX))
+        } else {
+            self.conflicts_with(name)
+        }
     }
 
     /// Read the layout from an inlined data table's columns, in table order.
@@ -2551,9 +2707,9 @@ pub struct DuckLakeTableColumnStatistics {
     pub column_size_bytes: Option<i64>,
     /// Whether no delete file of the table is live at the requested snapshot.
     ///
-    /// This does not make the table-wide bounds exact: they only widen, so a
-    /// retired file, an inlined deletion or a truncate can leave them wider than
-    /// the live rows. [`DuckLakeTable`](crate::DuckLakeTable) reports them as
+    /// This does not make the table-wide bounds exact: they only widen while
+    /// the table's files stay live, so an inlined deletion can leave them wider
+    /// than the live rows. [`DuckLakeTable`](crate::DuckLakeTable) reports them as
     /// inexact.
     pub bounds_are_exact: bool,
 }
@@ -2816,6 +2972,17 @@ pub trait MetadataProvider: Send + Sync + std::fmt::Debug {
     /// cannot rule out, never misses one.
     fn snapshot_ids_are_consecutive(&self) -> bool {
         true
+    }
+
+    /// The newest snapshot id of this catalog's id sequence. On a catalog
+    /// whose ids are consecutive that is its current snapshot, the default. A
+    /// multi-catalog store, whose catalogs share one sequence, returns the
+    /// newest snapshot of any of its catalogs. A change feed on such a store
+    /// refuses a version past it.
+    ///
+    /// A provider that wraps another must forward this.
+    fn newest_snapshot_id(&self) -> Result<i64> {
+        self.get_current_snapshot()
     }
 
     /// The first snapshot of table `table_id`: the earliest `begin_snapshot`
@@ -3617,8 +3784,7 @@ pub trait MetadataProvider: Send + Sync + std::fmt::Debug {
     /// reads both again when a flush wrote a file since, as official DuckLake
     /// does where each statement commits on its own
     /// (`DuckLakeMultiFileList::ReadCommittedFiles` under
-    /// `CommitsEachStatement`, in official DuckLake newer than the extension
-    /// DuckDB 1.5.5 loads). That check does not see a merge between two
+    /// `CommitsEachStatement`). That check does not see a merge between two
     /// listing pages, nor a flush that moves only inlined deletions.
     ///
     /// # Wrapping providers
@@ -4096,6 +4262,80 @@ where
 }
 
 #[cfg(test)]
+mod nested_schema_tests {
+    use super::{SchemaMetadata, SchemaRow, nested_schema_at, schemas_by_path, top_level_schema};
+
+    fn row(schema_id: i64, name: &str, parent_schema_id: Option<i64>) -> SchemaRow {
+        SchemaRow {
+            schema: SchemaMetadata {
+                schema_id,
+                schema_name: name.to_string(),
+                path: format!("{name}/"),
+                path_is_relative: true,
+            },
+            parent_schema_id,
+        }
+    }
+
+    fn rows() -> Vec<SchemaRow> {
+        vec![
+            row(0, "main", None),
+            row(1, "a", None),
+            row(2, "b", Some(1)),
+            row(5, "b", None),
+            row(7, "c", Some(2)),
+            row(8, "orphan", Some(99)),
+        ]
+    }
+
+    #[test]
+    fn a_nested_schema_is_named_by_its_path() {
+        let names: Vec<(i64, String)> = schemas_by_path(rows())
+            .into_iter()
+            .map(|schema| (schema.schema_id, schema.schema_name))
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                (0, "main".to_string()),
+                (1, "a".to_string()),
+                (2, "a.b".to_string()),
+                (5, "b".to_string()),
+                (7, "a.b.c".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_plain_name_is_the_top_level_schema() {
+        let named_b = rows()
+            .into_iter()
+            .filter(|row| row.schema.schema_name == "b")
+            .collect();
+        assert_eq!(top_level_schema(named_b).unwrap().schema_id, 5);
+        let named_c = rows()
+            .into_iter()
+            .filter(|row| row.schema.schema_name == "c")
+            .collect();
+        assert!(top_level_schema(named_c).is_none());
+    }
+
+    #[test]
+    fn a_dotted_name_is_the_nested_schema() {
+        assert_eq!(nested_schema_at(rows(), "a.b").unwrap().schema_id, 2);
+        assert_eq!(nested_schema_at(rows(), "a.b.c").unwrap().schema_id, 7);
+        assert!(nested_schema_at(rows(), "b").is_none());
+        assert!(nested_schema_at(rows(), "b.c").is_none());
+    }
+
+    #[test]
+    fn a_parent_cycle_names_no_schema() {
+        let cycle = vec![row(1, "a", Some(2)), row(2, "b", Some(1))];
+        assert!(schemas_by_path(cycle).is_empty());
+    }
+}
+
+#[cfg(test)]
 mod inlined_system_columns_tests {
     use super::InlinedSystemColumns;
 
@@ -4130,6 +4370,26 @@ mod inlined_system_columns_tests {
         for layout in [legacy, prefixed] {
             assert!(layout.conflicts_with("_ducklake_internal_row_id"));
             assert!(layout.conflicts_with("_ducklake_internal_snapshot_id"));
+        }
+    }
+
+    #[test]
+    fn format_1_1_reserves_the_prefix_and_1_0_the_exact_names() {
+        let legacy = InlinedSystemColumns::UNPREFIXED;
+        let prefixed = InlinedSystemColumns::PREFIXED;
+        assert!(prefixed.reserves_prefix());
+        assert!(!legacy.reserves_prefix());
+        for name in ["_ducklake_row_id", "_ducklake_foo", "_DUCKLAKE_Upper", "_ducklake_"] {
+            assert!(prefixed.reserves(name), "{name}");
+        }
+        for name in ["row_id", "begin_snapshot", "_ducklake", "ducklake_x", "é_ducklake_"] {
+            assert!(!prefixed.reserves(name), "{name}");
+        }
+        for name in ["row_id", "Begin_Snapshot", "end_snapshot", "_ducklake_internal_row_id"] {
+            assert!(legacy.reserves(name), "{name}");
+        }
+        for name in ["_ducklake_row_id", "_ducklake_foo", "_ducklake_"] {
+            assert!(!legacy.reserves(name), "{name}");
         }
     }
 

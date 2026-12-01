@@ -29,11 +29,14 @@
 //!    `begin_snapshot`/`end_snapshot` newer than the base observed at begin.
 
 use crate::Result;
-use crate::catalog_version::{CatalogState, SINGLE_CATALOG, require_migratable, require_writable};
+use crate::catalog_version::{
+    CatalogState, DUCKLAKE_FORMAT, DUCKLAKE_FORMAT_KEY, DuckLakeFormat, SINGLE_CATALOG,
+    require_migratable, require_writable,
+};
 use crate::error::{TypeChangeOperation, TypeChangeWriteMode};
 use crate::inlined_reclaim::{SUPERSEDED_INLINED_TABLES_SQL, dead_table_inlined_storage};
 use crate::maintenance::{
-    CleanupCriteria, ExpireCriteria, ExpiredSnapshot, ScheduledFile, format_sql_timestamp,
+    CleanupCriteria, ExpireCriteria, ExpiredSnapshot, ScheduledFile, format_sql_timestamptz,
 };
 use crate::metadata_provider::InlinedSystemColumns;
 use crate::metadata_provider_duckdb::catalog_state;
@@ -54,11 +57,10 @@ use crate::metadata_writer::{
     validate_inlined_index_columns, validate_name,
 };
 use crate::metadata_writer::{
-    DroppedDataFile, InlinedFileDelete, InlinedFlushFileDelete, SQL_GLOBAL_INLINING_COLUMNS,
-    SQL_TABLE_INLINING_COLUMNS, SourceFile, TableChanges, enables_inlining,
-    inlined_deletion_conflict, reject_reserved_inlining_columns, rewritten_delete_conflict,
-    rewritten_deletes_snapshot, row_mutation_source_files, source_file_id_list, staged_conflict,
-    table_conflict, validate_row_mutation_stage,
+    DroppedDataFile, FileChanges, InlinedFileDelete, InlinedFlushFileDelete, OtherFileChanges,
+    SQL_GLOBAL_INLINING_COLUMNS, SQL_TABLE_INLINING_COLUMNS, TableChanges, commit_conflict,
+    enables_inlining, reject_reserved_inlining_columns, rewritten_delete_conflict,
+    rewritten_deletes_snapshot, staged_conflict, validate_row_mutation_stage,
 };
 use crate::metadata_writer::{directory_path, table_directory};
 use crate::partition::PartitionTransform;
@@ -639,6 +641,34 @@ fn order_positional_tables(conn: &mut duckdb::Connection) -> Result<()> {
         "UPDATE ducklake_schema SET schema_uuid = uuidv7() WHERE schema_uuid IS NULL;
          UPDATE ducklake_table SET table_uuid = uuidv7() WHERE table_uuid IS NULL;",
     )?;
+    // DuckDB drops no sequence a column default still reads.
+    let defaulted = {
+        let mut statement = conn.prepare(
+            "SELECT table_name, column_name, column_default FROM duckdb_columns()
+             WHERE column_default LIKE '%nextval(%'",
+        )?;
+        statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?
+    };
+    for (table, column, default) in defaulted {
+        if LEGACY_SEQUENCES
+            .iter()
+            .any(|(sequence, _)| default.contains(sequence))
+        {
+            conn.execute_batch(&format!(
+                "ALTER TABLE {} ALTER COLUMN {} DROP DEFAULT",
+                quote_ident(&table),
+                quote_ident(&column),
+            ))?;
+        }
+    }
     for (sequence, _) in LEGACY_SEQUENCES {
         conn.execute_batch(&format!("DROP SEQUENCE IF EXISTS {sequence}"))?;
     }
@@ -675,8 +705,9 @@ fn drop_watermark_defaults(conn: &duckdb::Connection) -> Result<()> {
 /// DuckLake catalog DDL for DuckDB, beside [`POSITIONAL_TABLES`].
 ///
 /// Column-for-column identical to `SQL_CREATE_SCHEMA` in the SQLite writer; the
-/// only changes are DuckDB spellings (BIGINT/VARCHAR/BOOLEAN/TIMESTAMP,
-/// `DEFAULT true`).
+/// only changes are DuckDB spellings (BIGINT/VARCHAR/BOOLEAN, `DEFAULT true`)
+/// and the two time columns, which are `TIMESTAMPTZ` as official declares
+/// them.
 const SQL_CREATE_SCHEMA: &str = r#"
 
 CREATE TABLE IF NOT EXISTS ducklake_metadata (
@@ -688,7 +719,7 @@ CREATE TABLE IF NOT EXISTS ducklake_metadata (
 
 CREATE TABLE IF NOT EXISTS ducklake_snapshot (
     snapshot_id BIGINT PRIMARY KEY,
-    snapshot_time TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    snapshot_time TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
     schema_version BIGINT NOT NULL DEFAULT 0,
     next_catalog_id BIGINT,
     next_file_id BIGINT
@@ -705,8 +736,7 @@ CREATE TABLE IF NOT EXISTS ducklake_snapshot_changes (
 CREATE TABLE IF NOT EXISTS ducklake_schema_versions (
     begin_snapshot BIGINT NOT NULL,
     schema_version BIGINT NOT NULL,
-    table_id BIGINT NOT NULL,
-    UNIQUE (table_id, begin_snapshot)
+    table_id BIGINT NOT NULL
 );
 
 -- Bare table (no PK, no NOT NULL), upstream's exact column order, so a column
@@ -874,7 +904,7 @@ CREATE TABLE IF NOT EXISTS ducklake_files_scheduled_for_deletion (
     data_file_id BIGINT NOT NULL,
     path VARCHAR NOT NULL,
     path_is_relative BOOLEAN NOT NULL DEFAULT true,
-    schedule_start TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    schedule_start TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
 );
 
 -- Partition spec generations (DuckLake spec); end_snapshot NULL == active.
@@ -1005,10 +1035,9 @@ impl DuckdbMetadataWriter {
                 ..TableChanges::default()
             };
             let source = deleted_files_table(&tx, table_id, deletes)?;
-            check_table_conflicts(&tx, source, base_snapshot, snapshot_id, ours)?;
+            let files = FileChanges::of_delete_entries(deletes);
+            check_table_conflicts(&tx, source, base_snapshot, snapshot_id, ours, &files)?;
         }
-        let sources = SourceFile::of_entries(deletes, false);
-        detect_new_inlined_deletes(&tx, table_id, base_snapshot, &sources)?;
         let live_partition_id: Option<i64> = tx.query_row(
             "SELECT (SELECT partition_id FROM ducklake_partition_info
                      WHERE table_id = ? AND end_snapshot IS NULL LIMIT 1)",
@@ -1111,23 +1140,126 @@ impl DuckdbMetadataWriter {
         Ok(writer)
     }
 
+    /// Open the catalog and, where the database holds none, create one in the
+    /// DuckLake `format`, as official DuckDB's `DUCKLAKE_VERSION` option on
+    /// `ATTACH` does. An existing catalog keeps its format.
+    pub fn new_with_init_format(path: impl Into<String>, format: DuckLakeFormat) -> Result<Self> {
+        let writer = Self::new(path)?;
+        writer.create_catalog(format)?;
+        Ok(writer)
+    }
+
+    /// Create the catalog tables in `format` in a database without a
+    /// catalog; an existing catalog is checked to be writable and left as it
+    /// is.
+    fn create_catalog(&self, format: DuckLakeFormat) -> Result<()> {
+        let mut conn = self.connection();
+        match catalog_state(&conn)? {
+            CatalogState::Absent => create_and_stamp(&mut conn, format),
+            state => require_writable(&state, "DuckdbMetadataWriter::migrate"),
+        }
+    }
+
     /// Bring the catalog at `path`, which an earlier release of this crate
     /// created, to the layout this release writes, and record its layout
     /// version. A catalog official DuckDB created is refused. Opening a writer
     /// never migrates.
     pub fn migrate(path: impl Into<String>) -> Result<()> {
+        let path = path.into();
+        // The statistics step reads inlined rows through a provider, which
+        // shares the connection.
+        let shared = Arc::new(Mutex::new(Connection::open(&path)?));
+        migrate_connection(&shared, &path)
+    }
+
+    /// Convert the catalog at `path`, which this crate created, to the DuckLake
+    /// [`DUCKLAKE_FORMAT`] format, as official DuckDB converts a catalog it
+    /// attaches with `AUTOMATIC_MIGRATION`: the inlined data tables' system
+    /// columns are renamed, the catalog tables get the format's columns, and
+    /// the catalog records the format. One transaction; a catalog already in
+    /// the format is left alone. Stop every writer of the catalog first: a
+    /// release that does not write the format cannot write the catalog
+    /// afterwards.
+    pub fn migrate_to_ducklake_format(path: impl Into<String>) -> Result<()> {
         let mut conn = Connection::open(path.into())?;
         let state = catalog_state(&conn)?;
-        match state {
-            CatalogState::Absent => Err(crate::DuckLakeError::InvalidConfig(
-                "no DuckLake catalog to migrate; create one with new_with_init".to_string(),
-            )),
-            CatalogState::Current | CatalogState::NewerCompatible(_) => Ok(()),
-            _ => {
-                require_migratable(&state)?;
-                upgrade_and_stamp(&mut conn)
-            },
+        if state == CatalogState::Absent {
+            return Err(crate::DuckLakeError::InvalidConfig(
+                "no DuckLake catalog to convert; create one with new_with_init".to_string(),
+            ));
         }
+        require_writable(&state, "DuckdbMetadataWriter::migrate")?;
+        use crate::metadata_writer::log_migration_step;
+        const MIGRATION: &str = "migrate_to_ducklake_format";
+        let tx = conn.transaction()?;
+        if catalog_inlined_system_columns(&tx)? == InlinedSystemColumns::PREFIXED {
+            crate::metadata_writer::log_migration_not_needed(BACKEND, MIGRATION, &state);
+            return Ok(());
+        }
+        crate::metadata_writer::log_migration_start(BACKEND, MIGRATION, &state);
+        let before = catalog_shape(&tx)?;
+        let renamed = rename_inlined_system_columns(&tx)?;
+        log_migration_step(
+            BACKEND,
+            MIGRATION,
+            "rename inlined system columns",
+            renamed,
+            "tables",
+        );
+        let schema_versions = tx.execute(
+            crate::metadata_writer::SQL_FORMAT_1_1_INLINED_SCHEMA_VERSIONS,
+            [],
+        )?;
+        log_migration_step(
+            BACKEND,
+            MIGRATION,
+            "record inlined tables' schema versions",
+            schema_versions as u64,
+            "rows",
+        );
+        let defaults = tx.execute(
+            crate::metadata_writer::SQL_FORMAT_1_1_RENAMED_FIELD_DEFAULTS,
+            [],
+        )?;
+        log_migration_step(
+            BACKEND,
+            MIGRATION,
+            "restore renamed fields' defaults",
+            defaults as u64,
+            "rows",
+        );
+        let stored_bounds = |tx: &Transaction<'_>| -> Result<i64> {
+            Ok(tx.query_row(
+                "SELECT (SELECT count(min_value) + count(max_value)
+                         FROM ducklake_file_column_stats)
+                      + (SELECT count(min_value) + count(max_value)
+                         FROM ducklake_table_column_stats)",
+                [],
+                |row| row.get(0),
+            )?)
+        };
+        let bounds = stored_bounds(&tx)?;
+        tx.execute_batch(SQL_FORMAT_1_1_RETYPED_BOUNDS)?;
+        log_migration_step(
+            BACKEND,
+            MIGRATION,
+            "clear bounds stale under the format",
+            (bounds - stored_bounds(&tx)?).max(0) as u64,
+            "bounds",
+        );
+        tx.execute_batch(SQL_ADD_FORMAT_1_1)?;
+        tx.execute(
+            "DELETE FROM ducklake_metadata WHERE key = ? AND scope IS NULL",
+            [DUCKLAKE_FORMAT_KEY],
+        )?;
+        tx.execute(
+            "INSERT INTO ducklake_metadata (key, value, scope) VALUES (?, ?, NULL)",
+            [DUCKLAKE_FORMAT_KEY, DUCKLAKE_FORMAT],
+        )?;
+        let after = catalog_shape(&tx)?;
+        tx.commit()?;
+        crate::metadata_writer::log_migration_finished(BACKEND, MIGRATION, &before, &after);
+        Ok(())
     }
 
     /// Rebuild the catalog tables official DuckDB inserts into by position
@@ -1185,8 +1317,10 @@ impl DuckdbMetadataWriter {
     /// Expire snapshots and remove catalog rows no longer reachable from a
     /// surviving snapshot. Physical files are queued for later cleanup. A fully
     /// expired table's inlined data and inlined delete tables are dropped with its
-    /// registry rows in the same transaction; inlined rows no surviving snapshot
-    /// can read stay in tables still live, as official keeps them.
+    /// registry rows in the same transaction, and the inlined rows no surviving
+    /// snapshot can read are deleted from the tables still live, as official
+    /// deletes them. The expired snapshots' `ducklake_snapshot_changes` rows
+    /// stay, as official keeps them.
     pub fn expire_snapshots(&self, criteria: ExpireCriteria) -> Result<Vec<ExpiredSnapshot>> {
         let mut conn = self.connection();
         let tx = conn.transaction()?;
@@ -1218,7 +1352,9 @@ impl DuckdbMetadataWriter {
                     .query_map([], |row| {
                         Ok(ExpiredSnapshot {
                             snapshot_id: row.get(0)?,
-                            snapshot_time: row.get(1)?,
+                            snapshot_time: crate::metadata_provider::listed_snapshot_time(
+                                row.get(1)?,
+                            ),
                         })
                     })?
                     .collect::<std::result::Result<Vec<_>, _>>()?
@@ -1228,16 +1364,21 @@ impl DuckdbMetadataWriter {
                     "SELECT snapshot_id, CAST(snapshot_time AS VARCHAR)
                      FROM ducklake_snapshot
                      WHERE snapshot_id != 0 AND snapshot_id != ?
-                       AND snapshot_time < CAST(? AS TIMESTAMP)
+                       AND snapshot_time < CAST(? AS TIMESTAMPTZ)
                      ORDER BY snapshot_id",
                 )?;
                 statement
-                    .query_map(params![most_recent, format_sql_timestamp(&cutoff)], |row| {
-                        Ok(ExpiredSnapshot {
-                            snapshot_id: row.get(0)?,
-                            snapshot_time: row.get(1)?,
-                        })
-                    })?
+                    .query_map(
+                        params![most_recent, format_sql_timestamptz(&cutoff)],
+                        |row| {
+                            Ok(ExpiredSnapshot {
+                                snapshot_id: row.get(0)?,
+                                snapshot_time: crate::metadata_provider::listed_snapshot_time(
+                                    row.get(1)?,
+                                ),
+                            })
+                        },
+                    )?
                     .collect::<std::result::Result<Vec<_>, _>>()?
             },
         };
@@ -1376,6 +1517,22 @@ impl DuckdbMetadataWriter {
                  WHERE snapshot_id >= ducklake_schema.begin_snapshot
                    AND snapshot_id < ducklake_schema.end_snapshot)",
         )?;
+        // Inlined rows no surviving snapshot can read.
+        if self.metadata_provider().has_inlined_data_registry(&tx)? {
+            let inlined: Vec<String> = tx
+                .prepare("SELECT table_name FROM ducklake_inlined_data_tables")?
+                .query_map([], |row| row.get(0))?
+                .collect::<std::result::Result<_, _>>()?;
+            for table in inlined {
+                let system = inlined_table_layout(&tx, &table)?.system;
+                tx.execute_batch(
+                    &crate::metadata_writer::sql_delete_unreachable_inlined_rows(
+                        &quote_ident(&table),
+                        &system,
+                    ),
+                )?;
+            }
+        }
         tx.commit()?;
         Ok(candidates)
     }
@@ -1501,27 +1658,33 @@ fn reserve_ids_of(tx: &Transaction<'_>, allocator: IdAllocator, n: i64) -> Resul
     Ok(last - n + 1)
 }
 
-/// Restart each of `allocator`'s [`LEGACY_SEQUENCES`] the catalog has past
+/// Advance each of `allocator`'s [`LEGACY_SEQUENCES`] the catalog has past
 /// `last`, unless its next value already is. A reopened catalog reports a
 /// sequence's next value as either its `start_value` or one past its
-/// `last_value`, so the lower is taken; restarting one already past `last`
-/// only reissues ids no row holds, since `last` is past every id in use.
+/// `last_value`, so the lower is taken; advancing one already past `last`
+/// only skips ids no row holds. The sequence is advanced, not replaced:
+/// DuckDB replaces no sequence a column default reads.
 fn restart_legacy_sequences(tx: &Transaction<'_>, allocator: IdAllocator, last: i64) -> Result<()> {
-    let behind: Vec<String> = {
+    let behind: Vec<(String, i64)> = {
         let mut statement = tx.prepare(
-            "SELECT sequence_name FROM duckdb_sequences()
+            "SELECT sequence_name, LEAST(start_value, COALESCE(last_value + 1, start_value))
+             FROM duckdb_sequences()
              WHERE LEAST(start_value, COALESCE(last_value + 1, start_value)) <= ?",
         )?;
         statement
-            .query_map(params![last], |row| row.get(0))?
+            .query_map(params![last], |row| Ok((row.get(0)?, row.get(1)?)))?
             .collect::<std::result::Result<_, _>>()?
     };
     for (sequence, of) in LEGACY_SEQUENCES {
-        if of == allocator && behind.iter().any(|name| name == sequence) {
-            tx.execute_batch(&format!(
-                "CREATE OR REPLACE SEQUENCE {sequence} START {}",
-                last + 1
-            ))?;
+        let Some((_, next)) = behind.iter().find(|(name, _)| name == sequence) else {
+            continue;
+        };
+        if of == allocator {
+            tx.query_row(
+                &format!("SELECT max(nextval('{sequence}')) FROM range(?)"),
+                params![last + 1 - next],
+                |_| Ok(()),
+            )?;
         }
     }
     Ok(())
@@ -1738,6 +1901,23 @@ fn insert_flush_delete_file(
     Ok(())
 }
 
+/// Refuse a commit to a catalog that holds a nested schema; see
+/// [`crate::metadata_writer::nested_schemas_unsupported`].
+fn refuse_nested_schemas(tx: &Transaction<'_>) -> Result<()> {
+    if catalog_inlined_system_columns(tx)? != InlinedSystemColumns::PREFIXED {
+        return Ok(());
+    }
+    let nested: Option<i64> = tx
+        .query_row(crate::metadata_writer::SQL_LIVE_NESTED_SCHEMA, [], |row| {
+            row.get(0)
+        })
+        .optional()?;
+    match nested {
+        Some(_) => Err(crate::metadata_writer::nested_schemas_unsupported()),
+        None => Ok(()),
+    }
+}
+
 /// Insert the next `ducklake_snapshot` row in commit order, carrying
 /// `schema_version` forward (the pure-data-write default), and return
 /// `(snapshot_id, schema_version)`.
@@ -1786,6 +1966,8 @@ fn insert_snapshot(tx: &Transaction<'_>) -> Result<(i64, i64)> {
          VALUES (?, NULL)",
         params![snapshot_id],
     )?;
+    // After the commit's first write, which takes its lock.
+    refuse_nested_schemas(tx)?;
     Ok((snapshot_id, schema_version))
 }
 
@@ -2109,56 +2291,71 @@ fn detect_created_table_conflict(
     Ok(())
 }
 
-fn detect_new_inlined_deletes(
+/// What the catalog holds about the data files `files`, for a commit's
+/// per-file conflict check against the changes since `base_snapshot` (see
+/// [`OtherFileChanges`]). `table_id` is the table whose inlined deletions
+/// count, or `None` for a commit they do not conflict with. The caller has
+/// written none of its own file changes.
+fn other_file_changes(
     tx: &Transaction<'_>,
-    table_id: i64,
+    table_id: Option<i64>,
     base_snapshot: i64,
-    sources: &[SourceFile<'_>],
-) -> Result<()> {
-    if sources.is_empty() {
-        return Ok(());
+    files: &FileChanges,
+) -> Result<OtherFileChanges> {
+    let mut other = OtherFileChanges::default();
+    if files.files.is_empty() {
+        return Ok(other);
     }
-
+    let ids = |sql: &str| -> Result<std::collections::HashSet<i64>> {
+        let mut statement = tx.prepare(sql)?;
+        Ok(statement
+            .query_map([], |row| row.get::<_, i64>(0))?
+            .collect::<std::result::Result<_, _>>()?)
+    };
+    other.deleted_from = ids(&files.deleted_from_sql(base_snapshot))?;
+    other.existing = ids(&files.existing_sql())?;
+    other.live_delete_files = {
+        let mut statement = tx.prepare(&files.live_delete_files_sql())?;
+        statement
+            .query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)))?
+            .collect::<std::result::Result<_, _>>()?
+    };
+    other.base_next_file_id = tx
+        .query_row(
+            &FileChanges::base_next_file_id_sql(base_snapshot),
+            [],
+            |row| row.get::<_, Option<i64>>(0),
+        )
+        .optional()?
+        .flatten();
+    let Some(table_id) = table_id else {
+        return Ok(other);
+    };
     let table = crate::metadata_provider::inlined_delete_table_name(table_id)?;
     let exists: bool = tx.query_row(
         "SELECT COUNT(*) > 0 FROM information_schema.tables WHERE table_name = ?",
         params![table.as_str()],
         |row| row.get(0),
     )?;
-    if !exists {
-        return Ok(());
+    if exists {
+        other.inlined_deleted =
+            ids(&files.inlined_deleted_sql(&quote_ident(&table), base_snapshot))?;
     }
-
-    let mut statement = tx.prepare(&format!(
-        "SELECT newer.file_id, newer.row_id FROM {} newer
-         WHERE newer.file_id IN ({})
-           AND (newer.begin_snapshot IS NULL OR (
-             newer.begin_snapshot > ?
-             AND (newer.row_id IS NULL OR NOT EXISTS (
-               SELECT 1 FROM {} prior
-               WHERE prior.file_id = newer.file_id
-                 AND prior.row_id = newer.row_id
-                 AND prior.begin_snapshot <= ?
-             ))
-           ))",
-        quote_ident(&table),
-        source_file_id_list(sources),
-        quote_ident(&table),
-    ))?;
-    let concurrent = statement
-        .query_map(params![base_snapshot, base_snapshot], |row| {
-            Ok((row.get::<_, i64>(0)?, row.get::<_, Option<i64>>(1)?))
-        })?
-        .collect::<std::result::Result<Vec<_>, _>>()?;
-    inlined_deletion_conflict(table_id, base_snapshot, sources, &concurrent)
+    Ok(other)
 }
 
 /// Retire the prior generation's still-visible data files and inlined rows at
 /// `snapshot_id`. The `begin_snapshot < snapshot_id` guard spares files
-/// registered for *this* snapshot. `ducklake_table_stats` is left as it is, as
-/// official's `DELETE` leaves it: `record_count` counts every row ever inserted.
-/// Mirrors the SQLite writer.
+/// registered for *this* snapshot. The retired files leave
+/// `ducklake_table_stats` and the column statistics as official's dropped files
+/// do (see [`apply_dropped_file_stats`]); retired inlined rows leave both as
+/// they are. Mirrors the SQLite writer.
 fn retire_prior_generation(tx: &Transaction<'_>, table_id: i64, snapshot_id: i64) -> Result<()> {
+    let (files, rows, bytes) =
+        dropped_file_totals(tx, table_id, "begin_snapshot < ?", snapshot_id)?;
+    if files > 0 {
+        apply_dropped_file_stats(tx, table_id, rows, bytes)?;
+    }
     tx.execute(
         "UPDATE ducklake_data_file SET end_snapshot = ?
          WHERE table_id = ? AND end_snapshot IS NULL AND begin_snapshot < ?",
@@ -2253,58 +2450,65 @@ fn live_stat_fields(tx: &Transaction<'_>, table_id: i64) -> Result<Vec<(i64, Str
 /// `ducklake_table_column_stats` roll-up, as official DuckLake does when it
 /// commits data files (see [`crate::stats_encode::merge_file_column_stats`]).
 /// Called before the write advances `ducklake_table_stats`, which says whether
-/// the table had statistics before it.
+/// the table had statistics, and rows, before it. A file without statistics of
+/// a live field leaves that field's bounds unknown.
 fn merge_file_table_column_stats(
     tx: &Transaction<'_>,
     table_id: i64,
     fields: &[(i64, String)],
     files: &[Vec<crate::stats_encode::FileColumnStat>],
 ) -> Result<()> {
-    let initialized = table_stats_initialized(tx, table_id)?;
     let live: Vec<i64> = fields.iter().map(|(id, _)| *id).collect();
-    let existing = load_table_column_stats(tx, table_id)?;
-    let merged =
-        crate::stats_encode::merge_file_column_stats(existing, initialized, files, &live, |id| {
-            crate::metadata_writer::stat_kind_of(fields, id)
-        });
+    merge_new_file_column_stats(tx, table_id, fields, files, &live)
+}
+
+/// [`merge_file_table_column_stats`] for files flushed from inlined rows. One
+/// flushed from rows written before a column was added records no statistics
+/// of it, and leaves its roll-up as it is, as official's flush does.
+fn merge_flushed_file_table_column_stats(
+    tx: &Transaction<'_>,
+    table_id: i64,
+    fields: &[(i64, String)],
+    files: &[Vec<crate::stats_encode::FileColumnStat>],
+) -> Result<()> {
+    merge_new_file_column_stats(tx, table_id, fields, files, &[])
+}
+
+fn merge_new_file_column_stats(
+    tx: &Transaction<'_>,
+    table_id: i64,
+    fields: &[(i64, String)],
+    files: &[Vec<crate::stats_encode::FileColumnStat>],
+    unknown_fields: &[i64],
+) -> Result<()> {
+    let stored = load_table_stats(tx, table_id)?;
+    let new = crate::stats_encode::new_file_column_stats(&stored, files, unknown_fields);
+    let candidates = crate::stats_encode::null_only_candidates(&stored, &new);
+    let null_only = null_only_columns(tx, table_id, candidates)?;
+    let merged = crate::stats_encode::merge_table_column_stats(stored, &null_only, &new, |id| {
+        crate::metadata_writer::stat_kind_of(fields, id)
+    });
     store_table_column_stats(tx, table_id, merged)
 }
 
-/// The table's stored `ducklake_table_column_stats` rows, less those whose
-/// bounds are unknown. A row with neither bound reads as holding no valid value
-/// (see [`crate::stats_encode::ColumnStats::from_global`]). Official writes one
-/// while the column's live files hold only NULLs or only NaN (whose bounds no
-/// reader uses once `contains_nan` is set), after a rewrite recomputes the
-/// statistics from such files, and for a `GEOMETRY` column, whose bounds are in
-/// `extra_stats`; this crate keeps those rows, as official merges into them.
-/// Releases of this crate up to 0.9 also wrote one, without NaN, when a live
-/// file's bounds were missing: a row with neither bound, no NaN and no
-/// `extra_stats` over a live file of an earlier commit not known to hold only
-/// NULLs or only NaN is dropped here, so the merge leaves the field with no row
-/// (unknown) instead of narrowing it to the new values. The commit's own
-/// snapshot is the newest, so its new files are not counted.
-fn load_table_column_stats(
+/// The table's stored statistics, as a commit starts from them.
+fn load_table_stats(
     tx: &Transaction<'_>,
     table_id: i64,
-) -> Result<Vec<crate::stats_encode::GlobalColumnStat>> {
+) -> Result<crate::stats_encode::StoredTableStats> {
+    let initialized = table_stats_initialized(tx, table_id)?;
+    let record_count: Option<Option<i64>> = tx
+        .query_row(
+            "SELECT record_count FROM ducklake_table_stats WHERE table_id = ?",
+            params![table_id],
+            |row| row.get(0),
+        )
+        .optional()?;
     let mut statement = tx.prepare(
-        "SELECT s.column_id, s.contains_null, s.contains_nan, s.min_value, s.max_value
-         FROM ducklake_table_column_stats s
-         WHERE s.table_id = ?
-           AND NOT (s.min_value IS NULL AND s.max_value IS NULL
-                    AND (s.contains_nan IS NULL OR NOT s.contains_nan)
-                    AND s.extra_stats IS NULL AND EXISTS (
-               SELECT 1 FROM ducklake_data_file d
-               WHERE d.table_id = s.table_id AND d.end_snapshot IS NULL
-                 AND d.begin_snapshot < (SELECT MAX(snapshot_id) FROM ducklake_snapshot)
-                 AND NOT EXISTS (
-                     SELECT 1 FROM ducklake_file_column_stats f
-                     WHERE f.data_file_id = d.data_file_id AND f.column_id = s.column_id
-                       AND ((f.null_count IS NOT NULL AND f.value_count = 0)
-                            OR (f.contains_nan AND f.min_value IS NULL
-                                AND f.max_value IS NULL)))))",
+        "SELECT column_id, contains_null, contains_nan, min_value, max_value, extra_stats
+         FROM ducklake_table_column_stats WHERE table_id = ?",
     )?;
-    Ok(statement
+    let columns = statement
         .query_map(params![table_id], |row| {
             Ok(crate::stats_encode::GlobalColumnStat {
                 column_id: row.get(0)?,
@@ -2312,9 +2516,165 @@ fn load_table_column_stats(
                 contains_nan: row.get(2)?,
                 min_value: row.get(3)?,
                 max_value: row.get(4)?,
+                has_extra_stats: row.get::<_, Option<String>>(5)?.is_some(),
             })
         })?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok(crate::stats_encode::StoredTableStats {
+        initialized,
+        has_rows: record_count.is_some_and(|count| count.is_none_or(|count| count > 0)),
+        columns,
+    })
+}
+
+/// Rows of two integers, which every statistics check query returns.
+fn id_pairs(tx: &Transaction<'_>, sql: &str) -> Result<Vec<(i64, i64)>> {
+    let mut statement = tx.prepare(sql)?;
+    Ok(statement
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
         .collect::<std::result::Result<Vec<_>, _>>()?)
+}
+
+/// The columns among `columns` no live row of the table may hold a value of,
+/// as official's `RemoveColumnsWithValues` finds them: first by the live
+/// files' statistics, then by the files without statistics of a column, then
+/// by the live inlined rows.
+fn null_only_columns(
+    tx: &Transaction<'_>,
+    table_id: i64,
+    mut columns: std::collections::BTreeSet<i64>,
+) -> Result<std::collections::BTreeSet<i64>> {
+    use crate::metadata_writer as shared;
+    for sql in [shared::columns_with_recorded_values_sql, shared::columns_with_file_values_sql] {
+        if columns.is_empty() {
+            return Ok(columns);
+        }
+        for (column_id, _) in id_pairs(tx, &sql(table_id, &columns))? {
+            columns.remove(&column_id);
+        }
+    }
+    if columns.is_empty() {
+        return Ok(columns);
+    }
+    let ids = |rows: Vec<(i64, i64)>| rows.into_iter().map(|(id, _)| id).collect();
+    let value_defaults: std::collections::BTreeSet<i64> = ids(id_pairs(
+        tx,
+        &shared::column_defaults_sql(table_id, &columns, true),
+    )?);
+    let top_level: std::collections::BTreeSet<i64> = ids(id_pairs(
+        tx,
+        &shared::column_defaults_sql(table_id, &columns, false),
+    )?);
+    let held: Vec<(String, String, i64, i64)> = {
+        let mut statement = tx.prepare(&shared::inlined_table_columns_sql(table_id))?;
+        statement
+            .query_map([], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?
+    };
+    for (table_name, system) in inlined_tables(tx, table_id)? {
+        let checks =
+            shared::inlined_value_checks(&table_name, &columns, &top_level, &value_defaults, &held);
+        for check in checks {
+            let sql = shared::inlined_value_count_sql(
+                &quote_ident(&table_name),
+                check.column_name.as_deref().map(quote_ident).as_deref(),
+                system.begin_snapshot,
+                system.end_snapshot,
+            );
+            if id_pairs(tx, &sql)?.first().is_some_and(|row| row.0 > 0) {
+                columns.remove(&check.column_id);
+            }
+        }
+    }
+    Ok(columns)
+}
+
+/// Lower `ducklake_table_stats` by data files this commit dropped, which held
+/// `dropped_rows` rows in `dropped_bytes` bytes, and remove or reset the
+/// table's column statistics, as official's `ApplyDroppedFileStats` does. Run
+/// before the commit merges the statistics of its own new data.
+fn apply_dropped_file_stats(
+    tx: &Transaction<'_>,
+    table_id: i64,
+    dropped_rows: i64,
+    dropped_bytes: i64,
+) -> Result<()> {
+    let stats: Option<(Option<i64>, Option<i64>)> = tx
+        .query_row(
+            "SELECT record_count, file_size_bytes FROM ducklake_table_stats WHERE table_id = ?",
+            params![table_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let Some((record_count, file_size_bytes)) = stats else {
+        return Err(crate::DuckLakeError::Internal(
+            "Missing DuckLake table stats for table with dropped data files".to_string(),
+        ));
+    };
+    let after = crate::metadata_writer::table_stats_after_dropped_files(
+        record_count,
+        file_size_bytes.unwrap_or(0),
+        dropped_rows,
+        dropped_bytes,
+    )?;
+    tx.execute(
+        "UPDATE ducklake_table_stats
+         SET record_count = ?,
+             file_size_bytes = COALESCE(?, (
+                 SELECT COALESCE(SUM(file_size_bytes), 0) FROM ducklake_data_file
+                 WHERE table_id = ? AND end_snapshot IS NULL))
+         WHERE table_id = ?",
+        params![after.record_count, after.file_size_bytes, table_id, table_id],
+    )?;
+    let stored = load_table_stats(tx, table_id)?.columns;
+    let columns =
+        crate::stats_encode::column_stats_after_dropped_files(&stored, after.live_rows_remain);
+    store_table_column_stats(tx, table_id, columns)
+}
+
+/// Lower the table's statistics by `files`, which this commit drops, as
+/// [`apply_dropped_file_stats`] does. Run before the commit registers its own
+/// new data, as official applies the dropped files first: data that replaces
+/// a table's last rows then sets the reset bounds.
+fn apply_dropped_data_file_stats(
+    tx: &Transaction<'_>,
+    table_id: i64,
+    files: &[DroppedDataFile],
+) -> Result<()> {
+    if files.is_empty() {
+        return Ok(());
+    }
+    let ids = files
+        .iter()
+        .map(|file| file.data_file_id.to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let filter = format!("data_file_id IN ({ids}) AND begin_snapshot >= ?");
+    let (_, rows, bytes) = dropped_file_totals(tx, table_id, &filter, 0)?;
+    apply_dropped_file_stats(tx, table_id, rows, bytes)
+}
+
+/// The rows, bytes and number of the table's live data files `filter` (a
+/// condition on `ducklake_data_file`, with `params`) selects, which a commit
+/// is about to drop.
+fn dropped_file_totals(
+    tx: &Transaction<'_>,
+    table_id: i64,
+    filter: &str,
+    snapshot: i64,
+) -> Result<(i64, i64, i64)> {
+    Ok(tx.query_row(
+        &format!(
+            "SELECT COUNT(*), CAST(COALESCE(SUM(record_count), 0) AS BIGINT),
+                    CAST(COALESCE(SUM(file_size_bytes), 0) AS BIGINT)
+             FROM ducklake_data_file
+             WHERE table_id = ? AND end_snapshot IS NULL AND {filter}"
+        ),
+        params![table_id, snapshot],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?)
 }
 
 /// Replace the table's `ducklake_table_column_stats` rows with `globals`.
@@ -2350,9 +2710,108 @@ fn store_table_column_stats(
                 g.contains_nan,
                 g.min_value,
                 g.max_value,
-                extra.get(&g.column_id),
+                extra.get(&g.column_id).filter(|_| g.has_extra_stats),
             ],
         )?;
+    }
+    Ok(())
+}
+
+/// Insert the `ducklake_table_column_stats` rows of fields `added` to a table
+/// that has statistics and a known `record_count`, as official's
+/// `WriteAddedFieldStats` does (see
+/// [`crate::metadata_writer::added_field_stats`]).
+fn write_added_field_stats(
+    tx: &Transaction<'_>,
+    table_id: i64,
+    columns: &[crate::metadata_writer::CatalogColumnDef],
+    column_ids: &[i64],
+    added: &std::collections::BTreeSet<i64>,
+) -> Result<()> {
+    if !table_stats_initialized(tx, table_id)? {
+        // The first insert writes the statistics of every column.
+        return Ok(());
+    }
+    let record_count: Option<Option<i64>> = tx
+        .query_row(
+            "SELECT record_count FROM ducklake_table_stats WHERE table_id = ?",
+            params![table_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    // Older rows of unknown count leave the fields without statistics.
+    let Some(count) = record_count
+        .flatten()
+        .and_then(|count| u64::try_from(count).ok())
+    else {
+        return Ok(());
+    };
+    let mut rows = load_table_stats(tx, table_id)?.columns;
+    rows.retain(|row| !added.contains(&row.column_id));
+    rows.extend(crate::metadata_writer::added_field_stats(
+        columns, column_ids, added, count,
+    ));
+    store_table_column_stats(tx, table_id, rows)
+}
+
+/// Rewrite the stored bounds of a `FLOAT` column being widened to `DOUBLE`,
+/// in every file's statistics and the table's, as official's
+/// `WriteFloatWidenedStats` does: each bound becomes the text of the double
+/// its float value widens to. The bounds are cleared instead when the
+/// column's initial default does not survive the widening, or the column had
+/// another type before `FLOAT`, whose files read as `DOUBLE` without `FLOAT`
+/// rounding. Called before the column's new version is written.
+fn widen_float_column_stats(
+    tx: &Transaction<'_>,
+    table_id: i64,
+    column_id: i64,
+    initial_default: Option<&str>,
+) -> Result<()> {
+    let types = {
+        let mut statement = tx.prepare(
+            "SELECT column_type FROM ducklake_column WHERE table_id = ? AND column_id = ?",
+        )?;
+        statement
+            .query_map(params![table_id, column_id], |row| row.get::<_, String>(0))?
+            .collect::<std::result::Result<Vec<_>, _>>()?
+    };
+    let clear = !crate::stats_encode::default_survives_float_widening(initial_default)
+        || types
+            .iter()
+            .any(|ty| !crate::types::types_equal_canonical(ty, "float32"));
+    for (table, key) in [
+        ("ducklake_file_column_stats", "data_file_id"),
+        ("ducklake_table_column_stats", "column_id"),
+    ] {
+        let rows = {
+            let mut statement = tx.prepare(&format!(
+                "SELECT {key}, min_value, max_value FROM {table}
+                 WHERE table_id = ? AND column_id = ?"
+            ))?;
+            statement
+                .query_map(params![table_id, column_id], |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, Option<String>>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                    ))
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?
+        };
+        for (id, min_value, max_value) in rows {
+            let widen = |bound: Option<String>| {
+                bound
+                    .filter(|_| !clear)
+                    .and_then(|text| crate::stats_encode::widen_float_bound(&text))
+            };
+            tx.execute(
+                &format!(
+                    "UPDATE {table} SET min_value = ?, max_value = ?
+                     WHERE table_id = ? AND column_id = ? AND {key} = ?"
+                ),
+                params![widen(min_value), widen(max_value), table_id, column_id, id],
+            )?;
+        }
     }
     Ok(())
 }
@@ -2396,24 +2855,31 @@ fn merge_inlined_table_column_stats(
             .filter(|column| snapshot_id_columns.iter().any(|name| name == column.name()))
             .map(|_| datafusion::common::ScalarValue::Int64(Some(snapshot_id)))
     })?;
-    let existing = load_table_column_stats(tx, table_id)?;
-    let merged =
-        crate::stats_encode::merge_inlined_column_stats(existing, inlined, initialized, |id| {
-            crate::metadata_writer::stat_kind_of(&fields, id)
-        });
+    let stored = crate::stats_encode::StoredTableStats {
+        initialized,
+        ..load_table_stats(tx, table_id)?
+    };
+    let new = [crate::stats_encode::new_inlined_column_stats(&inlined)];
+    let candidates = crate::stats_encode::null_only_candidates(&stored, &new);
+    let null_only = null_only_columns(tx, table_id, candidates)?;
+    let merged = crate::stats_encode::merge_table_column_stats(stored, &null_only, &new, |id| {
+        crate::metadata_writer::stat_kind_of(&fields, id)
+    });
     store_table_column_stats(tx, table_id, merged)
 }
 
-/// Official's table-level conflict check for a staged insert, `DELETE` or
-/// `UPDATE` against every snapshot committed after its base snapshot and before
-/// `snapshot_id` (see [`staged_conflict`]).
+/// Official's conflict check for a staged insert, `DELETE` or `UPDATE`
+/// against every snapshot committed after its base snapshot and before
+/// `snapshot_id`, per table and per data file (see [`staged_conflict`]).
 fn check_staged_conflicts(
     tx: &Transaction<'_>,
     write: &StagedTableWrite,
     snapshot_id: i64,
 ) -> Result<()> {
     let changes = changes_between(tx, write.base_snapshot_id, snapshot_id)?;
-    staged_conflict(write, &changes).map_or(Ok(()), Err)
+    let files = FileChanges::of_staged(write);
+    let other = other_file_changes(tx, Some(write.table_id), write.base_snapshot_id, &files)?;
+    staged_conflict(write, &changes, &other).map_or(Ok(()), Err)
 }
 
 /// The `changes_made` of every snapshot after `base_snapshot` and before
@@ -2454,17 +2920,21 @@ fn deleted_files_table(
     Ok(source.unwrap_or(table_id))
 }
 
-/// Official's table-level conflict check for a commit at `snapshot_id` making
-/// `ours` to `table_id` (see [`table_conflict`]).
+/// Official's conflict check for a commit at `snapshot_id` making `ours` to
+/// `table_id` and deleting from, dropping or compacting its data files
+/// `files` (see [`commit_conflict`]).
 fn check_table_conflicts(
     tx: &Transaction<'_>,
     table_id: i64,
     base_snapshot: i64,
     snapshot_id: i64,
     ours: TableChanges,
+    files: &FileChanges,
 ) -> Result<()> {
     let changes = changes_between(tx, base_snapshot, snapshot_id)?;
-    table_conflict(table_id, ours, &changes).map_or(Ok(()), Err)
+    let other = other_file_changes(tx, Some(table_id), base_snapshot, files)?;
+    let files = (!files.is_empty()).then_some((files, &other));
+    commit_conflict(table_id, ours, files, &changes).map_or(Ok(()), Err)
 }
 
 fn apply_delete_entry(
@@ -2758,7 +3228,13 @@ fn finalize_table_snapshot(
             column_ids,
         );
     if is_ddl {
-        reject_new_reserved_columns(tx, table_id, &existing_catalog_columns, &proposed)?;
+        reject_new_reserved_columns(
+            tx,
+            table_id,
+            &existing_catalog_columns,
+            &proposed,
+            column_ids,
+        )?;
     }
     if is_ddl {
         // A DDL commit bumps schema_version (the insert only carried it forward).
@@ -2879,6 +3355,15 @@ fn finalize_table_snapshot(
         }
     }
 
+    let added_fields: std::collections::BTreeSet<i64> = column_ids
+        .iter()
+        .copied()
+        .filter(|id| !current_by_id.contains_key(id))
+        .collect();
+    if !current_by_id.is_empty() && !added_fields.is_empty() {
+        write_added_field_stats(tx, table_id, &proposed, column_ids, &added_fields)?;
+    }
+
     if mode == WriteMode::Replace {
         // Abort if a concurrent writer published a newer generation since begin.
         detect_replace_conflict(tx, table_id, base_snapshot, ConflictScope::Table)?;
@@ -2895,6 +3380,7 @@ fn finalize_table_snapshot(
             base_snapshot,
             snapshot_id,
             TableChanges::append(),
+            &FileChanges::default(),
         )?;
     }
 
@@ -3065,14 +3551,25 @@ fn live_table_columns(
     tx: &Transaction<'_>,
     table_id: i64,
 ) -> Result<Vec<(crate::metadata_provider::DuckLakeTableColumn, Option<i64>)>> {
+    table_columns_at(tx, table_id, i64::MAX)
+}
+
+/// The column rows of `table_id`, nested fields included, as of `snapshot_id`,
+/// with their parent column ids.
+fn table_columns_at(
+    tx: &Transaction<'_>,
+    table_id: i64,
+    snapshot_id: i64,
+) -> Result<Vec<(crate::metadata_provider::DuckLakeTableColumn, Option<i64>)>> {
     let mut statement = tx.prepare(
         "SELECT column_id, column_name, column_type, nulls_allowed, parent_column
          FROM ducklake_column
-         WHERE table_id = ? AND end_snapshot IS NULL
+         WHERE table_id = ? AND begin_snapshot <= ?
+           AND (end_snapshot IS NULL OR end_snapshot > ?)
          ORDER BY column_order",
     )?;
     let rows = statement
-        .query_map(params![table_id], |row| {
+        .query_map(params![table_id, snapshot_id, snapshot_id], |row| {
             let nullable: Option<bool> = row.get(3)?;
             Ok((
                 crate::metadata_provider::DuckLakeTableColumn::new(
@@ -3149,32 +3646,72 @@ fn table_inlining_limit(tx: &Transaction<'_>, table_id: i64) -> Result<usize> {
     crate::metadata_writer::effective_inlining_limit(&settings, schema_id, table_id)
 }
 
-/// Refuse a commit that creates `table_id` or adds a column to it named like
-/// an inlined data table's system column while its inlining limit is above
-/// `0`, as official refuses `CREATE TABLE` and `ADD COLUMN`.
+/// Refuse a `set_columns` that gives `table_id` a top-level column whose name
+/// the catalog's DuckLake format reserves and the table does not have, by the
+/// rule of [`reject_new_reserved_columns`]. It reads the live columns, so it
+/// runs before they are ended.
+fn reject_reserved_set_columns(
+    tx: &Transaction<'_>,
+    table_id: i64,
+    proposed: &[crate::metadata_writer::CatalogColumnDef],
+) -> Result<()> {
+    let system = catalog_inlined_system_columns(tx)?;
+    let live = tx
+        .prepare(
+            "SELECT column_name FROM ducklake_column
+             WHERE table_id = ? AND end_snapshot IS NULL AND parent_column IS NULL",
+        )?
+        .query_map(params![table_id], |row| row.get::<_, String>(0))?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let Some(column) = crate::metadata_writer::new_reserved_name(&live, proposed, system) else {
+        return Ok(());
+    };
+    if !system.reserves_prefix() && table_inlining_limit(tx, table_id)? == 0 {
+        return Ok(());
+    }
+    Err(crate::metadata_writer::reserved_column_error(
+        &column,
+        system.reserves_prefix(),
+    ))
+}
+
+/// Refuse a commit that creates `table_id` with, or adds to it, a top-level
+/// column whose name the catalog's DuckLake format reserves, as official
+/// refuses `CREATE TABLE`, `ADD COLUMN` and `RENAME COLUMN`: in 1.1 any name
+/// starting with `_ducklake_`, at any inlining limit; in 1.0 an inlined data
+/// table's system column name, while the table's inlining limit is above `0`.
+/// It also refuses a new column whose type the catalog's DuckLake format
+/// does not hold.
 fn reject_new_reserved_columns(
     tx: &Transaction<'_>,
     table_id: i64,
     existing: &[ExistingCatalogColumn],
     proposed: &[crate::metadata_writer::CatalogColumnDef],
+    column_ids: &[i64],
 ) -> Result<()> {
     let system = catalog_inlined_system_columns(tx)?;
+    crate::metadata_writer::require_format_holds_new_columns(
+        existing, proposed, column_ids, system,
+    )?;
     let Some(column) = crate::metadata_writer::new_reserved_column(existing, proposed, system)
     else {
         return Ok(());
     };
-    if table_inlining_limit(tx, table_id)? == 0 {
+    if !system.reserves_prefix() && table_inlining_limit(tx, table_id)? == 0 {
         return Ok(());
     }
-    Err(crate::metadata_writer::reserved_inlining_column_error(
+    Err(crate::metadata_writer::reserved_column_error(
         &column,
+        system.reserves_prefix(),
     ))
 }
 
 /// Official's eager inlined data table: a commit that creates `table_id` or
 /// changes its columns or partitioning creates the inlined data table of its
 /// `schema_version` while the table's `data_inlining_row_limit` is above `0`
-/// and its columns can be inlined (`WriteNewInlinedTables`).
+/// and its columns can be inlined (`WriteNewInlinedTables`). On a DuckDB
+/// catalog official then drops the table's latest earlier inlined data table
+/// when it holds no row, live or ended (`DropInlinedTableIfEmpty`).
 fn create_eager_inlined_table(
     tx: &Transaction<'_>,
     table_id: i64,
@@ -3185,73 +3722,112 @@ fn create_eager_inlined_table(
     }
     let columns = live_table_columns(tx, table_id)?;
     let system = catalog_inlined_system_columns(tx)?;
-    if let Some(fields) =
+    let Some(fields) =
         crate::metadata_writer::inlinable_columns(columns, system, None, duckdb_type_inlines)?
-    {
-        create_inlined_data_table(tx, table_id, schema_version, &fields)?;
+    else {
+        return Ok(());
+    };
+    let replaced: Option<(String, i64)> = tx
+        .query_row(
+            crate::metadata_writer::SQL_LATEST_INLINED_TABLE,
+            params![table_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    create_inlined_data_table(tx, table_id, schema_version, &fields)?;
+    let Some((replaced, replaced_version)) = replaced else {
+        return Ok(());
+    };
+    if replaced_version >= schema_version {
+        return Ok(());
+    }
+    let quoted = quote_ident(&replaced);
+    let has_rows = tx
+        .query_row(&format!("SELECT 1 FROM {quoted} LIMIT 1"), [], |_| Ok(()))
+        .optional()?
+        .is_some();
+    if !has_rows {
+        tx.execute(
+            "DELETE FROM ducklake_inlined_data_tables WHERE table_id = ? AND schema_version = ?",
+            params![table_id, replaced_version],
+        )?;
+        tx.execute_batch(&format!("DROP TABLE IF EXISTS {quoted}"))?;
     }
     Ok(())
 }
 
-/// The inlined data table rows of `table_id` written at `snapshot_id` go to:
-/// its latest, as official's `LatestInlinedTableQuery` picks it, or, when it
-/// has none, a new one for a schema version the commit takes for it, as
-/// official's `WriteNewInlinedData` creates one. Official inserts into the
-/// latest table whatever its columns; when they are not `fields` the insert
-/// fails as official's does, unless this commit itself changed the table's
-/// columns (a schema-changing append), which gets a new table.
+/// The inlined data table rows of `table_id` written at `snapshot_id` go to,
+/// chosen and when needed created as official's `WriteNewInlinedData` does
+/// (see [`crate::metadata_writer::inlined_insert_table`]). A latest table that
+/// does not hold `fields` fails the insert, as official's insert into it fails.
 fn inlined_insert_table(
     tx: &Transaction<'_>,
     table_id: i64,
     snapshot_id: i64,
     fields: &[(String, DataType, String)],
 ) -> Result<String> {
-    let latest: Option<String> = tx
+    use crate::metadata_writer::{InlinedInsertState, InlinedInsertTable};
+    let latest: Option<(String, i64)> = tx
         .query_row(
-            "SELECT table_name FROM ducklake_inlined_data_tables
-             WHERE table_id = ? ORDER BY schema_version DESC LIMIT 1",
+            crate::metadata_writer::SQL_LATEST_INLINED_TABLE,
             params![table_id],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?;
-    if let Some(name) = latest {
-        let mut statement = tx.prepare("SELECT name FROM pragma_table_info(?) ORDER BY cid")?;
-        let present = statement
-            .query_map(params![name.as_str()], |row| row.get::<_, String>(0))?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        let matches = present.len() == fields.len() + 3
-            && present[3..]
-                .iter()
-                .zip(fields)
-                .all(|(stored, (name, _, _))| stored == name);
-        if matches {
+    let state = tx.query_row(
+        crate::metadata_writer::SQL_INLINED_INSERT_VERSIONS,
+        params![
+            table_id,
+            snapshot_id,
+            table_id,
+            snapshot_id,
+            snapshot_id,
+            snapshot_id,
+            snapshot_id
+        ],
+        |row| {
+            Ok(InlinedInsertState {
+                latest,
+                creation: row.get(0)?,
+                last_change: row.get(1)?,
+                schema_changes: row.get::<_, i64>(2)? > 0,
+                commit_schema_version: row.get(3)?,
+                previous_schema_version: row.get(4)?,
+            })
+        },
+    )?;
+    match crate::metadata_writer::inlined_insert_table(&state) {
+        InlinedInsertTable::Latest(name) => {
+            let mut statement = tx.prepare("SELECT name FROM pragma_table_info(?) ORDER BY cid")?;
+            let present = statement
+                .query_map(params![name.as_str()], |row| row.get::<_, String>(0))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            let matches = present.len() == fields.len() + 3
+                && present[3..]
+                    .iter()
+                    .zip(fields)
+                    .all(|(stored, (name, _, _))| stored == name);
+            if !matches {
+                return Err(crate::metadata_writer::inlined_table_shape_error(
+                    &name,
+                    present.len(),
+                    fields.len() + 3,
+                ));
+            }
             ensure_duckdb_physical_indexes(tx, table_id, &name)?;
-            return Ok(name);
-        }
-        let changed_now: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM ducklake_column
-                           WHERE table_id = ? AND (begin_snapshot = ? OR end_snapshot = ?))",
-            params![table_id, snapshot_id, snapshot_id],
-            |row| row.get(0),
-        )?;
-        if !changed_now {
-            return Err(crate::metadata_writer::inlined_table_shape_error(
-                &name,
-                present.len(),
-                fields.len() + 3,
-            ));
-        }
+            Ok(name)
+        },
+        InlinedInsertTable::New {
+            schema_version,
+            snapshot_schema_version,
+        } => {
+            tx.execute(
+                "UPDATE ducklake_snapshot SET schema_version = ? WHERE snapshot_id = ?",
+                params![snapshot_schema_version, snapshot_id],
+            )?;
+            create_inlined_data_table(tx, table_id, schema_version, fields)
+        },
     }
-    tx.execute(
-        "UPDATE ducklake_snapshot SET schema_version = schema_version + 1 WHERE snapshot_id = ?",
-        params![snapshot_id],
-    )?;
-    let schema_version: i64 = tx.query_row(
-        "SELECT schema_version FROM ducklake_snapshot WHERE snapshot_id = ?",
-        params![snapshot_id],
-        |row| row.get(0),
-    )?;
-    create_inlined_data_table(tx, table_id, schema_version, fields)
 }
 
 fn commit_staged_inline(
@@ -3337,9 +3913,12 @@ fn commit_staged_inline(
                 column_list,
                 value_list
             );
-            let stored_row_id = match &write.inlined_row_ids {
-                Some(row_ids) => row_ids[written],
-                None => row_id,
+            let stored_row_id = match write.kept_inlined_row_id(written) {
+                Some(kept) => kept,
+                None => {
+                    row_id += 1;
+                    row_id - 1
+                },
             };
             let mut values = Vec::new();
             values.push(Value::BigInt(stored_row_id));
@@ -3349,7 +3928,6 @@ fn commit_staged_inline(
                 values.extend(value.binds);
             }
             tx.execute(&insert_sql, params_from_iter(values))?;
-            row_id += 1;
             written += 1;
         }
     }
@@ -3366,12 +3944,8 @@ fn commit_staged_inline(
     let record_count = i64::try_from(record_count).map_err(|_| {
         crate::DuckLakeError::InvalidConfig("multi-table inline row count exceeds i64".to_string())
     })?;
-    // Preserved row ids were drawn when the rows were first written.
-    let advance = if write.inlined_row_ids.is_some() {
-        0
-    } else {
-        record_count
-    };
+    // Kept row ids were drawn when the rows were first written.
+    let advance = write.drawn_inlined_row_ids(record_count);
     tx.execute(
         "UPDATE ducklake_table_stats
          SET next_row_id = next_row_id + ?, record_count = record_count + ?
@@ -3424,20 +3998,6 @@ fn apply_inlined_file_deletes(
                 delete.data_file_id
             )));
         }
-        let delete_file: Option<i64> = tx
-            .query_row(
-                "SELECT delete_file_id FROM ducklake_delete_file
-                 WHERE data_file_id = ? AND end_snapshot IS NULL",
-                params![delete.data_file_id],
-                |row| row.get(0),
-            )
-            .optional()?;
-        if delete_file != delete.expected_delete_file {
-            return Err(crate::metadata_writer::changed_delete_file_conflict(
-                delete.data_file_id,
-                base_snapshot,
-            ));
-        }
     }
     let table = crate::metadata_provider::inlined_delete_table_name(table_id)?;
     tx.execute(
@@ -3461,7 +4021,8 @@ fn apply_inlined_file_deletes(
 }
 
 /// End each of `files` at `snapshot_id`, leaving its live delete file as it
-/// is, as official's `DropDataFiles` does. Aborts when a file is no longer
+/// is, as official's `DropDataFiles` does; the commit lowers the table's
+/// statistics by them first (see [`apply_dropped_data_file_stats`]). Aborts when a file is no longer
 /// live or its live delete file changed.
 fn drop_data_files(
     tx: &Transaction<'_>,
@@ -3510,8 +4071,8 @@ impl DuckdbMetadataWriter {
             CleanupCriteria::OlderThan(cutoff) => (
                 "SELECT data_file_id, path, path_is_relative \
                  FROM ducklake_files_scheduled_for_deletion \
-                 WHERE schedule_start < CAST(? AS TIMESTAMP)",
-                Some(format_sql_timestamp(cutoff)),
+                 WHERE schedule_start < CAST(? AS TIMESTAMPTZ)",
+                Some(format_sql_timestamptz(cutoff)),
             ),
         };
         let mut statement = conn.prepare(sql)?;
@@ -3756,7 +4317,7 @@ impl MetadataWriter for DuckdbMetadataWriter {
     fn set_schema_setting(&self, schema_id: i64, key: &str, value: &str) -> Result<()> {
         // Option names are case-insensitive; official stores them lowercased.
         let key = key.to_ascii_lowercase();
-        let value = crate::metadata_writer::normalize_setting_value(&key, value)?;
+        let value = crate::metadata_writer::normalize_scoped_setting_value(&key, value)?;
         let value = value.as_str();
         let mut conn = self.connection();
         let tx = conn.transaction()?;
@@ -3791,7 +4352,7 @@ impl MetadataWriter for DuckdbMetadataWriter {
     fn set_table_setting(&self, table_id: i64, key: &str, value: &str) -> Result<()> {
         // Option names are case-insensitive; official stores them lowercased.
         let key = key.to_ascii_lowercase();
-        let value = crate::metadata_writer::normalize_setting_value(&key, value)?;
+        let value = crate::metadata_writer::normalize_scoped_setting_value(&key, value)?;
         let value = value.as_str();
         let mut conn = self.connection();
         let tx = conn.transaction()?;
@@ -4056,6 +4617,11 @@ impl MetadataWriter for DuckdbMetadataWriter {
         }
 
         let schema_version = bump_schema_version(&tx, snapshot_id)?;
+        if crate::types::types_equal_canonical(&current_type, "float32")
+            && crate::types::types_equal_canonical(new_ducklake_type, "float64")
+        {
+            widen_float_column_stats(&tx, table_id, column_id, defaults[0].as_deref())?;
+        }
         tx.execute(
             "UPDATE ducklake_column SET end_snapshot = ?
              WHERE table_id = ? AND column_id = ? AND end_snapshot IS NULL",
@@ -4107,6 +4673,8 @@ impl MetadataWriter for DuckdbMetadataWriter {
         }
         let mut conn = self.connection();
         let tx = conn.transaction()?;
+        let catalog_columns = catalog_column_defs(columns)?;
+        reject_reserved_set_columns(&tx, table_id, &catalog_columns)?;
 
         tx.execute(
             "UPDATE ducklake_column SET end_snapshot = ?
@@ -4116,12 +4684,18 @@ impl MetadataWriter for DuckdbMetadataWriter {
 
         // Reserve a contiguous column_id block from the monotonic counter and
         // insert with explicit ids, keeping the allocator authoritative.
-        let catalog_columns = catalog_column_defs(columns)?;
         let n = catalog_columns.len() as i64;
         reserve_ids(&tx, "next_column_id", n)?;
         let last_column_id = raise_column_ids_past_table(&tx, table_id, n)?;
         let first_column_id = last_column_id - n + 1;
         let column_ids = (first_column_id..=last_column_id).collect::<Vec<_>>();
+        // Every column of the generation this call writes is new.
+        crate::metadata_writer::require_format_holds_new_columns(
+            &[],
+            &catalog_columns,
+            &column_ids,
+            catalog_inlined_system_columns(&tx)?,
+        )?;
         for (column, column_id) in catalog_columns.iter().zip(column_ids.iter()) {
             let parent_id = column.parent_index.map(|index| column_ids[index]);
             tx.execute(
@@ -4475,8 +5049,13 @@ impl MetadataWriter for DuckdbMetadataWriter {
         let system = catalog_inlined_system_columns(&self.connection())?;
         Ok(columns
             .iter()
-            .find(|column| system.conflicts_with(column))
+            .find(|column| system.reserves(column))
             .cloned())
+    }
+
+    fn reserves_ducklake_prefix(&self) -> Result<bool> {
+        let system = catalog_inlined_system_columns(&self.connection())?;
+        Ok(system.reserves_prefix())
     }
 
     fn supports_data_inlining(&self, schema: &arrow::datatypes::Schema) -> bool {
@@ -4719,14 +5298,8 @@ impl MetadataWriter for DuckdbMetadataWriter {
             }
         }
         for write in writes {
-            // Official checks the table-level conflicts first.
+            // Official checks its conflicts first.
             check_staged_conflicts(&tx, write, i64::MAX)?;
-            detect_new_inlined_deletes(
-                &tx,
-                write.table_id,
-                write.base_snapshot_id,
-                &row_mutation_source_files(write),
-            )?;
         }
         let had_live_data = writes
             .iter()
@@ -4776,17 +5349,17 @@ impl MetadataWriter for DuckdbMetadataWriter {
             });
         }
         for (write, (had_files, had_inlined_rows)) in writes.iter().zip(had_live_data) {
-            match &write.data {
-                StagedTableData::Files(files) => {
-                    commit_staged_files(&tx, snapshot_id, write, files)?;
-                },
-                StagedTableData::Inlined(batches) => {
-                    commit_staged_inline(&tx, snapshot_id, write, batches)?;
-                },
-                StagedTableData::None => {},
+            apply_dropped_data_file_stats(&tx, write.table_id, &write.dropped_files)?;
+            // Files commit before inlined rows, so inlined rows draw their row
+            // ids after every file's, as official's commit assigns them.
+            if let StagedTableData::Files(files) = &write.data {
+                commit_staged_files(&tx, snapshot_id, write, files)?;
             }
             if !write.inserted_files.is_empty() {
                 commit_staged_files(&tx, snapshot_id, write, &write.inserted_files)?;
+            }
+            if let StagedTableData::Inlined(batches) = &write.data {
+                commit_staged_inline(&tx, snapshot_id, write, batches)?;
             }
             for entry in &write.positional_deletes {
                 apply_delete_entry(
@@ -4862,7 +5435,14 @@ impl MetadataWriter for DuckdbMetadataWriter {
             deleted_inlined: true,
             ..TableChanges::default()
         };
-        check_table_conflicts(&tx, table_id, base_snapshot, snapshot_id, ours)?;
+        check_table_conflicts(
+            &tx,
+            table_id,
+            base_snapshot,
+            snapshot_id,
+            ours,
+            &FileChanges::default(),
+        )?;
         let registered = inlined_tables(&tx, table_id)?
             .into_iter()
             .collect::<std::collections::HashMap<_, _>>();
@@ -4931,13 +5511,15 @@ impl MetadataWriter for DuckdbMetadataWriter {
         let mut conn = self.connection();
         let tx = conn.transaction()?;
         let (snapshot_id, _schema_version) = insert_snapshot(&tx)?;
-        // Official's table-level check: a drop, alter, compaction or insert of
-        // the table since `base_snapshot` refuses the delete.
+        // Official's check: a drop, alter or insert of the table since
+        // `base_snapshot`, or another delete or a compaction of the data file,
+        // refuses the delete.
         let ours = TableChanges {
             deleted_from: true,
             ..TableChanges::default()
         };
-        check_table_conflicts(&tx, table_id, base_snapshot, snapshot_id, ours)?;
+        let files = FileChanges::of_delete(data_file_id, expected_prev_delete_file);
+        check_table_conflicts(&tx, table_id, base_snapshot, snapshot_id, ours, &files)?;
         apply_delete_entry(
             &tx,
             table_id,
@@ -5048,9 +5630,8 @@ impl MetadataWriter for DuckdbMetadataWriter {
             deleted_from: true,
             ..TableChanges::default()
         };
-        check_table_conflicts(&tx, table_id, base_snapshot, snapshot_id, ours)?;
-        let sources = SourceFile::of_entries(deletes, true);
-        detect_new_inlined_deletes(&tx, table_id, base_snapshot, &sources)?;
+        let files = FileChanges::of_delete_entries(deletes);
+        check_table_conflicts(&tx, table_id, base_snapshot, snapshot_id, ours, &files)?;
         for entry in deletes {
             apply_delete_entry(&tx, table_id, base_snapshot, snapshot_id, entry)?;
         }
@@ -5122,9 +5703,8 @@ impl MetadataWriter for DuckdbMetadataWriter {
             deleted_inlined: !inlined.is_empty(),
             ..TableChanges::default()
         };
-        check_table_conflicts(&tx, table_id, base_snapshot, snapshot_id, ours)?;
-        let sources = SourceFile::of_entries(positional, true);
-        detect_new_inlined_deletes(&tx, table_id, base_snapshot, &sources)?;
+        let files = FileChanges::of_delete_entries(positional);
+        check_table_conflicts(&tx, table_id, base_snapshot, snapshot_id, ours, &files)?;
         for entry in positional {
             apply_delete_entry(&tx, table_id, base_snapshot, snapshot_id, entry)?;
         }
@@ -5169,11 +5749,17 @@ impl MetadataWriter for DuckdbMetadataWriter {
         let mut conn = self.connection();
         let tx = conn.transaction()?;
         let (snapshot_id, _schema_version) = insert_snapshot(&tx)?;
-        let source_files = sources
-            .iter()
-            .map(|source| SourceFile::any(source.data_file_id))
-            .collect::<Vec<_>>();
-        detect_new_inlined_deletes(&tx, table_id, base_snapshot, &source_files)?;
+        // Official's check: a drop of the table, or another transaction's
+        // delete from, or compaction of, a source file refuses the
+        // compaction; changes to other files of the table do not.
+        check_table_conflicts(
+            &tx,
+            table_id,
+            base_snapshot,
+            snapshot_id,
+            TableChanges::compaction(),
+            &FileChanges::of_compaction(sources),
+        )?;
         for source in sources {
             let live: Option<i64> = tx
                 .query_row(
@@ -5284,8 +5870,12 @@ impl MetadataWriter for DuckdbMetadataWriter {
             insert_file_column_stats(&tx, table_id, data_file_id, &output.file.column_stats)?;
             insert_partition_metadata(&tx, table_id, data_file_id, &output.file)?;
         }
-        // `ducklake_table_stats` is left as it is, as official's compaction
-        // leaves it: `record_count` stays the gross count of rows ever inserted.
+        // `record_count` is left as it is, as official's compaction leaves it;
+        // the table's size is read back from its live files, as official's is.
+        tx.execute(
+            &crate::metadata_writer::refresh_table_size_sql(table_id),
+            [],
+        )?;
         record_snapshot_changes(
             &tx,
             snapshot_id,
@@ -5326,8 +5916,10 @@ impl MetadataWriter for DuckdbMetadataWriter {
                 })?
                 .collect::<std::result::Result<Vec<_>, _>>()?
         };
+        let files = FileChanges::of_flush(tables);
+        let other = other_file_changes(&tx, None, base_snapshot, &files)?;
         if let Some(conflict) =
-            crate::metadata_writer::inlined_flush_table_conflict(tables, &changes)
+            crate::metadata_writer::inlined_flush_table_conflict(tables, &changes, &other)
         {
             return Err(conflict);
         }
@@ -5418,7 +6010,7 @@ impl MetadataWriter for DuckdbMetadataWriter {
                     params![added_bytes, table.table_id],
                 )?;
                 let fields = live_stat_fields(&tx, table.table_id)?;
-                merge_file_table_column_stats(
+                merge_flushed_file_table_column_stats(
                     &tx,
                     table.table_id,
                     &fields,
@@ -5556,6 +6148,13 @@ impl MetadataWriter for DuckdbMetadataWriter {
         if appended_rows.is_none() && appended_inlined == 0 {
             return Ok(None);
         }
+        // The retired files leave the statistics as official's dropped files
+        // do; retired inlined rows leave them as they are.
+        if appended_rows.is_some() {
+            let (_, rows, bytes) =
+                dropped_file_totals(&tx, table_id, "begin_snapshot > ?", base_snapshot)?;
+            apply_dropped_file_stats(&tx, table_id, rows, bytes)?;
+        }
         tx.execute(
             "UPDATE ducklake_data_file SET end_snapshot = ?
              WHERE table_id = ? AND end_snapshot IS NULL AND begin_snapshot > ?",
@@ -5573,8 +6172,6 @@ impl MetadataWriter for DuckdbMetadataWriter {
                 params![snapshot_id, base_snapshot],
             )?;
         }
-        // `ducklake_table_stats` is left as it is, as official's `DELETE`
-        // leaves it: `record_count` stays the gross count of rows ever inserted.
         let changes_made = match (appended_rows.is_some(), appended_inlined > 0) {
             (true, true) => format!("deleted_from_table:{table_id},inlined_delete:{table_id}"),
             (false, true) => format!("inlined_delete:{table_id}"),
@@ -5617,7 +6214,18 @@ impl MetadataWriter for DuckdbMetadataWriter {
             deleted_inlined: live_inlined > 0,
             ..TableChanges::default()
         };
-        check_table_conflicts(&tx, table_id, base_snapshot, snapshot_id, ours)?;
+        // Every data file the table had at `base_snapshot` is dropped.
+        let files = if has_live_data.is_some() {
+            let mut statement = tx.prepare(&FileChanges::truncated_sql(table_id, base_snapshot))?;
+            FileChanges::truncated(
+                statement
+                    .query_map([], |row| row.get::<_, i64>(0))?
+                    .collect::<std::result::Result<Vec<_>, _>>()?,
+            )
+        } else {
+            FileChanges::default()
+        };
+        check_table_conflicts(&tx, table_id, base_snapshot, snapshot_id, ours, &files)?;
         let gross: Option<i64> = tx
             .query_row(
                 "SELECT COALESCE(SUM(record_count), 0) FROM ducklake_data_file WHERE table_id = ? AND end_snapshot IS NULL",
@@ -5633,6 +6241,11 @@ impl MetadataWriter for DuckdbMetadataWriter {
         )?;
         let live_rows =
             u64::try_from((gross.unwrap_or(0) + live_inlined - deleted).max(0)).unwrap_or(0);
+        // The ended files leave the statistics as official's dropped files do.
+        let (files, rows, bytes) = dropped_file_totals(&tx, table_id, "begin_snapshot >= ?", 0)?;
+        if files > 0 {
+            apply_dropped_file_stats(&tx, table_id, rows, bytes)?;
+        }
         tx.execute(
             "UPDATE ducklake_data_file SET end_snapshot = ?
              WHERE table_id = ? AND end_snapshot IS NULL",
@@ -5969,11 +6582,16 @@ impl MetadataWriter for DuckdbMetadataWriter {
     }
 
     fn end_table_files(&self, table_id: i64, snapshot_id: i64) -> Result<u64> {
-        // Used by WriteMode::Replace. End-snapshotting every visible file drops
-        // the table's currently-visible row count and byte total to zero.
-        // next_row_id is deliberately NOT reset (rowids stay monotonic).
+        // End-snapshotting every visible file lowers the table's statistics as
+        // official's dropped files do. next_row_id is deliberately NOT reset
+        // (rowids stay monotonic).
         let mut conn = self.connection();
         let tx = conn.transaction()?;
+
+        let (files, rows, bytes) = dropped_file_totals(&tx, table_id, "begin_snapshot >= ?", 0)?;
+        if files > 0 {
+            apply_dropped_file_stats(&tx, table_id, rows, bytes)?;
+        }
 
         let rows_affected = tx.execute(
             "UPDATE ducklake_data_file SET end_snapshot = ?
@@ -6084,11 +6702,7 @@ impl MetadataWriter for DuckdbMetadataWriter {
     }
 
     fn initialize_schema(&self) -> Result<()> {
-        let mut conn = self.connection();
-        match catalog_state(&conn)? {
-            CatalogState::Absent => upgrade_and_stamp(&mut conn),
-            state => require_writable(&state, "DuckdbMetadataWriter::migrate"),
-        }
+        self.create_catalog(DuckLakeFormat::default())
     }
 
     fn begin_write_transaction(
@@ -6268,11 +6882,600 @@ fn enforce_inline_partition_fence(
     Ok(())
 }
 
-/// Create or upgrade every table, column and counter this writer uses, then
-/// record the layout ([`crate::catalog_version::Layout::stamp`]). Each step
-/// is idempotent, and the version is recorded last, so an interrupted run is
-/// completed by running it again.
-fn upgrade_and_stamp(conn: &mut Connection) -> Result<()> {
+/// The backend name migrations report under.
+const BACKEND: &str = "duckdb";
+
+/// The columns of the catalog's own tables, for reporting what a migration
+/// changed.
+fn catalog_shape(conn: &Connection) -> Result<crate::metadata_writer::CatalogShape> {
+    let mut statement = conn.prepare(
+        "SELECT table_name, column_name FROM duckdb_columns()
+         WHERE database_name = current_database() AND schema_name = current_schema()",
+    )?;
+    let columns = statement
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok(columns
+        .into_iter()
+        .filter(|(table, _)| crate::metadata_writer::in_catalog_shape(table))
+        .collect())
+}
+
+/// Merge the rows of every live table's inlined data tables into the table's
+/// `ducklake_table_column_stats`, which a release before layout version 3
+/// gathered from data files alone, while official trusts them to cover the
+/// inlined rows too. Bounds only widen, so a table whose statistics already
+/// cover its inlined rows keeps them, and running it again changes nothing.
+/// See [`crate::metadata_writer::unrecorded_inlined_stats`]. One transaction
+/// per table. A table whose inlined rows cannot be read or merged does not
+/// stop the others: its column statistics are made unknown, which no reader
+/// prunes with, and a warning names it.
+fn merge_unrecorded_inlined_stats(conn: &Arc<Mutex<Connection>>, path: &str) -> Result<()> {
+    use crate::metadata_writer as shared;
+    let lock = || conn.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let (head, tables) = {
+        let conn = lock();
+        let head: Option<i64> = conn.query_row(
+            "SELECT MAX(snapshot_id) FROM ducklake_snapshot",
+            [],
+            |row| row.get(0),
+        )?;
+        let mut statement = conn.prepare(shared::SQL_LIVE_TABLES_WITH_INLINED_DATA)?;
+        let tables = statement
+            .query_map([], |row| row.get::<_, i64>(0))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        (head, tables)
+    };
+    let Some(head) = head else {
+        return Ok(());
+    };
+    let provider = crate::metadata_provider_duckdb::DuckdbMetadataProvider::from_shared_connection(
+        Arc::clone(conn),
+        path.to_string(),
+    );
+    let mut merged_tables = 0u64;
+    let mut unknown_tables = 0u64;
+    for table_id in tables {
+        match merge_table_inlined_stats(conn, &provider, table_id, head) {
+            Ok(merged) => merged_tables += u64::from(merged),
+            Err(error) => {
+                shared::log_unmerged_inlined_stats(BACKEND, table_id, &error);
+                lock().execute(shared::SQL_FORGET_TABLE_COLUMN_STATS, params![table_id])?;
+                unknown_tables += 1;
+            },
+        }
+    }
+    shared::log_migration_step(
+        BACKEND,
+        "migrate",
+        "merge inlined rows into table column statistics",
+        merged_tables,
+        "tables",
+    );
+    shared::log_migration_step(
+        BACKEND,
+        "migrate",
+        "make unknown the column statistics of tables whose inlined rows could not be merged",
+        unknown_tables,
+        "tables",
+    );
+    Ok(())
+}
+
+/// Merge the inlined rows of table `table_id` at snapshot `head` into its
+/// column statistics, in one transaction; `false` when it has none.
+fn merge_table_inlined_stats(
+    conn: &Arc<Mutex<Connection>>,
+    provider: &crate::metadata_provider_duckdb::DuckdbMetadataProvider,
+    table_id: i64,
+    head: i64,
+) -> Result<bool> {
+    use crate::metadata_provider::MetadataProvider;
+    use crate::metadata_writer as shared;
+    let inlined = provider.get_inlined_data_for_flush(table_id, head)?;
+    if inlined.is_empty() {
+        return Ok(false);
+    }
+    let mut conn = conn.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let tx = conn.transaction()?;
+    let next_row_id: Option<i64> = tx
+        .query_row(
+            "SELECT next_row_id FROM ducklake_table_stats WHERE table_id = ?",
+            params![table_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let whole = shared::inlined_rows_are_whole_table(
+        &load_table_stats(&tx, table_id)?,
+        next_row_id,
+        &inlined,
+    );
+    for data in &inlined {
+        let stored = crate::stats_encode::StoredTableStats {
+            initialized: !whole,
+            ..load_table_stats(&tx, table_id)?
+        };
+        let (fields, new) = shared::unrecorded_inlined_stats(&stored, data)?;
+        let new = [new];
+        let candidates = crate::stats_encode::null_only_candidates(&stored, &new);
+        let null_only = null_only_columns(&tx, table_id, candidates)?;
+        let merged =
+            crate::stats_encode::merge_table_column_stats(stored, &null_only, &new, |id| {
+                shared::stat_kind_of(&fields, id)
+            });
+        store_table_column_stats(&tx, table_id, merged)?;
+    }
+    tx.commit()?;
+    Ok(true)
+}
+
+/// [`DuckdbMetadataWriter::migrate`] on `shared`, a connection to the
+/// catalog at `path`.
+fn migrate_connection(shared: &Arc<Mutex<Connection>>, path: &str) -> Result<()> {
+    let lock = || {
+        shared
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    };
+    let state = catalog_state(&lock())?;
+    match state {
+        CatalogState::Absent => Err(crate::DuckLakeError::InvalidConfig(
+            "no DuckLake catalog to migrate; create one with new_with_init".to_string(),
+        )),
+        CatalogState::Current | CatalogState::NewerCompatible(_) => {
+            crate::metadata_writer::log_migration_not_needed(BACKEND, "migrate", &state);
+            Ok(())
+        },
+        _ => {
+            require_migratable(&state)?;
+            crate::metadata_writer::log_migration_start(BACKEND, "migrate", &state);
+            let before = {
+                let mut conn = lock();
+                let before = catalog_shape(&conn)?;
+                upgrade(&mut conn)?;
+                before
+            };
+            merge_unrecorded_inlined_stats(shared, path)?;
+            let mut conn = lock();
+            stamp(&mut conn, None)?;
+            crate::metadata_writer::log_migration_finished(
+                BACKEND,
+                "migrate",
+                &before,
+                &catalog_shape(&conn)?,
+            );
+            Ok(())
+        },
+    }
+}
+
+/// Make a cast between `TIMESTAMP` and `TIMESTAMPTZ` on this connection keep
+/// a UTC instant. DuckDB's own cast keeps it; its `icu` extension, once
+/// loaded, casts in the session's time zone instead, so a connection that has
+/// it gets a UTC session. Nothing here loads or installs the extension.
+fn cast_timestamps_in_utc(tx: &Transaction<'_>) -> Result<()> {
+    let icu_loaded: bool = tx.query_row(
+        "SELECT COALESCE(bool_or(loaded), false) FROM duckdb_extensions()
+         WHERE extension_name = 'icu'",
+        [],
+        |row| row.get(0),
+    )?;
+    if icu_loaded {
+        tx.execute_batch("SET TimeZone = 'UTC'")?;
+    }
+    Ok(())
+}
+
+/// The indexes of `table` as `(name, definition)`. DuckDB alters no table an
+/// index depends on, so a change to the table drops them and runs their
+/// definitions again after.
+fn table_indexes(tx: &Transaction<'_>, table: &str) -> Result<Vec<(String, String)>> {
+    let mut statement =
+        tx.prepare("SELECT index_name, sql FROM duckdb_indexes() WHERE table_name = ?")?;
+    Ok(statement
+        .query_map(params![table], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?
+        .collect::<std::result::Result<Vec<_>, _>>()?)
+}
+
+/// Declare `ducklake_snapshot.snapshot_time` and
+/// `ducklake_files_scheduled_for_deletion.schedule_start` `TIMESTAMPTZ`, as
+/// official declares them, where a release before layout version 3 declared
+/// them `TIMESTAMP`. The stored values are UTC instants and stay the same
+/// instants ([`cast_timestamps_in_utc`]). A value official DuckDB wrote there
+/// from a session in another time zone is that session's wall time, which
+/// nothing tells apart from a UTC one; it is converted as UTC. Idempotent: a
+/// column already declared `TIMESTAMPTZ` is left alone.
+fn declare_catalog_times_timestamptz(conn: &mut Connection) -> Result<()> {
+    let tx = conn.transaction()?;
+    let mut retyped = 0u64;
+    for (table, column) in crate::metadata_writer::CATALOG_TIME_COLUMNS {
+        let declared: Option<String> = tx
+            .query_row(
+                "SELECT type FROM pragma_table_info(?) WHERE name = ?",
+                params![table, column],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if declared.as_deref() != Some("TIMESTAMP") {
+            continue;
+        }
+        if retyped == 0 {
+            cast_timestamps_in_utc(&tx)?;
+        }
+        let indexes = table_indexes(&tx, table)?;
+        for (index, _) in &indexes {
+            tx.execute_batch(&format!("DROP INDEX {}", quote_ident(index)))?;
+        }
+        tx.execute_batch(&format!(
+            "ALTER TABLE {table} ALTER COLUMN {column} SET DATA TYPE TIMESTAMPTZ"
+        ))?;
+        for (_, sql) in &indexes {
+            tx.execute_batch(sql)?;
+        }
+        retyped += 1;
+    }
+    tx.commit()?;
+    crate::metadata_writer::log_migration_step(
+        BACKEND,
+        "migrate",
+        "declare snapshot_time and schedule_start TIMESTAMPTZ",
+        retyped,
+        "columns",
+    );
+    Ok(())
+}
+
+/// Drop the `UNIQUE (table_id, begin_snapshot)` constraint a release before
+/// layout version 3 declared on `ducklake_schema_versions`, which official's
+/// table does not have. DuckDB drops no constraint, so the table is created
+/// again without it and takes the rows, in one transaction. Idempotent: a
+/// table without the constraint is left alone.
+fn drop_schema_versions_unique(conn: &mut Connection) -> Result<()> {
+    let tx = conn.transaction()?;
+    let constrained: bool = tx.query_row(
+        "SELECT COUNT(*) > 0 FROM duckdb_constraints()
+         WHERE database_name = current_database() AND schema_name = current_schema()
+           AND table_name = 'ducklake_schema_versions' AND constraint_type = 'UNIQUE'",
+        [],
+        |row| row.get(0),
+    )?;
+    if constrained {
+        tx.execute_batch(
+            "CREATE TABLE ducklake_schema_versions_unconstrained (
+                 begin_snapshot BIGINT NOT NULL,
+                 schema_version BIGINT NOT NULL,
+                 table_id BIGINT NOT NULL
+             );
+             INSERT INTO ducklake_schema_versions_unconstrained
+                 SELECT begin_snapshot, schema_version, table_id FROM ducklake_schema_versions;
+             DROP TABLE ducklake_schema_versions;
+             ALTER TABLE ducklake_schema_versions_unconstrained
+                 RENAME TO ducklake_schema_versions;",
+        )?;
+    }
+    tx.commit()?;
+    crate::metadata_writer::log_migration_step(
+        BACKEND,
+        "migrate",
+        "drop the unique constraint of ducklake_schema_versions",
+        u64::from(constrained),
+        "tables",
+    );
+    Ok(())
+}
+
+/// Declare `TIMESTAMPTZ` each inlined column or nested field of DuckLake type
+/// `timestamptz` that a release before layout version 3 declared `TIMESTAMP`,
+/// as official declares it. The stored values are UTC instants and stay the
+/// same instants ([`cast_timestamps_in_utc`]). A table's indexes are dropped
+/// and created again around the change ([`table_indexes`]). Idempotent: a
+/// column declared as official declares it is left alone.
+fn declare_inlined_timestamptz(conn: &mut Connection) -> Result<()> {
+    let tx = conn.transaction()?;
+    let mut session_is_utc = false;
+    let (mut retyped_tables, mut retyped_columns) = (0u64, 0u64);
+    let tables = {
+        let mut statement = tx.prepare(
+            "SELECT table_id, table_name, schema_version FROM ducklake_inlined_data_tables",
+        )?;
+        statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?
+    };
+    for (table_id, table, schema_version) in tables {
+        let stored = {
+            let mut statement =
+                tx.prepare("SELECT name, type FROM pragma_table_info(?) ORDER BY cid")?;
+            statement
+                .query_map(params![table.as_str()], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?
+        };
+        // The table holds the columns of the schema version it was created
+        // for, which readers find the same way. The column rows of a live
+        // table outlast the snapshot that began the version.
+        let version_columns = {
+            let mut statement =
+                tx.prepare(&crate::metadata_provider::inlined_version_columns_sql(
+                    &table,
+                    crate::metadata_provider::SchemaVersionLedger::PerTable,
+                    "?",
+                ))?;
+            statement
+                .query_map(params![table_id], |row| {
+                    Ok((
+                        crate::metadata_provider::DuckLakeTableColumn::new(
+                            row.get(0)?,
+                            row.get(1)?,
+                            row.get(2)?,
+                            true,
+                        ),
+                        row.get::<_, Option<i64>>(3)?,
+                    ))
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?
+        };
+        if version_columns.is_empty() {
+            tracing::warn!(
+                backend = BACKEND,
+                migration = "migrate",
+                inlined_table = %table,
+                schema_version,
+                "inlined data table left as it is: its table has no column at its \
+                 schema version, so a TIMESTAMPTZ column it declares TIMESTAMP was \
+                 not found"
+            );
+            continue;
+        }
+        let Ok(columns) = crate::metadata_provider::reconstruct_columns(version_columns) else {
+            tracing::warn!(
+                backend = BACKEND,
+                migration = "migrate",
+                inlined_table = %table,
+                schema_version,
+                "inlined data table left as it is: its table's columns at its schema \
+                 version could not be reconstructed, so a TIMESTAMPTZ column it \
+                 declares TIMESTAMP was not found"
+            );
+            continue;
+        };
+        // A stored column no column of the schema version is named like is
+        // never compared.
+        for (name, stored_type) in stored.iter().skip(3) {
+            if stored_type.contains("TIMESTAMP")
+                && !stored_type.contains("WITH TIME ZONE")
+                && !columns.iter().any(|column| &column.column_name == name)
+            {
+                tracing::warn!(
+                    backend = BACKEND,
+                    migration = "migrate",
+                    inlined_table = %table,
+                    column = %name,
+                    stored_type = %stored_type,
+                    schema_version,
+                    "inlined column left as it is: the table has no column of this name \
+                     at the inlined data table's schema version, so whether it is a \
+                     TIMESTAMPTZ declared TIMESTAMP is unknown"
+                );
+            }
+        }
+        let mut retyped = Vec::new();
+        for column in &columns {
+            let Some((_, stored_type)) = stored
+                .iter()
+                .skip(3)
+                .find(|(name, _)| name == &column.column_name)
+            else {
+                // A column the table gained after this inlined data table
+                // was created; the table does not hold it.
+                continue;
+            };
+            let Ok(declared) = column
+                .data_type()
+                .and_then(|data_type| inlined_duckdb_type(&data_type, &column.column_type))
+            else {
+                tracing::warn!(
+                    backend = BACKEND,
+                    migration = "migrate",
+                    inlined_table = %table,
+                    column = %column.column_name,
+                    column_type = %column.column_type,
+                    "inlined column left as it is: its DuckLake type has no inlined \
+                     DuckDB type to compare the stored one with"
+                );
+                continue;
+            };
+            let official: String = tx.query_row(
+                &format!("SELECT typeof(CAST(NULL AS {declared}))"),
+                [],
+                |row| row.get(0),
+            )?;
+            if &official != stored_type && &official.replace(" WITH TIME ZONE", "") == stored_type {
+                retyped.push((column.column_name.clone(), declared));
+            }
+        }
+        if retyped.is_empty() {
+            continue;
+        }
+        if !session_is_utc {
+            cast_timestamps_in_utc(&tx)?;
+            session_is_utc = true;
+        }
+        let indexes = table_indexes(&tx, &table)?;
+        for (index, _) in &indexes {
+            tx.execute_batch(&format!("DROP INDEX {}", quote_ident(index)))?;
+        }
+        for (column, declared) in &retyped {
+            tx.execute_batch(&format!(
+                "ALTER TABLE {} ALTER COLUMN {} SET DATA TYPE {declared}",
+                quote_ident(&table),
+                quote_ident(column),
+            ))?;
+        }
+        for (_, sql) in &indexes {
+            tx.execute_batch(sql)?;
+        }
+        retyped_tables += 1;
+        retyped_columns += retyped.len() as u64;
+    }
+    tx.commit()?;
+    for (changed, unit) in [(retyped_tables, "tables"), (retyped_columns, "columns")] {
+        crate::metadata_writer::log_migration_step(
+            BACKEND,
+            "migrate",
+            "declare inlined timestamptz columns TIMESTAMPTZ",
+            changed,
+            unit,
+        );
+    }
+    Ok(())
+}
+
+/// Give every inlined data table the DuckLake 1.1 names of its system
+/// columns, as official's `MigrateInlinedColumnNames` does. A table whose data
+/// column already has one of those names is refused, as official refuses it.
+/// DuckDB alters no table an index depends on, so a table's indexes are
+/// dropped and created again around the renames. Returns how many tables it
+/// renamed columns of.
+fn rename_inlined_system_columns(tx: &Transaction<'_>) -> Result<u64> {
+    let mut renamed = 0;
+    let renames = [
+        (
+            InlinedSystemColumns::UNPREFIXED.row_id,
+            InlinedSystemColumns::PREFIXED.row_id,
+        ),
+        (
+            InlinedSystemColumns::UNPREFIXED.begin_snapshot,
+            InlinedSystemColumns::PREFIXED.begin_snapshot,
+        ),
+        (
+            InlinedSystemColumns::UNPREFIXED.end_snapshot,
+            InlinedSystemColumns::PREFIXED.end_snapshot,
+        ),
+    ];
+    let tables = {
+        let mut statement = tx.prepare(
+            "SELECT idt.table_name, COALESCE(tbl.table_name, idt.table_name)
+             FROM ducklake_inlined_data_tables idt
+             LEFT JOIN ducklake_table tbl
+               ON idt.table_id = tbl.table_id AND tbl.end_snapshot IS NULL",
+        )?;
+        statement
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?
+    };
+    for (table, user_table) in tables {
+        let columns = {
+            let mut statement = tx.prepare("SELECT name FROM pragma_table_info(?) ORDER BY cid")?;
+            statement
+                .query_map(params![table.as_str()], |row| row.get::<_, String>(0))?
+                .collect::<std::result::Result<Vec<_>, _>>()?
+        };
+        let pending = crate::metadata_writer::inlined_system_column_renames(
+            &table,
+            &user_table,
+            &columns,
+            &renames,
+        )?;
+        if pending.is_empty() {
+            continue;
+        }
+        let indexes = table_indexes(tx, &table)?;
+        for (index, _) in &indexes {
+            tx.execute_batch(&format!("DROP INDEX {}", quote_ident(index)))?;
+        }
+        for (from, to) in pending {
+            tx.execute_batch(&format!(
+                "ALTER TABLE {} RENAME COLUMN {from} TO {to}",
+                quote_ident(&table)
+            ))?;
+        }
+        for (_, sql) in &indexes {
+            tx.execute_batch(sql)?;
+        }
+        renamed += 1;
+    }
+    Ok(renamed)
+}
+
+/// Official's `MigrateRetypedBounds`: a release before DuckLake 1.1 stored the
+/// bounds of an added file in the file's own type and kept a file's bounds
+/// across a type change, so the bounds that read differently in the column's
+/// type become unknown.
+const SQL_FORMAT_1_1_RETYPED_BOUNDS: &str = r"
+UPDATE ducklake_file_column_stats AS stats
+SET min_value = CASE WHEN (TRY_CAST(TRY_CAST(stats.min_value AS REAL) AS VARCHAR) = stats.min_value AND TRY_CAST(TRY_CAST(stats.min_value AS REAL) AS DOUBLE PRECISION) <> TRY_CAST(stats.min_value AS DOUBLE PRECISION)) THEN NULL ELSE stats.min_value END,
+    max_value = CASE WHEN (TRY_CAST(TRY_CAST(stats.max_value AS REAL) AS VARCHAR) = stats.max_value AND TRY_CAST(TRY_CAST(stats.max_value AS REAL) AS DOUBLE PRECISION) <> TRY_CAST(stats.max_value AS DOUBLE PRECISION)) THEN NULL ELSE stats.max_value END
+WHERE EXISTS (SELECT 1 FROM ducklake_column AS col WHERE col.table_id = stats.table_id AND col.column_id = stats.column_id AND col.column_type IN ('float64'))
+  AND (EXISTS (SELECT 1 FROM ducklake_column AS col WHERE col.table_id = stats.table_id AND col.column_id = stats.column_id AND col.column_type <> 'float64')
+       OR EXISTS (SELECT 1 FROM ducklake_data_file AS added WHERE added.data_file_id = stats.data_file_id AND added.mapping_id IS NOT NULL))
+  AND ((TRY_CAST(TRY_CAST(stats.min_value AS REAL) AS VARCHAR) = stats.min_value AND TRY_CAST(TRY_CAST(stats.min_value AS REAL) AS DOUBLE PRECISION) <> TRY_CAST(stats.min_value AS DOUBLE PRECISION))
+       OR (TRY_CAST(TRY_CAST(stats.max_value AS REAL) AS VARCHAR) = stats.max_value AND TRY_CAST(TRY_CAST(stats.max_value AS REAL) AS DOUBLE PRECISION) <> TRY_CAST(stats.max_value AS DOUBLE PRECISION)));
+UPDATE ducklake_file_column_stats AS stats
+SET min_value = CASE WHEN length(regexp_extract(stats.min_value, '\.([0-9]+)', 1)) > (SELECT min(CASE column_type WHEN 'timestamp_s' THEN 0 WHEN 'timestamp_ms' THEN 3 ELSE 6 END) FROM ducklake_column AS col WHERE col.table_id = stats.table_id AND col.column_id = stats.column_id AND col.column_type IN ('timestamp', 'timestamp_ms', 'timestamp_s')) THEN NULL ELSE stats.min_value END,
+    max_value = CASE WHEN length(regexp_extract(stats.max_value, '\.([0-9]+)', 1)) > (SELECT min(CASE column_type WHEN 'timestamp_s' THEN 0 WHEN 'timestamp_ms' THEN 3 ELSE 6 END) FROM ducklake_column AS col WHERE col.table_id = stats.table_id AND col.column_id = stats.column_id AND col.column_type IN ('timestamp', 'timestamp_ms', 'timestamp_s')) THEN NULL ELSE stats.max_value END
+WHERE EXISTS (SELECT 1 FROM ducklake_column AS col WHERE col.table_id = stats.table_id AND col.column_id = stats.column_id AND col.column_type IN ('timestamp', 'timestamp_ms', 'timestamp_s'))
+  AND EXISTS (SELECT 1 FROM ducklake_data_file AS added WHERE added.data_file_id = stats.data_file_id AND added.mapping_id IS NOT NULL)
+  AND (length(regexp_extract(stats.min_value, '\.([0-9]+)', 1)) > (SELECT min(CASE column_type WHEN 'timestamp_s' THEN 0 WHEN 'timestamp_ms' THEN 3 ELSE 6 END) FROM ducklake_column AS col WHERE col.table_id = stats.table_id AND col.column_id = stats.column_id AND col.column_type IN ('timestamp', 'timestamp_ms', 'timestamp_s'))
+       OR length(regexp_extract(stats.max_value, '\.([0-9]+)', 1)) > (SELECT min(CASE column_type WHEN 'timestamp_s' THEN 0 WHEN 'timestamp_ms' THEN 3 ELSE 6 END) FROM ducklake_column AS col WHERE col.table_id = stats.table_id AND col.column_id = stats.column_id AND col.column_type IN ('timestamp', 'timestamp_ms', 'timestamp_s')));
+UPDATE ducklake_file_column_stats AS stats SET min_value = NULL, max_value = NULL
+WHERE EXISTS (SELECT 1 FROM ducklake_column AS col WHERE col.table_id = stats.table_id AND col.column_id = stats.column_id AND col.column_type IN ('timestamptz'))
+  AND EXISTS (SELECT 1 FROM ducklake_data_file AS added WHERE added.data_file_id = stats.data_file_id AND added.mapping_id IS NOT NULL)
+  AND (stats.min_value IS NOT NULL OR stats.max_value IS NOT NULL);
+UPDATE ducklake_table_column_stats AS stats SET min_value = NULL, max_value = NULL
+WHERE (stats.min_value IS NOT NULL OR stats.max_value IS NOT NULL)
+  AND ((EXISTS (SELECT 1 FROM ducklake_column AS col WHERE col.table_id = stats.table_id AND col.column_id = stats.column_id AND col.column_type IN ('float64'))
+        AND (EXISTS (SELECT 1 FROM ducklake_column AS col WHERE col.table_id = stats.table_id AND col.column_id = stats.column_id AND col.column_type <> 'float64')
+             OR EXISTS (SELECT 1 FROM ducklake_data_file AS added WHERE added.table_id = stats.table_id AND added.mapping_id IS NOT NULL)))
+       OR ((EXISTS (SELECT 1 FROM ducklake_column AS col WHERE col.table_id = stats.table_id AND col.column_id = stats.column_id AND col.column_type IN ('timestamp', 'timestamp_ms', 'timestamp_s'))
+            OR EXISTS (SELECT 1 FROM ducklake_column AS col WHERE col.table_id = stats.table_id AND col.column_id = stats.column_id AND col.column_type IN ('timestamptz')))
+           AND EXISTS (SELECT 1 FROM ducklake_data_file AS added WHERE added.table_id = stats.table_id AND added.mapping_id IS NOT NULL)));
+";
+
+/// What DuckLake 1.1 adds to the tables of a 1.0 catalog, as official's
+/// migration adds it: last in each table, so the tables match the ones
+/// official creates.
+const SQL_ADD_FORMAT_1_1: &str = "
+    ALTER TABLE ducklake_data_file ADD COLUMN IF NOT EXISTS row_group_count BIGINT;
+    ALTER TABLE ducklake_delete_file ADD COLUMN IF NOT EXISTS row_group_count BIGINT;
+    ALTER TABLE ducklake_file_column_stats ADD COLUMN IF NOT EXISTS min_is_exact BOOLEAN;
+    ALTER TABLE ducklake_file_column_stats ADD COLUMN IF NOT EXISTS max_is_exact BOOLEAN;
+    ALTER TABLE ducklake_table_column_stats ADD COLUMN IF NOT EXISTS min_is_exact BOOLEAN;
+    ALTER TABLE ducklake_table_column_stats ADD COLUMN IF NOT EXISTS max_is_exact BOOLEAN;
+    ALTER TABLE ducklake_schema ADD COLUMN IF NOT EXISTS parent_schema_id BIGINT;
+    CREATE TABLE IF NOT EXISTS ducklake_view_column_tag (
+        view_id BIGINT,
+        column_name VARCHAR,
+        begin_snapshot BIGINT,
+        end_snapshot BIGINT,
+        key VARCHAR,
+        value VARCHAR
+    )";
+
+/// Create the catalog in `format` in a database without one: its tables get
+/// that format's shape and it records the format and the layout version.
+fn create_and_stamp(conn: &mut Connection, format: DuckLakeFormat) -> Result<()> {
+    upgrade(conn)?;
+    stamp(conn, Some(format))
+}
+
+/// Create the catalog tables this release's layout has that the database
+/// lacks and bring the tables of a catalog an earlier release created up to
+/// it. Each step is idempotent; [`stamp`] records the layout version after.
+fn upgrade(conn: &mut Connection) -> Result<()> {
     conn.execute_batch(SQL_CREATE_SCHEMA)?;
     for (table, columns) in POSITIONAL_TABLES {
         conn.execute_batch(&format!("CREATE TABLE IF NOT EXISTS {table} ({columns})"))?;
@@ -6312,6 +7515,16 @@ fn upgrade_and_stamp(conn: &mut Connection) -> Result<()> {
          UPDATE ducklake_table SET path = path || '/' WHERE path <> '' AND path NOT LIKE '%/';",
     )?;
     conn.execute_batch(crate::metadata_writer::SQL_CANONICALIZE_LEGACY_BOOLEAN_SETTINGS)?;
+    declare_inlined_timestamptz(conn)?;
+    declare_catalog_times_timestamptz(conn)?;
+    drop_schema_versions_unique(conn)
+}
+
+/// Record the layout version, last in a creation or a migration. `create` is
+/// the format of a catalog being created, which it records and whose columns
+/// the tables get. An existing catalog keeps its format, and one that records
+/// [`DUCKLAKE_FORMAT`] gets the tables and columns of that format it lacks.
+fn stamp(conn: &mut Connection, create: Option<DuckLakeFormat>) -> Result<()> {
     // A catalog this writer created before it kept the id watermarks has
     // them at their defaults; raise the head's past every id in use.
     let tx = conn.transaction()?;
@@ -6328,6 +7541,23 @@ fn upgrade_and_stamp(conn: &mut Connection) -> Result<()> {
                                  WHERE key = '{key}' AND scope IS NULL)"
             ),
             [],
+        )?;
+    }
+    let recorded: Option<String> = tx
+        .query_row(
+            "SELECT value FROM ducklake_metadata WHERE key = ? AND scope IS NULL",
+            [DUCKLAKE_FORMAT_KEY],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let format = create.map(DuckLakeFormat::as_str).or(recorded.as_deref());
+    if format == Some(DUCKLAKE_FORMAT) {
+        tx.execute_batch(SQL_ADD_FORMAT_1_1)?;
+    }
+    if let Some(format) = create {
+        tx.execute(
+            "INSERT INTO ducklake_metadata (key, value, scope) VALUES (?, ?, NULL)",
+            [DUCKLAKE_FORMAT_KEY, format.as_str()],
         )?;
     }
     for (key, value) in SINGLE_CATALOG.stamp() {
@@ -6399,12 +7629,12 @@ mod tests {
                  UPDATE ducklake_table SET path = 'users';",
             )
             .unwrap();
-        // An earlier release recorded no layout version.
+        // An earlier release recorded no layout version and no DuckLake format.
         writer
             .connection()
             .execute(
-                "DELETE FROM ducklake_metadata WHERE key = ?",
-                [LAYOUT_VERSION_KEY],
+                "DELETE FROM ducklake_metadata WHERE key IN (?, ?)",
+                [LAYOUT_VERSION_KEY, DUCKLAKE_FORMAT_KEY],
             )
             .unwrap();
         drop(writer);
@@ -6413,6 +7643,430 @@ mod tests {
             let writer = DuckdbMetadataWriter::new(db_path.to_str().unwrap()).unwrap();
             assert_eq!(paths(&writer), expected);
         }
+    }
+
+    /// With `icu` loaded and a session that is not in UTC, the two time
+    /// columns a release at layout version 2 declared `TIMESTAMP` become
+    /// `TIMESTAMPTZ` at the UTC instants they held. Running the step again
+    /// changes nothing.
+    #[test]
+    fn catalog_times_keep_their_instants_in_a_session_that_is_not_in_utc() {
+        let temp = TempDir::new().unwrap();
+        let mut conn = Connection::open(temp.path().join("catalog.db")).unwrap();
+        create_and_stamp(&mut conn, DuckLakeFormat::default()).unwrap();
+        conn.execute_batch(
+            "INSERT INTO ducklake_snapshot (snapshot_id, snapshot_time, schema_version)
+                 VALUES (7, TIMESTAMPTZ '2026-01-02 03:04:05.000006+00', 0);
+             INSERT INTO ducklake_files_scheduled_for_deletion
+                 VALUES (1, 'gone.parquet', true, TIMESTAMPTZ '2026-01-02 03:04:05.000006+00');
+             SET TimeZone = 'UTC';
+             ALTER TABLE ducklake_snapshot ALTER COLUMN snapshot_time SET DATA TYPE TIMESTAMP;
+             ALTER TABLE ducklake_files_scheduled_for_deletion
+                 ALTER COLUMN schedule_start SET DATA TYPE TIMESTAMP;
+             SET TimeZone = 'Asia/Kolkata';",
+        )
+        .unwrap();
+        let instant = chrono::NaiveDate::from_ymd_opt(2026, 1, 2)
+            .unwrap()
+            .and_hms_micro_opt(3, 4, 5, 6)
+            .unwrap()
+            .and_utc()
+            .timestamp_micros();
+        for _ in 0..2 {
+            declare_catalog_times_timestamptz(&mut conn).unwrap();
+            let read: (i64, String, i64, String) = conn
+                .query_row(
+                    "SELECT epoch_us(snapshot_time), typeof(snapshot_time),
+                            (SELECT epoch_us(schedule_start)
+                             FROM ducklake_files_scheduled_for_deletion),
+                            (SELECT typeof(schedule_start)
+                             FROM ducklake_files_scheduled_for_deletion)
+                     FROM ducklake_snapshot WHERE snapshot_id = 7",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                )
+                .unwrap();
+            let zoned = "TIMESTAMP WITH TIME ZONE".to_string();
+            assert_eq!(read, (instant, zoned.clone(), instant, zoned));
+        }
+    }
+
+    /// Creating a catalog and migrating one at layout version 2 do not load
+    /// `icu`: the bundled engine does not contain it, and loading it would
+    /// fetch it. The migration retypes the time columns and an inlined
+    /// `timestamptz` column, which a release at layout version 2 declared
+    /// `TIMESTAMP`, and keeps their instants. Nothing here sets a time zone,
+    /// which would load `icu`; without it DuckDB casts between `TIMESTAMP`
+    /// and `TIMESTAMPTZ` in UTC.
+    #[test]
+    fn creating_and_migrating_a_catalog_does_not_load_icu() {
+        use arrow::array::TimestampMicrosecondArray;
+        use arrow::datatypes::TimeUnit;
+
+        let icu_loaded = |conn: &Connection| -> bool {
+            conn.query_row(
+                "SELECT COALESCE(bool_or(loaded), false) FROM duckdb_extensions()
+                 WHERE extension_name = 'icu'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        let temp = tempfile::TempDir::new().unwrap();
+        let path = temp.path().join("catalog.db").display().to_string();
+        let writer = DuckdbMetadataWriter::new_with_init(path.clone()).unwrap();
+        assert!(!icu_loaded(&writer.connection()));
+        let columns = vec![
+            ColumnDef::new("id", "int32", false).unwrap(),
+            ColumnDef::new("zoned", "timestamptz", true).unwrap(),
+        ];
+        let setup = writer
+            .begin_write_transaction("main", "t", &columns, WriteMode::Append)
+            .unwrap();
+        let instant = 1_577_836_801_000_001_i64;
+        let schema = Arc::new(arrow::datatypes::Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new(
+                "zoned",
+                DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+                true,
+            ),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int32Array::from(vec![1])),
+                Arc::new(TimestampMicrosecondArray::from(vec![instant]).with_timezone("UTC")),
+            ],
+        )
+        .unwrap();
+        writer
+            .register_inlined_data(
+                setup.table_id,
+                "main",
+                "t",
+                setup.snapshot_id,
+                &[batch],
+                WriteMode::Append,
+                setup.base_snapshot_id,
+                &columns,
+                &setup.column_ids,
+                &SnapshotCommitMetadata::default(),
+                None,
+            )
+            .unwrap();
+        let physical = inlined_table(&writer, setup.table_id);
+        let instants = |conn: &Connection| -> Vec<i64> {
+            let mut statement = conn
+                .prepare(&format!(
+                    "SELECT epoch_us(snapshot_time) FROM ducklake_snapshot
+                     UNION ALL SELECT epoch_us(schedule_start)
+                         FROM ducklake_files_scheduled_for_deletion
+                     UNION ALL SELECT epoch_us(zoned) FROM {physical}"
+                ))
+                .unwrap();
+            let mut instants = statement
+                .query_map([], |row| row.get(0))
+                .unwrap()
+                .collect::<std::result::Result<Vec<i64>, _>>()
+                .unwrap();
+            instants.sort_unstable();
+            instants
+        };
+        let declared = |conn: &Connection, table: &str, column: &str| -> String {
+            conn.query_row(
+                "SELECT type FROM pragma_table_info(?) WHERE name = ?",
+                params![table, column],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        let time_columns = [
+            ("ducklake_snapshot", "snapshot_time"),
+            ("ducklake_files_scheduled_for_deletion", "schedule_start"),
+            (physical.as_str(), "zoned"),
+        ];
+        // The declarations of layout version 2: the time columns and the
+        // inlined `timestamptz` column without a time zone, holding UTC.
+        {
+            let conn = writer.connection();
+            conn.execute_batch(
+                "INSERT INTO ducklake_files_scheduled_for_deletion
+                     (data_file_id, path, path_is_relative, schedule_start)
+                 VALUES (99, 'gone.parquet', true, TIMESTAMPTZ '2020-06-01 12:00:00.5+00')",
+            )
+            .unwrap();
+            let before = instants(&conn);
+            assert_eq!(before.len(), 3, "{before:?}");
+            for (table, column) in time_columns {
+                conn.execute_batch(&format!(
+                    "ALTER TABLE {table} ALTER COLUMN {column} SET DATA TYPE TIMESTAMP"
+                ))
+                .unwrap();
+                assert_eq!(declared(&conn, table, column), "TIMESTAMP");
+            }
+            conn.execute_batch(&format!(
+                "UPDATE ducklake_metadata SET value = '2' WHERE key = '{LAYOUT_VERSION_KEY}'"
+            ))
+            .unwrap();
+            assert_eq!(instants(&conn), before);
+            assert!(!icu_loaded(&conn));
+        }
+        let before = instants(&writer.connection());
+        drop(writer);
+        assert!(matches!(
+            DuckdbMetadataWriter::new(path.clone()),
+            Err(crate::DuckLakeError::MigrationRequired(_))
+        ));
+
+        // `migrate`, on a connection this test keeps.
+        let shared = Arc::new(Mutex::new(Connection::open(&path).unwrap()));
+        migrate_connection(&shared, &path).unwrap();
+        let conn = shared.lock().unwrap();
+        for (table, column) in time_columns {
+            assert_eq!(
+                declared(&conn, table, column),
+                "TIMESTAMP WITH TIME ZONE",
+                "{table}.{column}"
+            );
+        }
+        assert_eq!(instants(&conn), before);
+        assert!(!icu_loaded(&conn));
+        drop(conn);
+        drop(shared);
+        let writer = DuckdbMetadataWriter::new(path).unwrap();
+        assert!(!icu_loaded(&writer.connection()));
+    }
+
+    #[test]
+    fn migrate_declares_inlined_timestamptz_columns_without_moving_their_instants() {
+        use arrow::array::TimestampMicrosecondArray;
+        use arrow::datatypes::TimeUnit;
+
+        let temp = TempDir::new().unwrap();
+        let db_path = temp.path().join("catalog.ducklake");
+        let writer = DuckdbMetadataWriter::new_with_init(db_path.to_str().unwrap()).unwrap();
+        let columns = vec![
+            ColumnDef::new("id", "int32", false).unwrap(),
+            ColumnDef::new("zoned", "timestamptz", true).unwrap(),
+            ColumnDef::new("naive", "timestamp", true).unwrap(),
+        ];
+        let setup = writer
+            .begin_write_transaction("main", "t", &columns, WriteMode::Append)
+            .unwrap();
+        let instant = 1_577_836_800_000_000_i64;
+        let schema = Arc::new(arrow::datatypes::Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new(
+                "zoned",
+                DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+                true,
+            ),
+            Field::new(
+                "naive",
+                DataType::Timestamp(TimeUnit::Microsecond, None),
+                true,
+            ),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int32Array::from(vec![1])),
+                Arc::new(TimestampMicrosecondArray::from(vec![instant]).with_timezone("UTC")),
+                Arc::new(TimestampMicrosecondArray::from(vec![instant])),
+            ],
+        )
+        .unwrap();
+        writer
+            .register_inlined_data(
+                setup.table_id,
+                "main",
+                "t",
+                setup.snapshot_id,
+                &[batch],
+                WriteMode::Append,
+                setup.base_snapshot_id,
+                &columns,
+                &setup.column_ids,
+                &SnapshotCommitMetadata::default(),
+                None,
+            )
+            .unwrap();
+        let physical = inlined_table(&writer, setup.table_id);
+        // A release at layout version 2 declared the zoned column `TIMESTAMP`
+        // and stored its UTC instant; an inlined index depends on the table.
+        writer
+            .connection()
+            .execute_batch(&format!(
+                "SET TimeZone = 'UTC';
+                 ALTER TABLE {physical} ALTER COLUMN zoned SET DATA TYPE TIMESTAMP;
+                 RESET TimeZone;
+                 CREATE INDEX {physical}_id_idx ON {physical}(id);
+                 UPDATE ducklake_metadata SET value = '2' WHERE key = '{LAYOUT_VERSION_KEY}';"
+            ))
+            .unwrap();
+        drop(writer);
+        assert!(matches!(
+            DuckdbMetadataWriter::new(db_path.to_str().unwrap()),
+            Err(crate::DuckLakeError::MigrationRequired(_))
+        ));
+
+        for _ in 0..2 {
+            DuckdbMetadataWriter::migrate(db_path.to_str().unwrap()).unwrap();
+            let writer = DuckdbMetadataWriter::new(db_path.to_str().unwrap()).unwrap();
+            let conn = writer.connection();
+            let declared = |column: &str| -> String {
+                conn.query_row(
+                    "SELECT type FROM pragma_table_info(?) WHERE name = ?",
+                    params![physical.as_str(), column],
+                    |row| row.get(0),
+                )
+                .unwrap()
+            };
+            assert_eq!(declared("zoned"), "TIMESTAMP WITH TIME ZONE");
+            assert_eq!(declared("naive"), "TIMESTAMP");
+            let (zoned, naive, indexes): (i64, i64, i64) = conn
+                .query_row(
+                    &format!(
+                        "SELECT epoch_us(zoned), epoch_us(naive),
+                                (SELECT COUNT(*) FROM duckdb_indexes() WHERE table_name = '{physical}')
+                         FROM {physical}"
+                    ),
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .unwrap();
+            assert_eq!((zoned, naive, indexes), (instant, instant, 1));
+        }
+    }
+
+    /// `migrate` and `migrate_to_ducklake_format` report what they changed:
+    /// the start, each step that changed something with its count, and the
+    /// end; a run with nothing to do says so; and an inlined column the
+    /// retype step cannot check is named in a warning and left as it is.
+    #[test]
+    fn migrations_report_what_they_change() {
+        use crate::metadata_writer::captured_log::capture;
+        use arrow::array::TimestampMicrosecondArray;
+        use arrow::datatypes::TimeUnit;
+
+        let temp = TempDir::new().unwrap();
+        let db_path = temp.path().join("catalog.ducklake");
+        let path = db_path.to_str().unwrap();
+        let writer = DuckdbMetadataWriter::new_with_init(path).unwrap();
+        let columns = vec![
+            ColumnDef::new("id", "int32", false).unwrap(),
+            ColumnDef::new("zoned", "timestamptz", true).unwrap(),
+            ColumnDef::new("lost", "timestamptz", true).unwrap(),
+        ];
+        let setup = writer
+            .begin_write_transaction("main", "t", &columns, WriteMode::Append)
+            .unwrap();
+        let zoned = || {
+            Arc::new(
+                TimestampMicrosecondArray::from(vec![1_577_836_800_000_000_i64])
+                    .with_timezone("UTC"),
+            )
+        };
+        let zoned_type = DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into()));
+        let batch = RecordBatch::try_new(
+            Arc::new(arrow::datatypes::Schema::new(vec![
+                Field::new("id", DataType::Int32, false),
+                Field::new("zoned", zoned_type.clone(), true),
+                Field::new("lost", zoned_type, true),
+            ])),
+            vec![Arc::new(Int32Array::from(vec![1])), zoned(), zoned()],
+        )
+        .unwrap();
+        writer
+            .register_inlined_data(
+                setup.table_id,
+                "main",
+                "t",
+                setup.snapshot_id,
+                &[batch],
+                WriteMode::Append,
+                setup.base_snapshot_id,
+                &columns,
+                &setup.column_ids,
+                &SnapshotCommitMetadata::default(),
+                None,
+            )
+            .unwrap();
+        let physical = inlined_table(&writer, setup.table_id);
+        // A catalog at layout version 2: both columns declared `TIMESTAMP`,
+        // and one under a name the table's columns no longer have.
+        writer
+            .connection()
+            .execute_batch(&format!(
+                "SET TimeZone = 'UTC';
+                 ALTER TABLE {physical} ALTER COLUMN zoned SET DATA TYPE TIMESTAMP;
+                 ALTER TABLE {physical} ALTER COLUMN lost SET DATA TYPE TIMESTAMP;
+                 RESET TimeZone;
+                 ALTER TABLE {physical} RENAME COLUMN lost TO lost_before;
+                 UPDATE ducklake_metadata SET value = '2' WHERE key = '{LAYOUT_VERSION_KEY}';"
+            ))
+            .unwrap();
+        drop(writer);
+
+        let has = |events: &[String], level: &str, needles: &[&str]| {
+            events.iter().any(|event| {
+                event.starts_with(level) && needles.iter().all(|needle| event.contains(needle))
+            })
+        };
+        let (result, events) = capture(|| DuckdbMetadataWriter::migrate(path));
+        result.unwrap();
+        assert!(
+            has(
+                &events,
+                "INFO",
+                &["migration started", "migrate", "NeedsMigration(Some(2))"]
+            ),
+            "{events:#?}"
+        );
+        for unit in ["tables", "columns"] {
+            assert!(
+                has(
+                    &events,
+                    "INFO",
+                    &["declare inlined timestamptz columns TIMESTAMPTZ", "changed=1", unit]
+                ),
+                "{unit}: {events:#?}"
+            );
+        }
+        assert!(
+            has(
+                &events,
+                "WARN",
+                &["inlined column left as it is", &physical, "lost_before"]
+            ),
+            "{events:#?}"
+        );
+        assert!(
+            has(&events, "INFO", &["migration finished", "columns_added="]),
+            "{events:#?}"
+        );
+        assert!(
+            events.iter().all(|event| !event.contains(path)),
+            "a log line names the catalog's path: {events:#?}"
+        );
+
+        let (result, events) = capture(|| DuckdbMetadataWriter::migrate(path));
+        result.unwrap();
+        assert!(
+            has(&events, "INFO", &["migration not needed", "migrate"]),
+            "{events:#?}"
+        );
+        let (result, events) = capture(|| DuckdbMetadataWriter::migrate_to_ducklake_format(path));
+        result.unwrap();
+        assert!(
+            has(
+                &events,
+                "INFO",
+                &["migration not needed", "migrate_to_ducklake_format"]
+            ),
+            "{events:#?}"
+        );
     }
 
     #[test]
@@ -6875,8 +8529,8 @@ mod tests {
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .unwrap();
-        // A truncate leaves the gross count of rows ever inserted.
-        assert_eq!(state, (0, 0, 5));
+        // The truncate drops every file, whose rows leave the count.
+        assert_eq!(state, (0, 0, 0));
     }
 
     #[test]
@@ -6967,8 +8621,8 @@ mod tests {
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )
             .unwrap();
-        // Retiring leaves the gross count of rows ever inserted.
-        assert_eq!(state, (None, Some(restore), 5, 5));
+        // The retired file's three rows leave the count; row ids are kept.
+        assert_eq!(state, (None, Some(restore), 2, 5));
         assert_eq!(
             writer
                 .retire_appends_since(setup.table_id, base.snapshot_id)
@@ -7181,8 +8835,9 @@ mod tests {
                 &format!(
                     "SELECT
                         (SELECT MAX(snapshot_id) FROM ducklake_snapshot),
-                        (SELECT COUNT(*) FROM {physical} WHERE end_snapshot IS NULL),
-                        (SELECT COUNT(*) FROM {physical} WHERE end_snapshot = {truncate_snapshot}),
+                        (SELECT COUNT(*) FROM {physical} WHERE _ducklake_end_snapshot IS NULL),
+                        (SELECT COUNT(*) FROM {physical}
+                         WHERE _ducklake_end_snapshot = {truncate_snapshot}),
                         (SELECT record_count FROM ducklake_table_stats WHERE table_id = {})",
                     setup.table_id
                 ),
@@ -7227,9 +8882,9 @@ mod tests {
                         "SELECT
                             (SELECT end_snapshot FROM ducklake_data_file
                              WHERE path = 'base.parquet'),
-                            (SELECT COUNT(*) FROM {physical} WHERE end_snapshot IS NULL),
+                            (SELECT COUNT(*) FROM {physical} WHERE _ducklake_end_snapshot IS NULL),
                             (SELECT COUNT(*) FROM {physical}
-                             WHERE end_snapshot = {truncate_snapshot}),
+                             WHERE _ducklake_end_snapshot = {truncate_snapshot}),
                             (SELECT record_count FROM ducklake_table_stats WHERE table_id = {})",
                         setup.table_id
                     ),
@@ -7237,9 +8892,11 @@ mod tests {
                     |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
                 )
                 .unwrap();
+        // The dropped file's three rows leave the count; the two ended
+        // inlined rows stay in it.
         assert_eq!(
             (file_end, live_inline, ended_inline, record_count),
-            (Some(truncate_snapshot), 0, 2, 5)
+            (Some(truncate_snapshot), 0, 2, 2)
         );
         assert_eq!(
             changes_made(&writer, truncate_snapshot),
@@ -7289,8 +8946,8 @@ mod tests {
                     "SELECT
                         (SELECT begin_snapshot FROM ducklake_delete_file
                          WHERE path = 'delete-1.parquet'),
-                        (SELECT end_snapshot FROM {physical} WHERE row_id = 3),
-                        (SELECT end_snapshot FROM {physical} WHERE row_id = 4),
+                        (SELECT _ducklake_end_snapshot FROM {physical} WHERE _ducklake_row_id = 3),
+                        (SELECT _ducklake_end_snapshot FROM {physical} WHERE _ducklake_row_id = 4),
                         (SELECT record_count FROM ducklake_table_stats WHERE table_id = {})",
                     setup.table_id
                 ),
@@ -7301,7 +8958,7 @@ mod tests {
         assert_eq!(delete_begin, commit.snapshot_id);
         assert_eq!(deleted_inline_end, Some(commit.snapshot_id));
         assert_eq!(other_inline_end, None);
-        assert_eq!(record_count, 5, "deletes leave the gross count");
+        assert_eq!(record_count, 5, "deletes that drop no file leave the count");
         assert_eq!(
             changes_made(&writer, commit.snapshot_id),
             Some(format!(

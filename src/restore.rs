@@ -80,7 +80,7 @@ use futures::stream::{self, BoxStream};
 use futures::{StreamExt, TryStreamExt};
 
 use crate::DuckLakeError;
-use crate::delete_exec::{DeletionTarget, FileDeletions, LatestDeleteFiles};
+use crate::delete_exec::{DeletionTarget, FileDeletions};
 use crate::keyed_mutation::from_df;
 use crate::metadata_provider::{DuckLakeTableColumn, DuckLakeTableFile};
 use crate::metadata_writer::{DroppedDataFile, InlinedRowRef, StagedTableData};
@@ -578,12 +578,7 @@ impl<'a> RestoreContext<'a> {
         deletions.dropped.extend(ended);
         let files_ended = deletions.dropped.len();
 
-        let latest = LatestDeleteFiles {
-            table: head,
-            state,
-        };
         let mut transaction = self.table_writer.transaction();
-        transaction.set_delete_file_positions(&latest);
         transaction
             .stage_row_mutation(
                 &self.schema_name,
@@ -701,9 +696,10 @@ impl<'a> RestoreContext<'a> {
 
 /// A head file not live at the mark: all its live rows are removed, as
 /// official's `DELETE` removes every row of a file
-/// (`DuckLakeDelete::FlushDelete`). At most the scoped `inline_limit` of them
-/// are recorded in `ducklake_inlined_delete_<table_id>`; more end the file
-/// whole, by metadata only. A file with deletions already in
+/// (`DuckLakeDelete::FlushDelete`). A file without a delete file is ended
+/// whole, by metadata only. One with a delete file has at most the scoped
+/// `inline_limit` of them recorded in `ducklake_inlined_delete_<table_id>`,
+/// and is ended whole when they are more. A file with deletions already in
 /// `ducklake_inlined_delete_<table_id>` is never ended, as official does not
 /// count them towards its rows deleted; its live rows are deleted as a
 /// `DELETE` deletes them.
@@ -727,7 +723,7 @@ async fn added_file(
             restored: None,
         });
     }
-    let inlines = inline_limit > 0 && live <= inline_limit as u64;
+    let inlines = file.delete_file_id.is_some() && inline_limit > 0 && live <= inline_limit as u64;
     if inlines || inlined.is_some_and(|inlined| !inlined.is_empty()) {
         return Ok(FileDiff::Changed {
             removed: Some(Box::new(RemovedPositions {

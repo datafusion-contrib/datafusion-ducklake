@@ -131,8 +131,9 @@ enum Kind {
 }
 
 impl Kind {
-    /// Whether official DuckDB 1.5.5 appends to an existing table on this
-    /// backend: its MySQL connector refuses the `UPDATE` an append runs.
+    /// Whether official DuckDB 2.0.1 appends to an existing table on this
+    /// backend: its MySQL connector refuses the `UPDATE` an append runs, and
+    /// the commit fails with `UPDATE syntax not supported`.
     fn official_appends(self) -> bool {
         match self {
             #[cfg(feature = "write-mysql")]
@@ -400,11 +401,18 @@ impl Lake {
         };
         common::ensure_ducklake_installed();
         common::ensure_extension_installed(extension);
+        // DuckDB 2.0.1 looks for a MySQL catalog in a schema named `main`
+        // unless `METADATA_SCHEMA` names the database.
+        let schema = if extension == "mysql" {
+            ", METADATA_SCHEMA 'test'"
+        } else {
+            ""
+        };
         let oracle = duckdb::Connection::open_in_memory().unwrap();
         oracle
             .execute_batch(&format!(
                 "LOAD ducklake; LOAD {extension};
-                 ATTACH '{uri}' AS lake (DATA_INLINING_ROW_LIMIT 0);"
+                 ATTACH '{uri}' AS lake (DATA_INLINING_ROW_LIMIT 0{schema});"
             ))
             .unwrap();
         oracle
@@ -649,7 +657,7 @@ fn official_tables(oracle: &duckdb::Connection) -> Vec<(i64, String)> {
 /// other's: the catalog tables official inserts into by position follow its
 /// layout, and every snapshot carries the `next_catalog_id` and `next_file_id`
 /// it allocates from. Each side appends to a table the other created, except
-/// official on MySQL, whose DuckDB 1.5.5 connector refuses the `UPDATE` official
+/// official on MySQL, whose DuckDB 2.0.1 connector refuses the `UPDATE` official
 /// runs to append to a table, and each side reads back every row.
 async fn duckdb_and_the_crate_write_one_catalog_in_turn(kind: Kind) {
     let lake = Lake::new(kind).await;
@@ -937,8 +945,20 @@ async fn schemas_and_tables_share_one_id_namespace(kind: Kind) {
     writer
         .get_or_create_schema("crate", None, snapshot)
         .unwrap();
-    let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, true)]));
-    let batch = RecordBatch::try_new(schema, vec![Arc::new(Int32Array::from(vec![2]))]).unwrap();
+    // Official DuckDB cannot read an inlined `INTEGER` column back from a
+    // MySQL catalog, its own included ("Failed to read inlined data ...
+    // expected INTEGER for column 1 but read BIGINT"), so the inlined `id`
+    // is `BIGINT` there and `INTEGER` on every other backend.
+    let (data_type, array): (DataType, arrow::array::ArrayRef) = match kind {
+        #[cfg(feature = "write-mysql")]
+        Kind::Mysql => (
+            DataType::Int64,
+            Arc::new(arrow::array::Int64Array::from(vec![2])),
+        ),
+        _ => (DataType::Int32, Arc::new(Int32Array::from(vec![2]))),
+    };
+    let schema = Arc::new(Schema::new(vec![Field::new("id", data_type, true)]));
+    let batch = RecordBatch::try_new(schema, vec![array]).unwrap();
     DuckLakeTableWriter::new(writer, Arc::new(LocalFileSystem::new()))
         .unwrap()
         .write_table("crate", "second", &[batch])
@@ -966,7 +986,7 @@ async fn schemas_and_tables_share_one_id_namespace(kind: Kind) {
             .collect::<Result<_, _>>()
             .unwrap()
     };
-    let second: i32 = oracle
+    let second: i64 = oracle
         .query_row("SELECT id FROM lake.crate.second", [], |row| row.get(0))
         .unwrap();
 

@@ -100,7 +100,7 @@ const PAGE_LIMIT: usize = 1024;
 /// `ducklake` itself — `sqlite`, `postgres`, `mysql`.
 ///
 /// `DATA_INLINING_ROW_LIMIT 0` keeps the fourth `INSERT` a data file. DuckDB
-/// 1.5.5 inlines a single-row `INSERT` into the catalog by default, which leaves
+/// 2.0.1 inlines a single-row `INSERT` into the catalog by default, which leaves
 /// the table with three data files and nothing for `i != 501000` to prune —
 /// official's own comment on that statement ("Single row so it should be able to
 /// be pruned with != filter") says a fourth file is what it means to create.
@@ -304,7 +304,7 @@ fn not_equal_case() -> [Case; 1] {
 /// physical planner, which strips the `lake.main.filter_pushdown` qualifier
 /// before handing filters to a `TableProvider`; `physical_conjuncts` resolves
 /// them against an unqualified schema and would reject them otherwise.
-async fn pushed_down_filters(ctx: &SessionContext, query: &str) -> Vec<Expr> {
+pub(crate) async fn pushed_down_filters(ctx: &SessionContext, query: &str) -> Vec<Expr> {
     let plan = ctx
         .sql(query)
         .await

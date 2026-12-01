@@ -50,6 +50,12 @@ async fn ctx_for(path: &str) -> DataFusionResult<SessionContext> {
     Ok(ctx)
 }
 
+/// The catalog's newest snapshot, the latest version a change feed window can
+/// end at.
+fn head_snapshot(path: &str) -> DataFusionResult<i64> {
+    Ok(DuckdbMetadataProvider::new(path)?.get_current_snapshot()?)
+}
+
 fn i32_col(b: &RecordBatch, i: usize) -> &Int32Array {
     b.column(i).as_any().downcast_ref::<Int32Array>().unwrap()
 }
@@ -105,9 +111,10 @@ async fn plain_insert_rowid_is_physical_position() -> DataFusionResult<()> {
         ],
     )?;
     let ctx = ctx_for(path.to_str().unwrap()).await?;
+    let head = head_snapshot(path.to_str().unwrap())?;
     let mut r = rows(
         &ctx,
-        "SELECT id, rowid, change_type FROM ducklake_table_changes('main.t', 0, 1000) ORDER BY rowid",
+        &format!("SELECT id, rowid, change_type FROM ducklake_table_changes('main.t', 0, {head}) ORDER BY rowid"),
     )
     .await?;
     r.sort_by_key(|x| x.1);
@@ -133,9 +140,10 @@ async fn second_insert_continues_row_id_start() -> DataFusionResult<()> {
         ],
     )?;
     let ctx = ctx_for(path.to_str().unwrap()).await?;
+    let head = head_snapshot(path.to_str().unwrap())?;
     let mut r = rows(
         &ctx,
-        "SELECT id, rowid, change_type FROM ducklake_table_changes('main.t', 0, 1000) ORDER BY rowid",
+        &format!("SELECT id, rowid, change_type FROM ducklake_table_changes('main.t', 0, {head}) ORDER BY rowid"),
     )
     .await?;
     r.sort_by_key(|x| x.1);
@@ -167,10 +175,13 @@ async fn delete_reports_original_rowid() -> DataFusionResult<()> {
         ],
     )?;
     let ctx = ctx_for(path.to_str().unwrap()).await?;
+    let head = head_snapshot(path.to_str().unwrap())?;
 
     // The projected query must return exactly the requested columns, in order.
     let batches = ctx
-        .sql("SELECT id, rowid, change_type FROM ducklake_table_deletions('main.t', 0, 1000)")
+        .sql(&format!(
+            "SELECT id, rowid, change_type FROM ducklake_table_deletions('main.t', 0, {head})"
+        ))
         .await?
         .collect()
         .await?;
@@ -184,7 +195,9 @@ async fn delete_reports_original_rowid() -> DataFusionResult<()> {
 
     let r = rows(
         &ctx,
-        "SELECT id, rowid, change_type FROM ducklake_table_deletions('main.t', 0, 1000)",
+        &format!(
+            "SELECT id, rowid, change_type FROM ducklake_table_deletions('main.t', 0, {head})"
+        ),
     )
     .await?;
     assert_eq!(r, vec![(30, 2, "delete".into())]);
@@ -206,8 +219,11 @@ async fn update_preimage_and_postimage_share_rowid() -> DataFusionResult<()> {
         ],
     )?;
     let ctx = ctx_for(path.to_str().unwrap()).await?;
+    let head = head_snapshot(path.to_str().unwrap())?;
     let batches = ctx
-        .sql("SELECT id, rowid, change_type, name FROM ducklake_table_changes('main.t', 0, 1000)")
+        .sql(&format!(
+            "SELECT id, rowid, change_type, name FROM ducklake_table_changes('main.t', 0, {head})"
+        ))
         .await?
         .collect()
         .await?;
@@ -253,9 +269,10 @@ async fn delete_after_update_reports_embedded_rowid() -> DataFusionResult<()> {
         ],
     )?;
     let ctx = ctx_for(path.to_str().unwrap()).await?;
+    let head = head_snapshot(path.to_str().unwrap())?;
     let r = rows(
         &ctx,
-        "SELECT * FROM ducklake_table_deletions('main.t', 0, 1000)",
+        &format!("SELECT * FROM ducklake_table_deletions('main.t', 0, {head})"),
     )
     .await?;
     // Every delete event for id=20 carries its stable rowid 1: the row was
@@ -290,8 +307,11 @@ async fn deletions_without_rowid_projection_omits_rowid() -> DataFusionResult<()
         ],
     )?;
     let ctx = ctx_for(path.to_str().unwrap()).await?;
+    let head = head_snapshot(path.to_str().unwrap())?;
     let batches = ctx
-        .sql("SELECT id, change_type FROM ducklake_table_deletions('main.t', 0, 1000)")
+        .sql(&format!(
+            "SELECT id, change_type FROM ducklake_table_deletions('main.t', 0, {head})"
+        ))
         .await?
         .collect()
         .await?;
@@ -323,8 +343,11 @@ async fn changes_without_rowid_projection_still_correlates() -> DataFusionResult
         ],
     )?;
     let ctx = ctx_for(path.to_str().unwrap()).await?;
+    let head = head_snapshot(path.to_str().unwrap())?;
     let batches = ctx
-        .sql("SELECT id, change_type FROM ducklake_table_changes('main.t', 0, 1000)")
+        .sql(&format!(
+            "SELECT id, change_type FROM ducklake_table_changes('main.t', 0, {head})"
+        ))
         .await?
         .collect()
         .await?;
@@ -369,10 +392,13 @@ async fn changes_with_rowid_plain_inserts_and_pure_delete() -> DataFusionResult<
         ],
     )?;
     let ctx = ctx_for(path.to_str().unwrap()).await?;
+    let head = head_snapshot(path.to_str().unwrap())?;
     let mut r = rows(
         &ctx,
-        "SELECT id, rowid, change_type FROM ducklake_table_changes('main.t', 0, 1000) \
-         ORDER BY rowid, change_type",
+        &format!(
+            "SELECT id, rowid, change_type FROM ducklake_table_changes('main.t', 0, {head}) \
+         ORDER BY rowid, change_type"
+        ),
     )
     .await?;
     r.sort();
@@ -414,13 +440,14 @@ async fn pure_delete_without_row_id_start_non_rowid_projection() -> DataFusionRe
             .map_err(box_err)?;
     }
     let ctx = ctx_for(path.to_str().unwrap()).await?;
+    let head = head_snapshot(path.to_str().unwrap())?;
 
     // Without rowid: the delete surfaces, no synthesis needed.
     let batches = ctx
-        .sql(
-            "SELECT id, change_type FROM ducklake_table_changes('main.t', 0, 1000) \
-             WHERE change_type = 'delete'",
-        )
+        .sql(&format!(
+            "SELECT id, change_type FROM ducklake_table_changes('main.t', 0, {head}) \
+             WHERE change_type = 'delete'"
+        ))
         .await?
         .collect()
         .await?;
@@ -430,7 +457,9 @@ async fn pure_delete_without_row_id_start_non_rowid_projection() -> DataFusionRe
     // With rowid projected: synthesis is required and must fail loudly rather
     // than emitting wrong ids.
     let err = ctx
-        .sql("SELECT rowid, change_type FROM ducklake_table_changes('main.t', 0, 1000)")
+        .sql(&format!(
+            "SELECT rowid, change_type FROM ducklake_table_changes('main.t', 0, {head})"
+        ))
         .await?
         .collect()
         .await;

@@ -645,10 +645,12 @@ async fn catalog_predating_tags_migrates_and_takes_comments_and_drops() {
             .unwrap();
     }
     // A release predating tags recorded no layout version.
-    sqlx::query("DELETE FROM ducklake_metadata WHERE key = 'datafusion_ducklake_version'")
-        .execute(&sqlite)
-        .await
-        .unwrap();
+    sqlx::query(
+        "DELETE FROM ducklake_metadata WHERE key IN ('datafusion_ducklake_version', 'version')",
+    )
+    .execute(&sqlite)
+    .await
+    .unwrap();
 
     SqliteMetadataWriter::migrate(&conn_str).await.unwrap();
     let writer = SqliteMetadataWriter::new(&conn_str).await.unwrap();

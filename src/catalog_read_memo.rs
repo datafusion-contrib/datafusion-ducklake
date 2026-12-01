@@ -1250,6 +1250,10 @@ impl MetadataProvider for MemoizedMetadataProvider {
         self.inner.snapshot_ids_are_consecutive()
     }
 
+    fn newest_snapshot_id(&self) -> Result<i64> {
+        self.reader()?.newest_snapshot_id()
+    }
+
     fn table_first_snapshot(&self, table_id: i64) -> Result<Option<i64>> {
         self.reader()?.table_first_snapshot(table_id)
     }

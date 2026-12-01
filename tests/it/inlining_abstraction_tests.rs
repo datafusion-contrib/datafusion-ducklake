@@ -90,15 +90,35 @@ fn scratch() -> (tempfile::TempDir, PathBuf) {
     (dir, data)
 }
 
+/// Makes a new catalog a DuckLake 1.0 one, which records no `version`.
+/// `{key}` is the backend's spelling of the `key` column.
+const FORGET_DUCKLAKE_VERSION: &str = "DELETE FROM ducklake_metadata WHERE {key} = 'version'";
+
 #[cfg(feature = "write-sqlite")]
 pub(crate) fn sqlite() -> MakeLake {
-    Arc::new(|limit| {
+    sqlite_in(false)
+}
+
+/// [`sqlite`], with DuckLake 1.0 catalogs when `ducklake_1_0`.
+#[cfg(feature = "write-sqlite")]
+fn sqlite_in(ducklake_1_0: bool) -> MakeLake {
+    Arc::new(move |limit| {
         Box::pin(async move {
             let (dir, data) = scratch();
             let conn = format!("sqlite:{}?mode=rwc", dir.path().join("lake.db").display());
             let mut writer = datafusion_ducklake::SqliteMetadataWriter::new_with_init(&conn)
                 .await
                 .unwrap();
+            if ducklake_1_0 {
+                let pool = sqlx::SqlitePool::connect(&conn).await.unwrap();
+                sqlx::query(sqlx::AssertSqlSafe(
+                    FORGET_DUCKLAKE_VERSION.replace("{key}", "key"),
+                ))
+                .execute(&pool)
+                .await
+                .unwrap();
+                pool.close().await;
+            }
             if let Some(limit) = limit {
                 writer = writer.with_data_inlining_row_limit(limit);
             }
@@ -119,13 +139,29 @@ pub(crate) fn sqlite() -> MakeLake {
 
 #[cfg(feature = "write-duckdb")]
 pub(crate) fn duckdb() -> MakeLake {
-    Arc::new(|limit| {
+    duckdb_in(false)
+}
+
+/// [`duckdb`], with DuckLake 1.0 catalogs when `ducklake_1_0`.
+#[cfg(feature = "write-duckdb")]
+fn duckdb_in(ducklake_1_0: bool) -> MakeLake {
+    Arc::new(move |limit| {
         Box::pin(async move {
             let (dir, data) = scratch();
             let path = dir.path().join("lake.ducklake");
             let mut writer =
                 datafusion_ducklake::DuckdbMetadataWriter::new_with_init(path.to_str().unwrap())
                     .unwrap();
+            if ducklake_1_0 {
+                // One process opens a DuckDB file once at a time.
+                drop(writer);
+                duckdb::Connection::open(&path)
+                    .unwrap()
+                    .execute_batch(&FORGET_DUCKLAKE_VERSION.replace("{key}", "key"))
+                    .unwrap();
+                writer =
+                    datafusion_ducklake::DuckdbMetadataWriter::new(path.to_str().unwrap()).unwrap();
+            }
             if let Some(limit) = limit {
                 writer = writer.with_data_inlining_row_limit(limit);
             }
@@ -196,13 +232,25 @@ pub(crate) fn multicatalog(pool: sqlx::PgPool) -> MakeLake {
 /// A fresh database on the MySQL server at `port` per call.
 #[cfg(feature = "write-mysql")]
 pub(crate) fn mysql(port: u16) -> MakeLake {
+    mysql_in(port, false)
+}
+
+/// [`mysql`], with DuckLake 1.0 catalogs when `ducklake_1_0`, in databases
+/// named apart from the other format's.
+#[cfg(feature = "write-mysql")]
+fn mysql_in(port: u16, ducklake_1_0: bool) -> MakeLake {
     let counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     Arc::new(move |limit| {
         let counter = Arc::clone(&counter);
         Box::pin(async move {
             let (dir, data) = scratch();
             let database = format!(
-                "lake{}",
+                "{}{}",
+                if ducklake_1_0 {
+                    "lake_1_0_"
+                } else {
+                    "lake"
+                },
                 counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
             );
             let admin = sqlx::MySqlPool::connect(&format!("mysql://root@127.0.0.1:{port}/test"))
@@ -217,6 +265,16 @@ pub(crate) fn mysql(port: u16) -> MakeLake {
             let mut writer = datafusion_ducklake::MySqlMetadataWriter::new_with_init(&conn)
                 .await
                 .unwrap();
+            if ducklake_1_0 {
+                let pool = sqlx::MySqlPool::connect(&conn).await.unwrap();
+                sqlx::query(sqlx::AssertSqlSafe(
+                    FORGET_DUCKLAKE_VERSION.replace("{key}", "`key`"),
+                ))
+                .execute(&pool)
+                .await
+                .unwrap();
+                pool.close().await;
+            }
             if let Some(limit) = limit {
                 writer = writer.with_data_inlining_row_limit(limit);
             }
@@ -239,13 +297,25 @@ pub(crate) fn mysql(port: u16) -> MakeLake {
 /// standard single-catalog layout.
 #[cfg(feature = "write-postgres")]
 pub(crate) fn postgres_single(port: u16) -> MakeLake {
+    postgres_single_in(port, false)
+}
+
+/// [`postgres_single`], with DuckLake 1.0 catalogs when `ducklake_1_0`, in
+/// databases named apart from the other format's.
+#[cfg(feature = "write-postgres")]
+fn postgres_single_in(port: u16, ducklake_1_0: bool) -> MakeLake {
     let counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     Arc::new(move |limit| {
         let counter = Arc::clone(&counter);
         Box::pin(async move {
             let (dir, data) = scratch();
             let database = format!(
-                "lake{}",
+                "{}{}",
+                if ducklake_1_0 {
+                    "lake_1_0_"
+                } else {
+                    "lake"
+                },
                 counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
             );
             let admin = sqlx::PgPool::connect(&format!(
@@ -263,6 +333,16 @@ pub(crate) fn postgres_single(port: u16) -> MakeLake {
                 datafusion_ducklake::PostgresSingleCatalogMetadataWriter::new_with_init(&conn)
                     .await
                     .unwrap();
+            if ducklake_1_0 {
+                let pool = sqlx::PgPool::connect(&conn).await.unwrap();
+                sqlx::query(sqlx::AssertSqlSafe(
+                    FORGET_DUCKLAKE_VERSION.replace("{key}", "key"),
+                ))
+                .execute(&pool)
+                .await
+                .unwrap();
+                pool.close().await;
+            }
             if let Some(limit) = limit {
                 writer = writer.with_data_inlining_row_limit(limit);
             }
@@ -282,6 +362,44 @@ pub(crate) fn postgres_single(port: u16) -> MakeLake {
 }
 
 impl Lake {
+    /// The catalog's name for the inlined system column DuckLake 1.0 calls
+    /// `bare`, which is reserved while inlining is on: `_ducklake_`-prefixed
+    /// where the catalog records a DuckLake `version`, as a 1.1 catalog does.
+    pub(crate) fn reserved(&self, bare: &str) -> String {
+        if self.reserves_ducklake_prefix() {
+            format!("_ducklake_{bare}")
+        } else {
+            bare.to_string()
+        }
+    }
+
+    /// Whether the catalog reserves every column name starting with
+    /// `_ducklake_`, with inlining enabled or not, as a DuckLake 1.1 catalog
+    /// does: it records a DuckLake `version`. A catalog that records none
+    /// reserves the inlined system column names, and only while inlining is
+    /// enabled.
+    fn reserves_ducklake_prefix(&self) -> bool {
+        let settings = self.provider.get_metadata_settings(None, None).unwrap();
+        settings.contains_key("version")
+    }
+
+    /// Official's refusal of a new column called `name`, which
+    /// [`Self::reserved`] named, in this catalog's format.
+    fn reserved_refusal(&self, name: &str) -> String {
+        if self.reserves_ducklake_prefix() {
+            format!(
+                "Column name \"{name}\" is reserved by DuckLake for internal use: column names \
+                 starting with \"_ducklake_\" are not allowed."
+            )
+        } else {
+            format!(
+                "Column name \"{name}\" is reserved by DuckLake for internal use when data \
+                 inlining is enabled. If you must use this column name, disable inlining by \
+                 calling ducklake_set_option('data_inlining_row_limit', 0)."
+            )
+        }
+    }
+
     pub(crate) fn catalog(&self) -> DuckLakeCatalog {
         DuckLakeCatalog::with_writer(Arc::clone(&self.provider), Arc::clone(&self.writer)).unwrap()
     }
@@ -563,28 +681,51 @@ pub(crate) async fn create(lake: &Lake, table: &str) {
 /// gets no inlined data table for it, and writes Parquet on every path. Guards
 /// against direct `MetadataWriter` calls falling back to the default `10`
 /// (refusing the column) when the caller configured `0`.
+///
+/// A DuckLake 1.1 catalog refuses that column at a limit of `0` too, as
+/// official does, so there the limit shows in the limit a table resolves and
+/// in the Parquet writes.
 pub(crate) async fn writer_limit_reaches_every_path(make: MakeLake) {
     let lake = make(Some(0)).await;
+    let name = lake.reserved("row_id");
     let reserved = RecordBatch::try_new(
         Arc::new(Schema::new(vec![
-            Field::new("row_id", DataType::Int64, true),
+            Field::new(&name, DataType::Int64, true),
             Field::new("v", DataType::Utf8, true),
         ])),
         vec![Arc::new(Int64Array::from(vec![1, 2])), Arc::new(StringArray::from(vec!["a", "b"]))],
     )
     .unwrap();
-    assert_eq!(
-        lake.append("reserved", &reserved).await,
-        1,
-        "a writer limit of 0 writes Parquet"
-    );
+    if lake.reserves_ducklake_prefix() {
+        let error = lake
+            .table_writer()
+            .append_table("main", "reserved", std::slice::from_ref(&reserved))
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains(&lake.reserved_refusal(&name)),
+            "unexpected error: {error}"
+        );
+    } else {
+        assert_eq!(
+            lake.append("reserved", &reserved).await,
+            1,
+            "a writer limit of 0 writes Parquet"
+        );
+        assert_eq!(
+            lake.writer
+                .table_data_inlining_row_limit("main", "reserved")
+                .unwrap(),
+            0
+        );
+    }
+    create(&lake, "t").await;
     assert_eq!(
         lake.writer
-            .table_data_inlining_row_limit("main", "reserved")
+            .table_data_inlining_row_limit("main", "t")
             .unwrap(),
         0
     );
-    create(&lake, "t").await;
     lake.sql("INSERT INTO lake.main.t VALUES (1, 'a'), (2, 'b')")
         .await
         .unwrap();
@@ -610,7 +751,7 @@ pub(crate) async fn writer_limit_reaches_every_path(make: MakeLake) {
         .await
         .unwrap_err();
     assert!(
-        error.to_string().contains("reserved by DuckLake"),
+        error.to_string().contains(&lake.reserved_refusal(&name)),
         "unexpected error: {error}"
     );
 }
@@ -726,36 +867,37 @@ pub(crate) async fn settings_store_as_official(make: MakeLake) {
         ("sort_on_insert", "maybe", None),
         ("auto_compact", "0", Some("false")),
         ("auto_compact", "yes", Some("true")),
-        // Official reads `hive_file_pattern` as `GetValue<bool>()` of the
-        // `VARCHAR`, which casts through `INT8`: any non-zero integer is on,
-        // and `'true'` fails ("Could not convert string 'true' to INT8").
-        ("hive_file_pattern", "FALSE", None),
-        ("hive_file_pattern", "true", None),
-        ("hive_file_pattern", "2", Some("true")),
+        // `hive_file_pattern` is cast to `BOOLEAN` like the options above.
+        ("hive_file_pattern", "FALSE", Some("false")),
+        ("hive_file_pattern", "true", Some("true")),
         ("hive_file_pattern", "0", Some("false")),
-        ("hive_file_pattern", "0.4", Some("false")),
-        ("hive_file_pattern", "-0.5", Some("true")),
-        ("hive_file_pattern", "0x10", Some("true")),
-        ("hive_file_pattern", " 0x10 ", None),
+        ("hive_file_pattern", "2", None),
+        ("hive_file_pattern", "0.4", None),
         ("hive_file_pattern", "128", None),
-        ("hive_file_pattern", "127.5", None),
         ("rewrite_delete_threshold", "0.5", Some("0.500000")),
         ("rewrite_delete_threshold", "0.1234567", Some("0.123457")),
         ("rewrite_delete_threshold", " 0.25 ", Some("0.250000")),
         ("rewrite_delete_threshold", "1", Some("1.000000")),
         ("rewrite_delete_threshold", "1.5", None),
         ("rewrite_delete_threshold", "abc", None),
+        ("rewrite_delete_threshold", "nan", None),
         ("parquet_compression", "ZSTD", Some("zstd")),
         ("parquet_compression", "lzo", None),
         ("parquet_version", "2", Some("V2")),
         ("parquet_version", "V2", None),
         ("parquet_version", "3", None),
         ("parquet_compression_level", "3.6", Some("4")),
-        ("parquet_compression_level", "-1", None),
+        ("parquet_compression_level", "-5", Some("-5")),
+        ("parquet_compression_level", "-0.5", Some("-1")),
+        ("parquet_compression_level", "22", Some("22")),
+        ("parquet_compression_level", "23", None),
+        ("parquet_compression_level", "-131073", None),
         ("parquet_row_group_size", "1e3", Some("1000")),
         ("parquet_row_group_size", "0", None),
         ("parquet_row_group_size_bytes", "1.5MB", Some("1500000")),
         ("parquet_row_group_size_bytes", "0 kb", None),
+        ("parquet_row_group_size_bytes", "-1", None),
+        ("parquet_row_group_size_bytes", "none", None),
         ("target_file_size", "2 GiB", Some("2147483648")),
         ("target_file_size", "1000", None),
         ("data_inlining_row_limit", "1.5", Some("2")),
@@ -800,9 +942,9 @@ pub(crate) async fn settings_store_as_official(make: MakeLake) {
             }
         }
     }
-    // `require_commit_message` casts through `INT8` too, and a key official
+    // `require_commit_message` is cast to `BOOLEAN` too, and a key official
     // does not know is refused ("Unsupported option foo_bar").
-    for (value, stored) in [("yes", None), ("2", Some("true")), ("0", Some("false"))] {
+    for (value, stored) in [("yes", Some("true")), ("2", None), ("0", Some("false"))] {
         let result = lake
             .writer
             .set_global_setting("require_commit_message", value);
@@ -832,11 +974,26 @@ pub(crate) async fn settings_store_as_official(make: MakeLake) {
         ("expire_older_than", "2 days ago", true),
         ("expire_older_than", "", true),
         ("delete_older_than", "garbage", false),
+        ("delete_older_than", "3000 years", false),
     ] {
         assert_eq!(
             lake.writer.set_global_setting(key, value).is_ok(),
             ok,
             "{key} = {value:?}"
+        );
+    }
+    // ...and catalog-wide only ("The 'expire_older_than' option can only be
+    // set globally, not for a specific schema or table").
+    for key in ["expire_older_than", "delete_older_than"] {
+        assert!(
+            lake.writer
+                .set_table_setting(table_id, key, "1 day")
+                .is_err()
+        );
+        assert!(
+            lake.writer
+                .set_schema_setting(schema_id, key, "1 day")
+                .is_err()
         );
     }
 }
@@ -893,6 +1050,9 @@ pub(crate) async fn sort_key_columns_cannot_be_dropped(make: MakeLake) {
 /// opted out with a table-scoped `0`, and the schema's inlining re-enabled, as
 /// official allows; enabling inlining over it without the table's `0` is
 /// refused.
+///
+/// A DuckLake 1.1 catalog refuses the table under the schema's `0` too, as
+/// official does, and nothing then stands in the way of the schema's inlining.
 pub(crate) async fn reserved_names_under_scoped_limits(make: MakeLake) {
     let lake = make(None).await;
     create(&lake, "t").await;
@@ -900,31 +1060,50 @@ pub(crate) async fn reserved_names_under_scoped_limits(make: MakeLake) {
     lake.writer
         .set_schema_setting(schema_id, "data_inlining_row_limit", "0")
         .unwrap();
-    create_with(
+    let name = lake.reserved("row_id");
+    let created = create_with(
         &lake,
         "r",
-        &[("row_id", DataType::Int64), ("v", DataType::Utf8)],
-    )
-    .unwrap();
-    let refused = lake
-        .writer
-        .set_schema_setting(schema_id, "data_inlining_row_limit", "5");
-    assert!(
-        refused
-            .as_ref()
-            .is_err_and(|e| e.to_string().contains("Cannot enable data inlining")),
-        "{refused:?}"
+        &[(&name, DataType::Int64), ("v", DataType::Utf8)],
     );
-    lake.writer
-        .set_table_setting(lake.table_id("r"), "data_inlining_row_limit", "0")
-        .unwrap();
-    lake.writer
-        .set_schema_setting(schema_id, "data_inlining_row_limit", "5")
-        .unwrap();
-    lake.sql("INSERT INTO lake.main.r VALUES (1, 'a')")
-        .await
-        .unwrap();
-    assert_eq!(lake.data_files("r"), 1, "the table's 0 keeps it in Parquet");
+    if lake.reserves_ducklake_prefix() {
+        let error = created.unwrap_err();
+        assert!(
+            error.contains(&lake.reserved_refusal(&name)),
+            "unexpected error: {error}"
+        );
+        assert!(
+            lake.provider
+                .get_table_by_name(schema_id, "r", lake.head())
+                .unwrap()
+                .is_none(),
+            "a refused table is not created"
+        );
+        lake.writer
+            .set_schema_setting(schema_id, "data_inlining_row_limit", "5")
+            .unwrap();
+    } else {
+        created.unwrap();
+        let refused = lake
+            .writer
+            .set_schema_setting(schema_id, "data_inlining_row_limit", "5");
+        assert!(
+            refused
+                .as_ref()
+                .is_err_and(|e| e.to_string().contains("Cannot enable data inlining")),
+            "{refused:?}"
+        );
+        lake.writer
+            .set_table_setting(lake.table_id("r"), "data_inlining_row_limit", "0")
+            .unwrap();
+        lake.writer
+            .set_schema_setting(schema_id, "data_inlining_row_limit", "5")
+            .unwrap();
+        lake.sql("INSERT INTO lake.main.r VALUES (1, 'a')")
+            .await
+            .unwrap();
+        assert_eq!(lake.data_files("r"), 1, "the table's 0 keeps it in Parquet");
+    }
     if lake.inlines {
         lake.sql("INSERT INTO lake.main.t VALUES (1, 'a')")
             .await
@@ -2263,12 +2442,13 @@ pub(crate) async fn maintenance_flushes_inlined_data(make: MakeLake) {
     assert_eq!(lake.inlined_rows("t"), 0);
     assert_eq!(lake.rows("t").await, rows, "a flush changes no row");
 
-    // Inlined deletions count towards a rewrite.
+    // Inlined deletions count towards a rewrite. One row stays: a file
+    // without a delete file whose every row is deleted is dropped instead.
     lake.append_parquet("t", &batch(50..=53, "p")).await;
-    lake.sql("DELETE FROM lake.main.t WHERE id >= 50")
+    lake.sql("DELETE FROM lake.main.t WHERE id >= 51")
         .await
         .unwrap();
-    assert_eq!(lake.inlined_deletes("t"), 4);
+    assert_eq!(lake.inlined_deletes("t"), 3);
     let rows = lake.rows("t").await;
     let (ctx, table) = lake.table("t").await;
     let result = table
@@ -2743,7 +2923,8 @@ async fn age_trigger_skips_flushed_deletions() {
     let url = format!("sqlite:{}", lake._dir.path().join("lake.db").display());
     let pool = sqlx::SqlitePool::connect(&url).await.unwrap();
     sqlx::query(
-        "UPDATE ducklake_snapshot SET snapshot_time = datetime('now', '-2 hours')
+        "UPDATE ducklake_snapshot
+         SET snapshot_time = strftime('%Y-%m-%d %H:%M:%f', 'now', '-2 hours') || '+00'
          WHERE snapshot_id = ?",
     )
     .bind(deleted)
@@ -2771,7 +2952,8 @@ async fn age_snapshot(lake: &Lake, snapshot: i64) {
     let url = format!("sqlite:{}", lake._dir.path().join("lake.db").display());
     let pool = sqlx::SqlitePool::connect(&url).await.unwrap();
     sqlx::query(
-        "UPDATE ducklake_snapshot SET snapshot_time = datetime('now', '-2 hours')
+        "UPDATE ducklake_snapshot
+         SET snapshot_time = strftime('%Y-%m-%d %H:%M:%f', 'now', '-2 hours') || '+00'
          WHERE snapshot_id = ?",
     )
     .bind(snapshot)
@@ -2973,10 +3155,10 @@ pub(crate) async fn legacy_true_settings_are_canonicalized(
          ('auto_compact', 'TRUE', NULL, NULL)"
     ))
     .await;
-    // Those releases recorded no layout version.
+    // Those releases recorded no layout version and no DuckLake `version`.
     exec(format!(
         "DELETE FROM ducklake_metadata WHERE {key} IN \
-         ('datafusion_ducklake_version', 'datafusion_ducklake_multicatalog_version')"
+         ('datafusion_ducklake_version', 'datafusion_ducklake_multicatalog_version', 'version')"
     ))
     .await;
     reinit().await;
@@ -3153,6 +3335,35 @@ per_backend!(
     maintenance_flushes_inlined_data,
 );
 
+/// The reserved-name scenarios in a DuckLake 1.0 catalog, which reserves an
+/// inlined system column's name only while inlining is enabled. The catalogs
+/// of [`per_backend`] are in the format a new catalog is created in.
+mod ducklake_1_0 {
+    #[cfg(feature = "write-sqlite")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn writer_limit_reaches_every_path_sqlite() {
+        super::writer_limit_reaches_every_path(super::sqlite_in(true)).await;
+    }
+
+    #[cfg(feature = "write-sqlite")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn reserved_names_under_scoped_limits_sqlite() {
+        super::reserved_names_under_scoped_limits(super::sqlite_in(true)).await;
+    }
+
+    #[cfg(feature = "write-duckdb")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn writer_limit_reaches_every_path_duckdb() {
+        super::writer_limit_reaches_every_path(super::duckdb_in(true)).await;
+    }
+
+    #[cfg(feature = "write-duckdb")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn reserved_names_under_scoped_limits_duckdb() {
+        super::reserved_names_under_scoped_limits(super::duckdb_in(true)).await;
+    }
+}
+
 #[cfg(feature = "write-mysql")]
 #[cfg_attr(all(feature = "skip-tests-with-docker", target_os = "macos"), ignore)]
 #[tokio::test(flavor = "multi_thread")]
@@ -3164,6 +3375,9 @@ async fn mysql_scenarios() {
         .unwrap();
     let port = container.get_host_port_ipv4(3306).await.unwrap();
     all_scenarios(mysql(port)).await;
+    let ducklake_1_0 = mysql_in(port, true);
+    Box::pin(writer_limit_reaches_every_path(Arc::clone(&ducklake_1_0))).await;
+    Box::pin(reserved_names_under_scoped_limits(ducklake_1_0)).await;
     let admin = sqlx::MySqlPool::connect(&format!("mysql://root@127.0.0.1:{port}/test"))
         .await
         .unwrap();
@@ -3319,6 +3533,9 @@ async fn postgres_single_catalog_scenarios() {
     Box::pin(null_typed_column_refused_for_not_null(Arc::clone(&make))).await;
     Box::pin(sort_key_columns_cannot_be_dropped(Arc::clone(&make))).await;
     Box::pin(change_detection_sees_inlined_changes(make)).await;
+    let ducklake_1_0 = postgres_single_in(port, true);
+    Box::pin(writer_limit_reaches_every_path(Arc::clone(&ducklake_1_0))).await;
+    Box::pin(reserved_names_under_scoped_limits(ducklake_1_0)).await;
 }
 
 /// A writer configured with `0` creates no inlined data table on any direct

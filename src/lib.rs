@@ -175,6 +175,13 @@ pub type Result<T> = std::result::Result<T, DuckLakeError>;
 // Re-export main types for convenience
 pub use catalog::DuckLakeCatalog;
 pub use catalog_read_memo::{CatalogReadMemo, MemoizedMetadataProvider};
+#[cfg(any(
+    feature = "metadata-sqlite",
+    feature = "metadata-duckdb",
+    feature = "metadata-mysql",
+    feature = "metadata-postgres"
+))]
+pub use catalog_version::DuckLakeFormat;
 pub use delete_memo::DuckLakeReadOptions;
 pub use error::{DuckLakeError, TypeChangeOperation, TypeChangeWriteMode};
 pub use metadata_provider::{

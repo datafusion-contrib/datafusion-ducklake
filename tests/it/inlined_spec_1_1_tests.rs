@@ -2,9 +2,19 @@
 //!
 //! DuckLake 1.1 names the system columns of `ducklake_inlined_data_*` tables
 //! `_ducklake_row_id`, `_ducklake_begin_snapshot` and `_ducklake_end_snapshot`.
-//! Each test writes inlined rows with this crate (which creates the 1.0 layout),
-//! then renames the columns exactly as DuckDB's `v1.1-dev1` migration does, and
-//! checks that reads, deletes, appends and flushes see the same values.
+//! DuckLake 1.0, a catalog that records no `version`, names them `row_id`,
+//! `begin_snapshot` and `end_snapshot`. A writer creates an inlined table in
+//! the layout of its catalog's version, and a table is read in its own.
+//!
+//! Each test sets the catalog's version before it writes, so it runs the same
+//! whatever format the backend creates a catalog in. A PostgreSQL
+//! multicatalog store is always 1.1; its tests remove the `version` row to
+//! reach the 1.0 names, because that layout's writer is the PostgreSQL one
+//! that deletes and updates inlined rows, and its shared code reads a 1.0
+//! single catalog's tables. The tests cover a 1.0 table, a 1.0 table renamed
+//! exactly as DuckDB's `v1.1-dev1` migration does, a table created in a 1.1
+//! catalog, and a catalog holding tables of both layouts, and check that
+//! reads, deletes, appends and flushes see the same values.
 
 #![cfg(feature = "write")]
 
@@ -25,6 +35,7 @@ use tempfile::TempDir;
 
 const PREFIXED: [&str; 3] =
     ["_ducklake_row_id", "_ducklake_begin_snapshot", "_ducklake_end_snapshot"];
+const BARE: [&str; 3] = ["row_id", "begin_snapshot", "end_snapshot"];
 
 /// A metadata backend under test.
 trait Backend {
@@ -42,14 +53,20 @@ trait Backend {
     }
 }
 
-/// Record `version` as the catalog's DuckLake version.
-async fn set_catalog_version(backend: &impl Backend, version: &str) {
+/// Make the catalog a DuckLake 1.0 catalog, which records no version.
+async fn clear_catalog_version(backend: &impl Backend) {
     let key = backend.key_column();
     backend
         .execute(&format!(
             "DELETE FROM ducklake_metadata WHERE {key} = 'version'"
         ))
         .await;
+}
+
+/// Record `version` as the catalog's DuckLake version.
+async fn set_catalog_version(backend: &impl Backend, version: &str) {
+    let key = backend.key_column();
+    clear_catalog_version(backend).await;
     backend
         .execute(&format!(
             "INSERT INTO ducklake_metadata ({key}, value, scope, scope_id) \
@@ -69,16 +86,13 @@ async fn migrate_to_spec_1_1(backend: &impl Backend) {
         .query_strings("SELECT table_name FROM ducklake_inlined_data_tables")
         .await
     {
-        for (old, new) in ["row_id", "begin_snapshot", "end_snapshot"]
-            .into_iter()
-            .zip(PREFIXED)
-        {
+        for (old, new) in BARE.into_iter().zip(PREFIXED) {
             backend
                 .execute(&format!("ALTER TABLE {table} RENAME COLUMN {old} TO {new}"))
                 .await;
         }
     }
-    set_catalog_version(backend, "1.1-dev1").await;
+    set_catalog_version(backend, "1.1").await;
 }
 
 fn object_store() -> Arc<dyn object_store::ObjectStore> {
@@ -163,7 +177,7 @@ const ALL: &str = "SELECT id, note FROM lake.main.t ORDER BY id";
 /// Check reads of `main.t`, whose inlined rows are `(1, 'a')`, `(3, 'c')` and
 /// `(4, NULL)` with row ids 0, 2 and 3, and `(2, 'b')` ended after `inserted`.
 /// Returns the table id and columns at the current snapshot.
-async fn assert_spec_1_1_reads(
+async fn assert_inlined_reads(
     ctx: &SessionContext,
     provider: &Arc<dyn MetadataProvider>,
     inserted: i64,
@@ -227,20 +241,35 @@ async fn assert_spec_1_1_reads(
     (table_id, columns)
 }
 
-/// Assert every registered inlined data table has the 1.1 system columns.
-async fn assert_spec_1_1_layout(backend: &impl Backend) {
+/// Assert every registered inlined data table starts with the `system` columns.
+async fn assert_inlined_layout(backend: &impl Backend, system: [&str; 3]) {
     let tables = backend
         .query_strings("SELECT table_name FROM ducklake_inlined_data_tables")
         .await;
     assert!(!tables.is_empty());
     for table in tables {
-        assert_eq!(backend.columns(&table).await[..3], PREFIXED);
+        assert_eq!(backend.columns(&table).await[..3], system, "{table}");
     }
 }
 
-/// Read, delete, append and flush inlined rows of a catalog migrated to the 1.1 layout.
-async fn spec_1_1_inlined_round_trip(backend: &impl Backend) {
-    // Inlined rows in the 1.0 layout; `id = 2` is ended by a delete.
+/// How a catalog comes to hold inlined tables in the 1.1 layout.
+#[derive(Clone, Copy)]
+enum Origin {
+    /// A 1.0 catalog whose inlined tables are created bare and then renamed.
+    Migrated,
+    /// A 1.1 catalog, whose inlined tables are created prefixed.
+    Created,
+}
+
+/// Read and delete the inlined rows of a 1.0 or a 1.1 catalog as created, then
+/// read, delete, append and flush them in the 1.1 layout, which a 1.0 catalog
+/// is migrated to.
+async fn spec_1_1_inlined_round_trip(backend: &impl Backend, origin: Origin) {
+    match origin {
+        Origin::Migrated => clear_catalog_version(backend).await,
+        Origin::Created => set_catalog_version(backend, "1.1").await,
+    }
+    // Inlined rows in the catalog's layout; `id = 2` is ended by a delete.
     let inserted = {
         let (provider, writer) = backend.open().await;
         let inserted = inlining_writer(writer.clone())
@@ -252,20 +281,28 @@ async fn spec_1_1_inlined_round_trip(backend: &impl Backend) {
             .await
             .unwrap();
         assert_eq!(inserted.files_written, 0, "the rows must be inlined");
-        let ctx = context(DuckLakeCatalog::with_writer(provider, writer).unwrap());
+        let ctx = context(DuckLakeCatalog::with_writer(provider.clone(), writer).unwrap());
         assert_eq!(
             sql(&ctx, "DELETE FROM lake.main.t WHERE id = 2").await,
             vec!["1"]
         );
+        assert_inlined_reads(&ctx, &provider, inserted.snapshot_id).await;
         inserted.snapshot_id
     };
 
-    migrate_to_spec_1_1(backend).await;
+    match origin {
+        Origin::Migrated => {
+            assert_inlined_layout(backend, BARE).await;
+            migrate_to_spec_1_1(backend).await;
+        },
+        Origin::Created => {},
+    }
+    assert_inlined_layout(backend, PREFIXED).await;
 
     {
         let (provider, writer) = backend.open().await;
         let ctx = context(DuckLakeCatalog::with_writer(provider.clone(), writer.clone()).unwrap());
-        let (table_id, columns) = assert_spec_1_1_reads(&ctx, &provider, inserted).await;
+        let (table_id, columns) = assert_inlined_reads(&ctx, &provider, inserted).await;
         let pinned = context(DuckLakeCatalog::with_snapshot(provider.clone(), inserted).unwrap());
 
         // Writes go to the existing 1.1 table.
@@ -298,7 +335,7 @@ async fn spec_1_1_inlined_round_trip(backend: &impl Backend) {
         assert_eq!(sql(&pinned, ALL).await, vec!["1|a", "2|b", "3|c", "4|NULL"]);
     }
 
-    assert_spec_1_1_layout(backend).await;
+    assert_inlined_layout(backend, PREFIXED).await;
 }
 
 fn options() -> DuckLakeWriteOptions {
@@ -322,10 +359,12 @@ fn extended_batch(ids: &[i32], notes: &[&str], extra: &[i32]) -> RecordBatch {
     .unwrap()
 }
 
-/// One table whose inlined rows span both layouts: a 1.0 table left unrenamed in
-/// a `1.1-dev1` catalog, and the 1.1 tables this crate creates there, through
-/// both the direct and the staged commit paths.
+/// One table whose inlined rows span both layouts: a table created while the
+/// catalog was 1.0 and left unrenamed, and the 1.1 tables this crate creates
+/// once the catalog records 1.1, through both the direct and the staged commit
+/// paths.
 async fn spec_1_1_mixed_layouts(backend: &impl Backend) {
+    clear_catalog_version(backend).await;
     {
         let (_, writer) = backend.open().await;
         let written = inlining_writer(writer)
@@ -336,7 +375,8 @@ async fn spec_1_1_mixed_layouts(backend: &impl Backend) {
     }
     let legacy = inlined_table_names(backend).await;
     assert_eq!(legacy.len(), 1);
-    set_catalog_version(backend, "1.1-dev1").await;
+    assert_inlined_layout(backend, BARE).await;
+    set_catalog_version(backend, "1.1").await;
 
     {
         let (provider, writer) = backend.open().await;
@@ -408,10 +448,7 @@ async fn spec_1_1_mixed_layouts(backend: &impl Backend) {
         assert_eq!(sql(&ctx, all).await, vec!["2|b|NULL", "4|d|40"]);
 
         // The legacy table keeps its own layout beside the new ones.
-        assert_eq!(
-            backend.columns(&legacy[0]).await[..3].to_vec(),
-            ["row_id", "begin_snapshot", "end_snapshot"]
-        );
+        assert_eq!(backend.columns(&legacy[0]).await[..3].to_vec(), BARE);
         let current = provider.get_current_snapshot().unwrap();
         let (table_id, columns) = table_structure(provider.as_ref(), current);
         let inlined = provider
@@ -451,7 +488,7 @@ async fn spec_1_1_mixed_layouts(backend: &impl Backend) {
 /// In a 1.1 catalog data columns may use the bare system column names, and rows
 /// with them are inlined.
 async fn spec_1_1_bare_data_column_names(backend: &impl Backend) {
-    set_catalog_version(backend, "1.1-dev1").await;
+    set_catalog_version(backend, "1.1").await;
     let schema = Arc::new(Schema::new(vec![
         Field::new("id", DataType::Int32, false),
         Field::new("row_id", DataType::Int32, true),
@@ -548,9 +585,14 @@ async fn rejects_an_inlined_table_without_system_columns(backend: &impl Backend)
             .unwrap();
     }
     let table = inlined_table_names(backend).await.remove(0);
+    let row_id = backend.columns(&table).await.remove(0);
+    assert!(
+        [BARE[0], PREFIXED[0]].contains(&row_id.as_str()),
+        "{row_id}"
+    );
     backend
         .execute(&format!(
-            "ALTER TABLE {table} RENAME COLUMN row_id TO something_else"
+            "ALTER TABLE {table} RENAME COLUMN {row_id} TO something_else"
         ))
         .await;
     let (provider, writer) = backend.open().await;
@@ -634,7 +676,13 @@ mod sqlite {
     #[tokio::test(flavor = "multi_thread")]
     async fn sqlite_reads_and_writes_spec_1_1_inlined_tables() {
         let temp = TempDir::new().unwrap();
-        spec_1_1_inlined_round_trip(&Sqlite::new(&temp).await).await;
+        spec_1_1_inlined_round_trip(&Sqlite::new(&temp).await, Origin::Migrated).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn sqlite_reads_and_writes_inlined_tables_created_in_spec_1_1() {
+        let temp = TempDir::new().unwrap();
+        spec_1_1_inlined_round_trip(&Sqlite::new(&temp).await, Origin::Created).await;
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -720,7 +768,13 @@ mod duckdb_backend {
     #[tokio::test(flavor = "multi_thread")]
     async fn duckdb_reads_and_writes_spec_1_1_inlined_tables() {
         let temp = TempDir::new().unwrap();
-        spec_1_1_inlined_round_trip(&Duckdb::new(&temp)).await;
+        spec_1_1_inlined_round_trip(&Duckdb::new(&temp), Origin::Migrated).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn duckdb_reads_and_writes_inlined_tables_created_in_spec_1_1() {
+        let temp = TempDir::new().unwrap();
+        spec_1_1_inlined_round_trip(&Duckdb::new(&temp), Origin::Created).await;
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -852,15 +906,16 @@ mod postgres {
                 == vec!["0"],
             "the rows must be inlined"
         );
-        migrate_to_spec_1_1(&backend).await;
+        // DuckDB creates the catalog in the 1.1 layout.
+        assert_inlined_layout(&backend, PREFIXED).await;
 
         let provider: Arc<dyn MetadataProvider> =
             Arc::new(PostgresMetadataProvider::new(&url).await.unwrap());
         let ctx = context(
             DuckLakeCatalog::new(PostgresMetadataProvider::new(&url).await.unwrap()).unwrap(),
         );
-        assert_spec_1_1_reads(&ctx, &provider, inserted).await;
-        assert_spec_1_1_layout(&backend).await;
+        assert_inlined_reads(&ctx, &provider, inserted).await;
+        assert_inlined_layout(&backend, PREFIXED).await;
     }
 
     async fn multicatalog(url: &str, temp: &TempDir) -> Postgres {
@@ -885,7 +940,15 @@ mod postgres {
     async fn postgres_multicatalog_reads_and_writes_spec_1_1_inlined_tables() {
         let (_container, url, _) = start().await;
         let temp = TempDir::new().unwrap();
-        spec_1_1_inlined_round_trip(&multicatalog(&url, &temp).await).await;
+        spec_1_1_inlined_round_trip(&multicatalog(&url, &temp).await, Origin::Migrated).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[cfg_attr(all(feature = "skip-tests-with-docker", target_os = "macos"), ignore)]
+    async fn postgres_multicatalog_reads_and_writes_inlined_tables_created_in_spec_1_1() {
+        let (_container, url, _) = start().await;
+        let temp = TempDir::new().unwrap();
+        spec_1_1_inlined_round_trip(&multicatalog(&url, &temp).await, Origin::Created).await;
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -994,7 +1057,14 @@ mod mysql {
     #[cfg_attr(all(feature = "skip-tests-with-docker", target_os = "macos"), ignore)]
     async fn mysql_reads_and_writes_spec_1_1_inlined_tables() {
         let (_container, backend, _temp) = start().await;
-        spec_1_1_inlined_round_trip(&backend).await;
+        spec_1_1_inlined_round_trip(&backend, Origin::Migrated).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[cfg_attr(all(feature = "skip-tests-with-docker", target_os = "macos"), ignore)]
+    async fn mysql_reads_and_writes_inlined_tables_created_in_spec_1_1() {
+        let (_container, backend, _temp) = start().await;
+        spec_1_1_inlined_round_trip(&backend, Origin::Created).await;
     }
 
     #[tokio::test(flavor = "multi_thread")]

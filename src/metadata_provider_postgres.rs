@@ -36,7 +36,8 @@ use crate::partition::PartitionSpec;
 use crate::sort::SortSpec;
 use crate::stats_encode::{is_canonical_date, is_canonical_timestamp, is_canonical_timestamptz};
 use crate::stats_filter::{
-    RenderedColumnFilter, RenderedPartitionPrefilter, StatsFilter, StatsLiteral, StatsSqlDialect,
+    RenderedColumnFilter, RenderedPartitionPrefilter, StatKind, StatsFilter, StatsLiteral,
+    StatsSqlDialect, known_count_sql,
 };
 use arrow::datatypes::{DataType, SchemaRef};
 use arrow::record_batch::RecordBatch;
@@ -696,6 +697,25 @@ pub(crate) fn missing_table_as_none<T>(
 
 fn quote_ident(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
+}
+
+/// A `ducklake_schema` row, with the parent a DuckLake 1.1 catalog records
+/// for a nested schema.
+fn schema_row(row: &sqlx::postgres::PgRow) -> Result<crate::metadata_provider::SchemaRow> {
+    let parent_schema_id = match row.try_get::<Option<i64>, _>("parent_schema_id") {
+        Ok(parent) => parent,
+        Err(sqlx::Error::ColumnNotFound(_)) => None,
+        Err(error) => return Err(error.into()),
+    };
+    Ok(crate::metadata_provider::SchemaRow {
+        schema: SchemaMetadata {
+            schema_id: row.try_get("schema_id")?,
+            schema_name: row.try_get("schema_name")?,
+            path: row.try_get("path")?,
+            path_is_relative: row.try_get("path_is_relative")?,
+        },
+        parent_schema_id,
+    })
 }
 
 /// The system column names DuckLake gives a new inlined data table in this
@@ -2467,9 +2487,11 @@ impl PostgresMetadataProvider {
                     format!("\n                   AND {column} = ANY(${parameter}::bigint[])")
                 })
             };
+            let value_count = known_count_sql("stats.", StatKind::ValueCount);
+            let null_count = known_count_sql("stats.", StatKind::NullCount);
             let statistics_sql = format!(
                 "SELECT stats.data_file_id, stats.column_id,
-                        stats.column_size_bytes, stats.value_count, stats.null_count,
+                        stats.column_size_bytes, {value_count}, {null_count},
                         stats.min_value, stats.max_value, stats.contains_nan
                  FROM ducklake_file_column_stats AS stats
                  INNER JOIN ducklake_data_file AS data
@@ -2572,9 +2594,11 @@ impl PostgresMetadataProvider {
 
 /// The state of the catalog or store behind `pool` from its version rows, for
 /// `layout`; [`CatalogState::Absent`] when it has no `ducklake_metadata` table.
-/// Both layouts are PostgreSQL databases, so an unversioned one, which an
-/// earlier release created, is told apart by `ducklake_catalog`, which only
-/// the multicatalog layout has.
+/// Both layouts are PostgreSQL databases, so one that records no layout
+/// version, which an earlier release created, is told apart by
+/// `ducklake_catalog`, which only the multicatalog layout has. So is one that
+/// records only a DuckLake format: official DuckDB's catalog, or a
+/// multicatalog store, which records its format too.
 pub(crate) async fn catalog_state(pool: &PgPool, layout: &Layout) -> Result<CatalogState> {
     let read = sqlx::query_as(AssertSqlSafe(format!(
         "SELECT key, value FROM ducklake_metadata WHERE key IN {}",
@@ -2590,16 +2614,27 @@ pub(crate) async fn catalog_state(pool: &PgPool, layout: &Layout) -> Result<Cata
         },
         Err(error) => return Err(error.into()),
     };
+    let multicatalog_store = async || -> Result<bool> {
+        Ok(
+            sqlx::query_scalar("SELECT to_regclass('ducklake_catalog') IS NOT NULL")
+                .fetch_one(pool)
+                .await?,
+        )
+    };
+    let multicatalog_layout = layout.key == MULTICATALOG_LAYOUT_VERSION_KEY;
     match classify(&rows, layout)? {
         CatalogState::NeedsMigration(None) => {
-            let multicatalog: bool =
-                sqlx::query_scalar("SELECT to_regclass('ducklake_catalog') IS NOT NULL")
-                    .fetch_one(pool)
-                    .await?;
-            if multicatalog == (layout.key == MULTICATALOG_LAYOUT_VERSION_KEY) {
+            if multicatalog_store().await? == multicatalog_layout {
                 Ok(CatalogState::NeedsMigration(None))
             } else {
                 Ok(CatalogState::OtherLayout(layout.other_name))
+            }
+        },
+        CatalogState::Official(format) => {
+            match (multicatalog_store().await?, multicatalog_layout) {
+                (true, true) => Ok(CatalogState::NeedsMigration(None)),
+                (true, false) => Ok(CatalogState::OtherLayout(layout.other_name)),
+                (false, _) => Ok(CatalogState::Official(format)),
             }
         },
         state => Ok(state),
@@ -2742,8 +2777,9 @@ impl MetadataProvider for PostgresMetadataProvider {
             rows.into_iter()
                 .map(|row| {
                     let snapshot_id: i64 = row.try_get(0)?;
-                    // This crate's layout stores a `TIMESTAMP` (UTC), official's a
-                    // `TIMESTAMPTZ`: either is printed as its UTC instant.
+                    // A catalog before layout version 3 stores a `TIMESTAMP`
+                    // (UTC), a later one and official's a `TIMESTAMPTZ`: either
+                    // is printed as its UTC instant.
                     let timestamp: Option<NaiveDateTime> = match row.try_get(1) {
                         Ok(timestamp) => timestamp,
                         Err(_) => row
@@ -2823,7 +2859,9 @@ impl MetadataProvider for PostgresMetadataProvider {
                 .map(|row| {
                     Ok(SnapshotChangeMetadata {
                         snapshot_id: row.try_get("snapshot_id")?,
-                        timestamp: row.try_get("snapshot_time")?,
+                        timestamp: row
+                            .try_get::<Option<String>, _>("snapshot_time")?
+                            .map(crate::metadata_provider::listed_snapshot_time),
                         changes_made: row.try_get("changes_made")?,
                         author: row.try_get("author")?,
                         commit_message: row.try_get("commit_message")?,
@@ -2861,24 +2899,15 @@ impl MetadataProvider for PostgresMetadataProvider {
     fn list_schemas(&self, snapshot_id: i64) -> Result<Vec<SchemaMetadata>> {
         block_on(async {
             let rows = sqlx::query(
-                "SELECT schema_id, schema_name, path, path_is_relative FROM ducklake_schema
+                "SELECT * FROM ducklake_schema
                  WHERE $1 >= begin_snapshot AND ($2 < end_snapshot OR end_snapshot IS NULL)",
             )
             .bind(snapshot_id)
             .bind(snapshot_id)
             .fetch_all(&mut *self.connection().await?)
             .await?;
-
-            rows.into_iter()
-                .map(|row| {
-                    Ok(SchemaMetadata {
-                        schema_id: row.try_get(0)?,
-                        schema_name: row.try_get(1)?,
-                        path: row.try_get(2)?,
-                        path_is_relative: row.try_get(3)?,
-                    })
-                })
-                .collect()
+            let rows = rows.iter().map(schema_row).collect::<Result<Vec<_>>>()?;
+            Ok(crate::metadata_provider::schemas_by_path(rows))
         })
     }
 
@@ -3790,8 +3819,9 @@ impl MetadataProvider for PostgresMetadataProvider {
 
     fn get_schema_by_name(&self, name: &str, snapshot_id: i64) -> Result<Option<SchemaMetadata>> {
         block_on(async {
-            let row = sqlx::query(
-                "SELECT schema_id, schema_name, path, path_is_relative FROM ducklake_schema
+            let mut connection = self.connection().await?;
+            let rows = sqlx::query(
+                "SELECT * FROM ducklake_schema
                  WHERE schema_name = $1
                    AND $2 >= begin_snapshot
                    AND ($3 < end_snapshot OR end_snapshot IS NULL)",
@@ -3799,18 +3829,25 @@ impl MetadataProvider for PostgresMetadataProvider {
             .bind(name)
             .bind(snapshot_id)
             .bind(snapshot_id)
-            .fetch_optional(&mut *self.connection().await?)
+            .fetch_all(&mut *connection)
             .await?;
-
-            match row {
-                Some(r) => Ok(Some(SchemaMetadata {
-                    schema_id: r.try_get(0)?,
-                    schema_name: r.try_get(1)?,
-                    path: r.try_get(2)?,
-                    path_is_relative: r.try_get(3)?,
-                })),
-                None => Ok(None),
+            let rows = rows.iter().map(schema_row).collect::<Result<Vec<_>>>()?;
+            if let Some(schema) = crate::metadata_provider::top_level_schema(rows) {
+                return Ok(Some(schema));
             }
+            if !name.contains('.') {
+                return Ok(None);
+            }
+            let rows = sqlx::query(
+                "SELECT * FROM ducklake_schema
+                 WHERE $1 >= begin_snapshot AND ($2 < end_snapshot OR end_snapshot IS NULL)",
+            )
+            .bind(snapshot_id)
+            .bind(snapshot_id)
+            .fetch_all(&mut *connection)
+            .await?;
+            let rows = rows.iter().map(schema_row).collect::<Result<Vec<_>>>()?;
+            Ok(crate::metadata_provider::nested_schema_at(rows, name))
         })
     }
 
@@ -4640,7 +4677,9 @@ mod tests {
         assert_eq!(
             spliced.with_prefix,
             "WITH col_7_stats AS MATERIALIZED (
-                     SELECT data_file_id, min_value, max_value, value_count, \
+                     SELECT data_file_id, min_value, max_value, \
+             CASE WHEN value_count = 0 AND null_count = 0 THEN NULL \
+             ELSE value_count END AS value_count, \
              CASE WHEN (min_value COLLATE \"C\") ~ '^-?[0-9]{1,255}(\\.[0-9]{1,255})?$' \
              AND pg_input_is_valid(min_value, 'numeric') \
              THEN CAST(min_value AS numeric) END AS min_value_1, \

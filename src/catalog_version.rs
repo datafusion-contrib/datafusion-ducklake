@@ -25,6 +25,12 @@
 //! is above this release's. An open provider or writer is not checked again, so
 //! a release that raises the minimum version needs older releases stopped
 //! before it migrates.
+//!
+//! A PostgreSQL multicatalog store has one shape, DuckLake 1.1's, which it
+//! records under official's `version` key for the shared writer code to read;
+//! official still cannot attach it. Its migration is several transactions, so
+//! a multicatalog read provider also refuses a store below this release's
+//! layout version, which may be partly converted.
 
 use crate::{DuckLakeError, Result};
 
@@ -38,14 +44,89 @@ pub const MULTICATALOG_LAYOUT_VERSION_KEY: &str = "datafusion_ducklake_multicata
 
 /// The single-catalog layout version this release writes. Version 2 adds the
 /// PostgreSQL file-statistics indexes `(table_id, column_id)` and
-/// `(table_id, data_file_id, column_id)` (#403); older releases ignore them,
-/// so [`MIN_VERSION`] stays 1.
-pub const LAYOUT_VERSION: u64 = 2;
+/// `(table_id, data_file_id, column_id)` (#403). Version 3:
+///
+/// - declares the inlined `timestamptz` columns of a DuckDB-file catalog
+///   `TIMESTAMPTZ`;
+/// - declares `ducklake_snapshot.snapshot_time` and
+///   `ducklake_files_scheduled_for_deletion.schedule_start` as official does
+///   (`TIMESTAMPTZ` on DuckDB and PostgreSQL, `VARCHAR` holding a UTC offset
+///   on SQLite);
+/// - drops the `UNIQUE (table_id, begin_snapshot)` constraint of
+///   `ducklake_schema_versions`, which official's table does not have;
+/// - recomputes the table statistics of inlined rows.
+///
+/// A release at version 2 declares an inlined `timestamptz` column
+/// `TIMESTAMP`, and writes and compares the two time columns without an
+/// offset, so [`MIN_VERSION`] is 3.
+pub const LAYOUT_VERSION: u64 = 3;
 
 /// The multicatalog layout version this release writes. Version 2 adds the
-/// `(table_id, column_id)` file-statistics index (#403); older releases ignore
-/// it, so [`MULTICATALOG_MIN_VERSION`] stays 1.
-pub const MULTICATALOG_LAYOUT_VERSION: u64 = 2;
+/// `(table_id, column_id)` file-statistics index (#403). Version 3 gives the
+/// store the DuckLake 1.1 shape, recorded as [`DUCKLAKE_FORMAT`] under
+/// [`DUCKLAKE_FORMAT_KEY`]:
+///
+/// - the columns and the view column tag table DuckLake 1.1 adds, the table
+///   as `ducklake_catalog_view_column_tag`;
+/// - inlined data tables whose system columns are named `_ducklake_row_id`,
+///   `_ducklake_begin_snapshot` and `_ducklake_end_snapshot`;
+/// - `ducklake_snapshot.snapshot_time` declared `TIMESTAMPTZ`;
+/// - no `UNIQUE (table_id, begin_snapshot)` constraint on
+///   `ducklake_schema_versions`;
+/// - `ducklake_snapshot.next_file_id`, each snapshot's data file id
+///   watermark.
+///
+/// A release at version 2 expires snapshots by comparing `snapshot_time` with
+/// a cutoff that has no offset, which PostgreSQL then reads in the session's
+/// time zone, and cannot list a `TIMESTAMPTZ` snapshot time, so
+/// [`MULTICATALOG_MIN_VERSION`] is 3. Release 0.9.0 and earlier check no
+/// version: they name the inlined system columns `row_id`, `begin_snapshot`
+/// and `end_snapshot`, and must be stopped before the store is migrated.
+pub const MULTICATALOG_LAYOUT_VERSION: u64 = 3;
+
+/// The `ducklake_metadata` key under which official DuckDB records a
+/// catalog's DuckLake format. The format is not the layout version: a catalog
+/// this crate created keeps its format until
+/// `migrate_to_ducklake_format` converts it, whatever its layout version.
+pub const DUCKLAKE_FORMAT_KEY: &str = "version";
+
+/// The DuckLake format of a catalog this release creates, recorded under
+/// [`DUCKLAKE_FORMAT_KEY`].
+pub const DUCKLAKE_FORMAT: &str = "1.1";
+
+/// The DuckLake formats this release writes. A single-catalog writer keeps the
+/// format a catalog records, as official DuckDB does, and treats a catalog
+/// that records none as `1.0`, as official does.
+pub const WRITABLE_DUCKLAKE_FORMATS: [&str; 2] = ["1.0", DUCKLAKE_FORMAT];
+
+/// A DuckLake format this release creates a catalog in: one of
+/// [`WRITABLE_DUCKLAKE_FORMATS`]. Official DuckDB creates a catalog in its
+/// latest format unless `DUCKLAKE_VERSION` on `ATTACH` names an older one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum DuckLakeFormat {
+    /// DuckLake `1.0`.
+    V1_0,
+    /// DuckLake `1.1`, which is [`DUCKLAKE_FORMAT`].
+    #[default]
+    V1_1,
+}
+
+impl DuckLakeFormat {
+    /// The value a catalog of this format records under
+    /// [`DUCKLAKE_FORMAT_KEY`].
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::V1_0 => "1.0",
+            Self::V1_1 => DUCKLAKE_FORMAT,
+        }
+    }
+}
+
+impl std::fmt::Display for DuckLakeFormat {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
 
 /// The `ducklake_metadata` key holding the oldest single-catalog layout
 /// version whose release may still read and write the catalog.
@@ -69,11 +150,11 @@ pub const MULTICATALOG_MIN_VERSION_KEY: &str = "datafusion_ducklake_multicatalog
 /// An older release checks it when it opens a provider or a writer, not on
 /// every statement, so stop the older releases before migrating to a release
 /// that raises it.
-pub const MIN_VERSION: u64 = 1;
+pub const MIN_VERSION: u64 = 3;
 
 /// The oldest multicatalog layout version whose release may write a store at
 /// [`MULTICATALOG_LAYOUT_VERSION`]; see [`MIN_VERSION`].
-pub const MULTICATALOG_MIN_VERSION: u64 = 1;
+pub const MULTICATALOG_MIN_VERSION: u64 = 3;
 
 /// A layout this crate writes, and the one a database might hold instead.
 #[derive(Debug, Clone, Copy)]
@@ -151,6 +232,9 @@ pub(crate) enum CatalogState {
     Newer(u64),
     /// A catalog official DuckDB created, at this DuckLake `version`.
     Official(String),
+    /// A catalog this crate created that records this DuckLake format, which
+    /// is none of [`WRITABLE_DUCKLAKE_FORMATS`]: official DuckDB migrated it.
+    OtherFormat(String),
     /// A database holding the other layout.
     OtherLayout(&'static str),
 }
@@ -163,6 +247,9 @@ pub(crate) enum CatalogState {
 /// at a newer version is [`CatalogState::NewerCompatible`] when its minimum
 /// version is at most this release's version, and
 /// [`CatalogState::Newer`] when it is above, or when the catalog records none.
+/// A catalog this crate created that records a DuckLake format outside
+/// [`WRITABLE_DUCKLAKE_FORMATS`] is [`CatalogState::OtherFormat`] at any
+/// layout version.
 pub(crate) fn classify(rows: &[(String, String)], layout: &Layout) -> Result<CatalogState> {
     let row = |key: &str| {
         rows.iter()
@@ -178,11 +265,16 @@ pub(crate) fn classify(rows: &[(String, String)], layout: &Layout) -> Result<Cat
         return Ok(CatalogState::OtherLayout(layout.other_name));
     }
     let Some(version) = row(layout.key) else {
-        return Ok(match row("version") {
+        return Ok(match row(DUCKLAKE_FORMAT_KEY) {
             Some(official) => CatalogState::Official(official.to_string()),
             None => CatalogState::NeedsMigration(None),
         });
     };
+    if let Some(format) = row(DUCKLAKE_FORMAT_KEY)
+        && !WRITABLE_DUCKLAKE_FORMATS.contains(&format)
+    {
+        return Ok(CatalogState::OtherFormat(format.to_string()));
+    }
     let version = parse(layout.key, version)?;
     Ok(match version.cmp(&layout.current) {
         std::cmp::Ordering::Equal => CatalogState::Current,
@@ -206,18 +298,33 @@ pub(crate) fn classify(rows: &[(String, String)], layout: &Layout) -> Result<Cat
 pub(crate) fn require_writable(state: &CatalogState, migrate: &str) -> Result<()> {
     match state {
         CatalogState::Absent | CatalogState::Current | CatalogState::NewerCompatible(_) => Ok(()),
-        CatalogState::NeedsMigration(version) => {
-            let found = match version {
-                None => "this catalog records no datafusion-ducklake layout version: an earlier \
-                         release created it, or its creation stopped before recording one"
-                    .to_string(),
-                Some(version) => format!("this catalog is at layout version {version}"),
-            };
-            Err(DuckLakeError::MigrationRequired(format!(
-                "{found}; call {migrate} to migrate it"
-            )))
-        },
+        CatalogState::NeedsMigration(version) => Err(migration_required(*version, migrate)),
         refused => Err(refusal(refused)),
+    }
+}
+
+/// The refusal of a catalog `migrate` must bring up to date, from the layout
+/// version it records.
+fn migration_required(version: Option<u64>, migrate: &str) -> DuckLakeError {
+    let found = match version {
+        None => "this catalog records no datafusion-ducklake layout version: an earlier \
+                 release created it, or its creation or migration stopped before recording one"
+            .to_string(),
+        Some(version) => format!("this catalog is at layout version {version}"),
+    };
+    DuckLakeError::MigrationRequired(format!("{found}; call {migrate} to migrate it"))
+}
+
+/// [`require_readable`] for a PostgreSQL multicatalog store, which also
+/// refuses one `migrate` must bring up to date. Its migration renames the
+/// inlined data tables' system columns over several transactions and retypes
+/// `snapshot_time`, so a store below this release's layout version may be
+/// partly converted, and is not read until the migration has recorded it.
+#[cfg_attr(not(feature = "metadata-postgres"), allow(dead_code))]
+pub(crate) fn require_readable_multicatalog(state: &CatalogState, migrate: &str) -> Result<()> {
+    match state {
+        CatalogState::NeedsMigration(version) => Err(migration_required(*version, migrate)),
+        state => require_readable(state),
     }
 }
 
@@ -245,6 +352,7 @@ pub(crate) fn require_migratable(state: &CatalogState) -> Result<()> {
         CatalogState::NewerCompatible(_)
         | CatalogState::Newer(_)
         | CatalogState::Official(_)
+        | CatalogState::OtherFormat(_)
         | CatalogState::OtherLayout(_) => Err(refusal(state)),
         _ => Ok(()),
     }
@@ -263,6 +371,11 @@ fn refusal(state: &CatalogState) -> DuckLakeError {
             "official DuckDB created this catalog (DuckLake {version}); datafusion-ducklake \
              writes and migrates only catalogs it created"
         ),
+        CatalogState::OtherFormat(version) => format!(
+            "this catalog records DuckLake format {version}, which this release does not write \
+             ({}); upgrade datafusion-ducklake",
+            WRITABLE_DUCKLAKE_FORMATS.join(", ")
+        ),
         CatalogState::OtherLayout(name) => format!("this database holds {name}"),
         other => format!("unexpected catalog state {other:?}"),
     })
@@ -277,6 +390,13 @@ mod tests {
             .iter()
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect()
+    }
+
+    #[test]
+    fn the_formats_a_catalog_is_created_in_are_the_writable_ones() {
+        let formats = [DuckLakeFormat::V1_0, DuckLakeFormat::V1_1].map(DuckLakeFormat::as_str);
+        assert_eq!(formats, WRITABLE_DUCKLAKE_FORMATS);
+        assert_eq!(DuckLakeFormat::default().as_str(), DUCKLAKE_FORMAT);
     }
 
     #[test]
@@ -315,6 +435,22 @@ mod tests {
             CatalogState::OtherLayout(MULTICATALOG.other_name)
         );
         assert!(classify(&rows(&[(key, "one")]), &at(1)).is_err());
+        for format in WRITABLE_DUCKLAKE_FORMATS {
+            assert_eq!(
+                classify(&rows(&[(key, "1"), (DUCKLAKE_FORMAT_KEY, format)]), &at(1)).unwrap(),
+                CatalogState::Current
+            );
+        }
+        for layout_version in ["1", "2", "3"] {
+            assert_eq!(
+                classify(
+                    &rows(&[(key, layout_version), (DUCKLAKE_FORMAT_KEY, "1.2")]),
+                    &at(2)
+                )
+                .unwrap(),
+                CatalogState::OtherFormat("1.2".to_string())
+            );
+        }
     }
 
     /// A catalog a newer release stamped is writable when its minimum

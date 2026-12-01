@@ -1,6 +1,6 @@
 //! Regressions in the inlining abstraction's row APIs, its compaction flush,
 //! change detection and the column metadata data writes leave behind, each
-//! against what official DuckLake (DuckDB 1.5.5) does.
+//! against what official DuckLake (DuckDB 2.0.1) does.
 
 #![cfg(feature = "write-sqlite")]
 #![cfg(feature = "metadata-duckdb")]
@@ -105,7 +105,10 @@ async fn compaction_leaves_inlined_rows_by_default() {
     // The inlined rows are two hours old: past the opt-in policy's age trigger.
     raw(
         &lake,
-        "UPDATE ducklake_snapshot SET snapshot_time = datetime(snapshot_time, '-2 hours')",
+        // Snapshot times are text with a UTC offset, as official writes them, which
+        // SQLite's date functions do not take: drop the `+00`, shift, restore it.
+        "UPDATE ducklake_snapshot SET snapshot_time = \
+         strftime('%Y-%m-%d %H:%M:%f', replace(snapshot_time, '+00', ''), '-2 hours') || '+00'",
     )
     .await;
     let rows = lake.rows("t").await;
@@ -3258,19 +3261,22 @@ async fn partial_file_rows_with_a_null_snapshot_are_hidden() {
             .downcast_ref::<Int32Array>()
             .unwrap()
             .clone();
+        // The file also embeds its rows' ids, which stay as they are.
+        let snapshot_column = batch
+            .schema()
+            .index_of("_ducklake_internal_snapshot_id")
+            .unwrap();
         let snapshots = batch
-            .column(1)
+            .column(snapshot_column)
             .as_any()
             .downcast_ref::<Int64Array>()
             .unwrap();
         let nulled: Int64Array = (0..batch.num_rows())
             .map(|row| (k.value(row) != 1).then(|| snapshots.value(row)))
             .collect();
-        RecordBatch::try_new(
-            batch.schema(),
-            vec![batch.column(0).clone(), Arc::new(nulled)],
-        )
-        .unwrap()
+        let mut columns = batch.columns().to_vec();
+        columns[snapshot_column] = Arc::new(nulled);
+        RecordBatch::try_new(batch.schema(), columns).unwrap()
     })
     .await;
     for snapshot in [first, first + 1] {
@@ -3939,19 +3945,15 @@ async fn change_detection_counts_a_delete_committed_with_a_flush() {
 }
 
 /// Change detection on snapshots whose tokens record only a flush or a
-/// compaction answers what official's change feed answers over them, and a
-/// pure flush or merge is no row change. Each window is one snapshot of an
-/// official catalog; the feed is official's `ducklake_table_changes`.
+/// compaction answers what official's change feed answers over them: a pure
+/// flush, a merge and a rewrite are no row change. Each window is one snapshot
+/// of an official catalog; the feed is official's `ducklake_table_changes`.
 ///
 /// - A `DELETE` committed in one transaction after official's flush records
-///   only `inline_flush` (checked with the DuckDB CLI); the feed lists the
-///   deletion, so it is a deletion;
-/// - a flush of inlined rows alone and a merge of adjacent files list
-///   nothing;
-/// - a `ducklake_rewrite_data_files` changes no row: official's main branch
-///   lists nothing for its snapshot, and this crate follows it, where the
-///   extension the tests run lists every row it rewrote as an `UPDATE` pair
-///   (duckdb/ducklake#1571), so the feed is taken as empty there.
+///   `deleted_from_table` beside `inline_flush`; the feed lists the deletion,
+///   and it is a deletion and a flush;
+/// - a flush of inlined rows alone, a merge of adjacent files and a
+///   `ducklake_rewrite_data_files` list nothing.
 #[tokio::test(flavor = "multi_thread")]
 async fn change_detection_follows_the_change_feed() {
     let temp = tempfile::TempDir::new().unwrap();
@@ -4020,11 +4022,7 @@ async fn change_detection_follows_the_change_feed() {
     let mut seen = Vec::new();
     for (snapshot, made) in &ledger {
         let changes = data_changes(&provider, t, snapshot - 1, *snapshot).await;
-        let feed = if rewrite_only(made) {
-            0
-        } else {
-            feed_rows(*snapshot)
-        };
+        let feed = feed_rows(*snapshot);
         if feed > 0 {
             assert!(changes.rows_changed(), "{snapshot} `{made}`: {changes:?}");
         }
@@ -4038,25 +4036,24 @@ async fn change_detection_follows_the_change_feed() {
             seen.push((made.split(':').next().unwrap().to_string(), feed > 0));
         }
     }
-    // The flush committed with the `DELETE`, the pure flush, the merge and the
-    // rewrite, in ledger order.
+    // The pure flush, the merge and the rewrite, in ledger order.
     assert_eq!(
         seen,
         [
-            ("inline_flush".to_string(), true),
             ("inline_flush".to_string(), false),
             ("merge_adjacent".to_string(), false),
             ("rewrite_delete".to_string(), false),
         ],
         "{ledger:?}"
     );
-    let [(flush_with_delete, _), ..] = ledger
+    // The flush committed with the `DELETE`.
+    let [(flush_with_delete, _)] = ledger
         .iter()
-        .filter(|(_, made)| layout_only(made))
+        .filter(|(_, made)| made.contains("inline_flush:") && made.contains("deleted_from_table:"))
         .cloned()
         .collect::<Vec<_>>()[..]
     else {
-        unreachable!()
+        panic!("one snapshot flushes and deletes: {ledger:?}")
     };
     let changes = data_changes(&provider, t, flush_with_delete - 1, flush_with_delete).await;
     assert!(changes.deleted && changes.flushed, "{changes:?}");
@@ -4069,11 +4066,11 @@ async fn change_detection_follows_the_change_feed() {
 }
 
 // ---------------------------------------------------------------------------
-// A NaN rewrite_delete_threshold, as official reads it
+// A stored NaN rewrite_delete_threshold is refused, as official refuses it
 // ---------------------------------------------------------------------------
 
 /// A SQLite catalog official DuckDB wrote three Parquet files into, the first
-/// two with deletions, its `rewrite_delete_threshold` stored as `nan`.
+/// two with deletions, with a `rewrite_delete_threshold` row holding `nan`.
 async fn nan_threshold_catalog(dir: &Path) -> (Metadata, PathBuf) {
     let data = dir.join("data");
     std::fs::create_dir_all(&data).unwrap();
@@ -4093,9 +4090,19 @@ async fn nan_threshold_catalog(dir: &Path) -> (Metadata, PathBuf) {
             "INSERT INTO lake.t SELECT range FROM range(200, 300)".to_string(),
             "DELETE FROM lake.t WHERE i < 10".to_string(),
             "DELETE FROM lake.t WHERE i = 150".to_string(),
-            "CALL lake.set_option('rewrite_delete_threshold', 'nan')".to_string(),
         ],
     );
+    // `ducklake_set_option` refuses a NaN, so the row is written directly.
+    let pool = sqlx::SqlitePool::connect(&format!("sqlite:{}", path.display()))
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO ducklake_metadata (key, value) VALUES ('rewrite_delete_threshold', 'nan')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    pool.close().await;
     (metadata, data)
 }
 
@@ -4129,28 +4136,29 @@ async fn crate_content(provider: &Arc<dyn MetadataProvider>) -> Vec<String> {
     lines(&batches, false)
 }
 
-/// A `rewrite_delete_threshold` of `nan` rewrites every data file with
-/// deletions, as official's does: `ducklake_set_option` stores `nan` (its
-/// range check `threshold < 0 || threshold > 1` passes a NaN) and its rewrite
-/// keeps a file only when `delete_ratio < threshold`, false for a NaN
-/// (checked with the DuckDB CLI). `CHECKPOINT` reads the same option. Guards
-/// against refusing the stored NaN and selecting with `ratio >= threshold`.
+/// A stored `rewrite_delete_threshold` of `nan` makes a rewrite and a
+/// checkpoint fail, as official's do ("The delete_threshold option must be
+/// between 0 and 1"), and neither ends a data file.
 #[tokio::test(flavor = "multi_thread")]
-async fn nan_rewrite_delete_threshold_rewrites_every_file_with_deletions() {
+async fn nan_rewrite_delete_threshold_is_refused() {
+    const REFUSAL: &str = "The delete_threshold option must be between 0 and 1";
     let official_dir = tempfile::TempDir::new().unwrap();
     let (metadata, data) = nan_threshold_catalog(official_dir.path()).await;
-    official(
-        &metadata,
-        &data,
-        &["CALL ducklake_rewrite_data_files('lake')".to_string()],
-    );
-    let expected = ended_data_files(&metadata);
-    assert_eq!(expected, vec!["0", "1"], "official rewrites both files");
-    let content = duckdb_query(&metadata, &data, "SELECT count(*), sum(i) FROM lake.t");
+    for statement in ["CALL ducklake_rewrite_data_files('lake')", "CHECKPOINT lake"] {
+        let connection = crate::inlined_mutation_differential_tests::duckdb_connection();
+        crate::inlined_mutation_differential_tests::attach_lake(
+            &connection,
+            &metadata,
+            &data,
+            false,
+        );
+        let error = connection.execute_batch(statement).unwrap_err().to_string();
+        assert!(error.contains(REFUSAL), "official `{statement}`: {error}");
+    }
+    assert!(ended_data_files(&metadata).is_empty());
 
-    let ours_dir = tempfile::TempDir::new().unwrap();
-    let (metadata, data) = nan_threshold_catalog(ours_dir.path()).await;
     let (writer, provider) = crate_side(&metadata, &data).await;
+    let content = crate_content(&provider).await;
     let ctx = SessionContext::new();
     let catalog = DuckLakeCatalog::with_writer(Arc::clone(&provider), Arc::clone(&writer)).unwrap();
     DuckLakeCatalog::register(&ctx, "lake", catalog);
@@ -4167,24 +4175,23 @@ async fn nan_rewrite_delete_threshold_rewrites_every_file_with_deletions() {
         .downcast_ref::<DuckLakeTable>()
         .unwrap()
         .clone();
-    let rewritten = table
+    let error = table
         .rewrite_data_files(&ctx.state(), RewriteOptions::default())
         .await
-        .unwrap();
-    assert!(rewritten.did_work(), "{rewritten:?}");
-    assert_eq!(ended_data_files(&metadata), expected);
-    assert_eq!(crate_content(&provider).await, content);
-
-    let checkpoint_dir = tempfile::TempDir::new().unwrap();
-    let (metadata, data) = nan_threshold_catalog(checkpoint_dir.path()).await;
-    let (writer, provider) = crate_side(&metadata, &data).await;
-    let ctx = SessionContext::new();
-    let catalog = DuckLakeCatalog::with_writer(Arc::clone(&provider), Arc::clone(&writer)).unwrap();
-    catalog.checkpoint(&ctx.state()).await.unwrap();
-    let ended = ended_data_files(&metadata);
+        .unwrap_err()
+        .to_string();
     assert!(
-        ended.contains(&"0".to_string()) && ended.contains(&"1".to_string()),
-        "{ended:?}"
+        error.contains("between 0 and 1") || error.contains("[0.0, 1.0]"),
+        "{error}"
     );
+
+    let catalog = DuckLakeCatalog::with_writer(Arc::clone(&provider), Arc::clone(&writer)).unwrap();
+    let error = catalog
+        .checkpoint(&ctx.state())
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains(REFUSAL), "{error}");
+    assert!(ended_data_files(&metadata).is_empty());
     assert_eq!(crate_content(&provider).await, content);
 }

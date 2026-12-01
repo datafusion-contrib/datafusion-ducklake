@@ -1105,8 +1105,8 @@ mod duckdb_catalog {
     /// its inlined tables per schema
     /// version (created at ALTER time), its inlined delete table, a dropped table and an
     /// inline-deleted row. This crate expires it and drops its empty superseded tables,
-    /// and official reads and writes it afterwards. The inline-deleted row stays, as it
-    /// does under official 1.5.5's expire.
+    /// and official reads and writes it afterwards. The inline-deleted row, which no
+    /// surviving snapshot can read, is deleted, as official's expire deletes it.
     #[tokio::test(flavor = "multi_thread")]
     async fn duckdb_inline_storage_official_wrote_is_reclaimed() {
         let temp = TempDir::new().unwrap();
@@ -1192,6 +1192,17 @@ mod duckdb_catalog {
                 format!("ducklake_inlined_data_{}_6", t1.table_id),
             ],
             "the first version keeps its live rows; the newest is current",
+        );
+        assert_eq!(
+            strings_of(
+                &connection,
+                &format!(
+                    "SELECT count(*)::VARCHAR FROM meta.ducklake_inlined_data_{}_4",
+                    t1.table_id
+                ),
+            ),
+            strings(&["2"]),
+            "the row deleted before every surviving snapshot is gone",
         );
         connection
             .execute_batch("INSERT INTO lake.t1 VALUES (6, 60, 600)")

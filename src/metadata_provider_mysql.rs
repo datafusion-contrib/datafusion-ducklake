@@ -32,7 +32,7 @@ use crate::metadata_provider::{
 use crate::partition::PartitionSpec;
 use crate::sort::SortSpec;
 use crate::stats_encode::{is_canonical_date, is_canonical_timestamp, is_canonical_timestamptz};
-use crate::stats_filter::{StatsFilter, StatsLiteral, StatsSqlDialect};
+use crate::stats_filter::{StatKind, StatsFilter, StatsLiteral, StatsSqlDialect, known_count_sql};
 use arrow::datatypes::{DataType, SchemaRef};
 use arrow::record_batch::RecordBatch;
 use sqlx::AssertSqlSafe;
@@ -198,6 +198,25 @@ fn is_absent_inlined_deletion_table(error: &sqlx::Error) -> bool {
             .as_database_error()
             .and_then(|error| error.try_downcast_ref::<sqlx::mysql::MySqlDatabaseError>())
             .is_some_and(|error| error.number() == ER_TABLE_DEF_CHANGED)
+}
+
+/// A `ducklake_schema` row, with the parent a DuckLake 1.1 catalog records
+/// for a nested schema.
+fn schema_row(row: &sqlx::mysql::MySqlRow) -> Result<crate::metadata_provider::SchemaRow> {
+    let parent_schema_id = match row.try_get::<Option<i64>, _>("parent_schema_id") {
+        Ok(parent) => parent,
+        Err(sqlx::Error::ColumnNotFound(_)) => None,
+        Err(error) => return Err(error.into()),
+    };
+    Ok(crate::metadata_provider::SchemaRow {
+        schema: SchemaMetadata {
+            schema_id: row.try_get("schema_id")?,
+            schema_name: row.try_get("schema_name")?,
+            path: row.try_get("path")?,
+            path_is_relative: row.try_get("path_is_relative")?,
+        },
+        parent_schema_id,
+    })
 }
 
 /// The system column names DuckLake gives a new inlined data table in this
@@ -1208,7 +1227,9 @@ impl MetadataProvider for MySqlMetadataProvider {
                 .map(|row| {
                     Ok(SnapshotChangeMetadata {
                         snapshot_id: row.try_get("snapshot_id")?,
-                        timestamp: row.try_get("snapshot_time")?,
+                        timestamp: row
+                            .try_get::<Option<String>, _>("snapshot_time")?
+                            .map(crate::metadata_provider::listed_snapshot_time),
                         changes_made: row.try_get("changes_made")?,
                         author: row.try_get("author")?,
                         commit_message: row.try_get("commit_message")?,
@@ -1246,24 +1267,15 @@ impl MetadataProvider for MySqlMetadataProvider {
     fn list_schemas(&self, snapshot_id: i64) -> Result<Vec<SchemaMetadata>> {
         block_on(async {
             let rows = sqlx::query(
-                "SELECT schema_id, schema_name, path, path_is_relative FROM ducklake_schema
+                "SELECT * FROM ducklake_schema
                  WHERE ? >= begin_snapshot AND (? < end_snapshot OR end_snapshot IS NULL)",
             )
             .bind(snapshot_id)
             .bind(snapshot_id)
             .fetch_all(&mut *self.connection().await?)
             .await?;
-
-            rows.into_iter()
-                .map(|row| {
-                    Ok(SchemaMetadata {
-                        schema_id: row.try_get(0)?,
-                        schema_name: row.try_get(1)?,
-                        path: row.try_get(2)?,
-                        path_is_relative: row.try_get(3)?,
-                    })
-                })
-                .collect()
+            let rows = rows.iter().map(schema_row).collect::<Result<Vec<_>>>()?;
+            Ok(crate::metadata_provider::schemas_by_path(rows))
         })
     }
 
@@ -1737,9 +1749,11 @@ impl MetadataProvider for MySqlMetadataProvider {
                     format!("\n                   AND {column} IN ({ids})")
                 })
             };
+            let value_count = known_count_sql("stats.", StatKind::ValueCount);
+            let null_count = known_count_sql("stats.", StatKind::NullCount);
             let statistics = match sqlx::query(AssertSqlSafe(format!(
                 "SELECT stats.data_file_id, stats.column_id,
-                        stats.column_size_bytes, stats.value_count, stats.null_count,
+                        stats.column_size_bytes, {value_count}, {null_count},
                         stats.min_value, stats.max_value, stats.contains_nan
                  FROM ducklake_file_column_stats AS stats
                  INNER JOIN ducklake_data_file AS data
@@ -2307,8 +2321,9 @@ impl MetadataProvider for MySqlMetadataProvider {
 
     fn get_schema_by_name(&self, name: &str, snapshot_id: i64) -> Result<Option<SchemaMetadata>> {
         block_on(async {
-            let row = sqlx::query(
-                "SELECT schema_id, schema_name, path, path_is_relative FROM ducklake_schema
+            let mut connection = self.connection().await?;
+            let rows = sqlx::query(
+                "SELECT * FROM ducklake_schema
                  WHERE schema_name = ?
                    AND ? >= begin_snapshot
                    AND (? < end_snapshot OR end_snapshot IS NULL)",
@@ -2316,18 +2331,25 @@ impl MetadataProvider for MySqlMetadataProvider {
             .bind(name)
             .bind(snapshot_id)
             .bind(snapshot_id)
-            .fetch_optional(&mut *self.connection().await?)
+            .fetch_all(&mut *connection)
             .await?;
-
-            match row {
-                Some(r) => Ok(Some(SchemaMetadata {
-                    schema_id: r.try_get(0)?,
-                    schema_name: r.try_get(1)?,
-                    path: r.try_get(2)?,
-                    path_is_relative: r.try_get(3)?,
-                })),
-                None => Ok(None),
+            let rows = rows.iter().map(schema_row).collect::<Result<Vec<_>>>()?;
+            if let Some(schema) = crate::metadata_provider::top_level_schema(rows) {
+                return Ok(Some(schema));
             }
+            if !name.contains('.') {
+                return Ok(None);
+            }
+            let rows = sqlx::query(
+                "SELECT * FROM ducklake_schema
+                 WHERE ? >= begin_snapshot AND (? < end_snapshot OR end_snapshot IS NULL)",
+            )
+            .bind(snapshot_id)
+            .bind(snapshot_id)
+            .fetch_all(&mut *connection)
+            .await?;
+            let rows = rows.iter().map(schema_row).collect::<Result<Vec<_>>>()?;
+            Ok(crate::metadata_provider::nested_schema_at(rows, name))
         })
     }
 
@@ -3054,7 +3076,10 @@ mod tests {
             sql.cte
                 .starts_with("WITH col_7_stats AS (SELECT data_file_id, ")
         );
-        assert!(sql.cte.contains("min_value, max_value, value_count"));
+        assert!(sql.cte.contains(
+            "min_value, max_value, CASE WHEN value_count = 0 AND null_count = 0 THEN NULL \
+             ELSE value_count END AS value_count"
+        ));
         assert!(sql.cte.contains("WHERE column_id = 7 AND table_id = 42)"));
         assert!(
             sql.joins
