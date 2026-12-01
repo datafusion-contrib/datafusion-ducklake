@@ -31,6 +31,14 @@ use datafusion_ducklake::{
     SqliteMetadataProvider, SqliteMetadataWriter,
 };
 
+/// The catalog's oldest and newest snapshots: the widest window a change
+/// feed accepts.
+fn snapshot_range(provider: &dyn MetadataProvider) -> (i64, i64) {
+    let head = provider.get_current_snapshot().unwrap();
+    let ids = provider.snapshot_ids_between(0, head).unwrap();
+    (*ids.first().expect("a catalog has a snapshot"), head)
+}
+
 fn two_col_schema() -> Arc<Schema> {
     Arc::new(Schema::new(vec![
         Field::new("id", DataType::Int32, false),
@@ -2319,6 +2327,7 @@ async fn cdc_attributes_merged_rows_to_origin_snapshots() {
         DuckLakeCatalog::new(SqliteMetadataProvider::new(&ro_url(&temp)).await.unwrap()).unwrap();
     let ctx = SessionContext::new();
     ctx.register_catalog("ducklake", Arc::new(catalog));
+    let (first, head) = snapshot_range(provider.as_ref());
     datafusion_ducklake::register_ducklake_functions(&ctx, provider);
 
     let changes = |a: i64, b: i64| {
@@ -2372,7 +2381,7 @@ async fn cdc_attributes_merged_rows_to_origin_snapshots() {
 
     // Full range: every row at its origin snapshot with its original rowid.
     assert_eq!(
-        changes(0, 1000).await,
+        changes(first, head).await,
         vec![
             (s1, 0, "insert".to_string(), 1),
             (s2, 1, "insert".to_string(), 2),
@@ -2388,7 +2397,7 @@ async fn cdc_attributes_merged_rows_to_origin_snapshots() {
         "single-snapshot window inside the merged file"
     );
     assert_eq!(
-        changes(s3, 1000).await,
+        changes(s3, head).await,
         vec![(s3, 2, "insert".to_string(), 3)],
         "suffix window inside the merged file"
     );
@@ -2809,13 +2818,14 @@ async fn all_changes(temp: &TempDir) -> Vec<(i64, i64, String, i32)> {
         DuckLakeCatalog::new(SqliteMetadataProvider::new(&ro_url(temp)).await.unwrap()).unwrap();
     let ctx = SessionContext::new();
     ctx.register_catalog("ducklake", Arc::new(catalog));
+    let (first, head) = snapshot_range(provider.as_ref());
     datafusion_ducklake::register_ducklake_functions(&ctx, provider);
     let batches = ctx
-        .sql(
+        .sql(&format!(
             "SELECT snapshot_id, rowid, change_type, id \
-             FROM ducklake_table_changes('main.t', 0, 1000) \
-             ORDER BY snapshot_id, rowid",
-        )
+             FROM ducklake_table_changes('main.t', {first}, {head}) \
+             ORDER BY snapshot_id, rowid"
+        ))
         .await
         .unwrap()
         .collect()
@@ -3387,11 +3397,7 @@ async fn merge_orders_an_earlier_merge_output_before_later_appends() {
 /// catalog shape, physical row order and rowids (at the head and at every
 /// earlier snapshot) are compared.
 ///
-/// The pinned extension predates duckdb/ducklake#1611, so its merge of
-/// rowid-adjacent files writes no rowid column and numbers the rows by
-/// position. This crate follows upstream main: the merged file embeds every
-/// row's rowid and keeps the range, and each test asserts that behaviour
-/// beside the pinned extension's.
+/// Both merges embed every row's rowid in the merged file and keep its range.
 #[cfg(feature = "metadata-duckdb")]
 mod official_parity {
     use super::*;
@@ -3576,22 +3582,6 @@ mod official_parity {
         &merged.rowids.last().unwrap().1
     }
 
-    /// Official's merged files as upstream main writes them since
-    /// duckdb/ducklake#1611: the same range, rows and row order, with the
-    /// rowid column embedded. The pinned extension predates that change.
-    fn embedding(official: &Merged) -> Vec<FileShape> {
-        official
-            .files
-            .iter()
-            .map(|file| FileShape {
-                row_id_start: file.row_id_start,
-                record_count: file.record_count,
-                embeds_rowids: true,
-                ids: file.ids.clone(),
-            })
-            .collect()
-    }
-
     /// Every snapshot's rows of `merged` carry the rowid `before` gives their
     /// `id`, at the head too, and the head holds `rows` rows.
     fn keeps_rowids(merged: &Merged, rows: usize, before: impl Fn(i32) -> i64) {
@@ -3605,11 +3595,9 @@ mod official_parity {
     }
 
     /// Two inserts, then `SET SORTED BY`: both keep the range and sort the
-    /// rows. The pinned extension gives the rows the sort moves the rowids of
-    /// their new positions; upstream main (duckdb/ducklake#1611) and this
-    /// crate keep every row's rowid, at the head and in history.
+    /// rows, and both keep every row's rowid, at the head and in history.
     #[tokio::test(flavor = "multi_thread")]
-    async fn sorted_merge_keeps_rowids_where_the_pinned_official_renumbers() {
+    async fn sorted_merge_keeps_rowids() {
         let (official, ours) = merge_both(
             0,
             &[
@@ -3625,25 +3613,19 @@ mod official_parity {
             vec![FileShape {
                 row_id_start: Some(0),
                 record_count: 10,
-                embeds_rowids: false,
+                embeds_rowids: true,
                 ids: (0..10).rev().collect(),
             }]
         );
-        assert_eq!(
-            head(&official),
-            (0..10)
-                .map(|id| (id, 9 - i64::from(id)))
-                .collect::<Vec<_>>()
-        );
-        assert_eq!(ours.files, embedding(&official));
+        assert_eq!(ours.files, official.files);
+        assert_eq!(ours.rowids, official.rowids);
         keeps_rowids(&ours, 10, i64::from);
     }
 
     /// Upstream `test/sql/sorted_table/merge_adjacent_sorted_basic.test`: two
     /// flushed files (each embedding its rowids), a two-key sort order and an
     /// unrelated `ADD COLUMN`, then a merge that writes the rows in sorted
-    /// order. The pinned extension numbers them by sorted position; this crate
-    /// keeps their rowids, as upstream main does since duckdb/ducklake#1611.
+    /// order. Both keep their rowids.
     #[tokio::test(flavor = "multi_thread")]
     async fn sorted_merge_of_flushed_files_keeps_rowids() {
         let (official, ours) = merge_both(
@@ -3666,11 +3648,11 @@ mod official_parity {
             vec![FileShape {
                 row_id_start: Some(0),
                 record_count: 8,
-                embeds_rowids: false,
+                embeds_rowids: true,
                 ids: vec![0, 2, 4, 6, 1, 3, 5, 7],
             }]
         );
-        assert_eq!(ours.files, embedding(&official));
+        assert_eq!(ours.files, official.files);
         // Each insert drew its rows' ids in its `ORDER BY i DESC` order.
         keeps_rowids(&ours, 8, |id| {
             if id < 4 {
@@ -3683,8 +3665,7 @@ mod official_parity {
 
     /// An inlined-data flush writes the rowid column and records a range. The
     /// merge treats it as adjacent by its range; every rowid is unchanged on
-    /// both sides, and this crate's output embeds them as upstream main's does
-    /// since duckdb/ducklake#1611.
+    /// both sides, and both outputs embed them.
     #[tokio::test(flavor = "multi_thread")]
     async fn flushed_file_merge_matches_official() {
         let (official, ours) = merge_both(
@@ -3699,13 +3680,13 @@ mod official_parity {
         )
         .await;
         assert_eq!(ours.rowids, official.rowids);
-        assert_eq!(ours.files, embedding(&official));
+        assert_eq!(ours.files, official.files);
         assert_eq!(
             official.files,
             vec![FileShape {
                 row_id_start: Some(0),
                 record_count: 30,
-                embeds_rowids: false,
+                embeds_rowids: true,
                 ids: (0..30).collect(),
             }]
         );
@@ -3717,11 +3698,9 @@ mod official_parity {
 
     /// A flush written under a sort order embeds rowids that are not in file
     /// order. Once the sort is reset, both merges write the flushed rows in
-    /// file order. The pinned extension gives them the rowids of their
-    /// positions, so their rowids change; this crate keeps every row's rowid,
-    /// as upstream main does since duckdb/ducklake#1611.
+    /// file order and keep every row's rowid.
     #[tokio::test(flavor = "multi_thread")]
-    async fn sorted_flush_after_sort_reset_keeps_row_ids_where_official_renumbers() {
+    async fn sorted_flush_after_sort_reset_keeps_row_ids() {
         let (official, ours) = merge_both(
             10,
             &[
@@ -3738,15 +3717,11 @@ mod official_parity {
         let file = &official.files[0];
         assert_eq!(
             (file.row_id_start, file.record_count, file.embeds_rowids),
-            (Some(0), 25, false)
+            (Some(0), 25, true)
         );
         assert_eq!(&file.ids[..5], &[3, 1, 2, 0, 4]);
-        assert_eq!(
-            &head(&official)[..5],
-            &[(0, 3), (1, 1), (2, 2), (3, 0), (4, 4)]
-        );
-
-        assert_eq!(ours.files, embedding(&official));
+        assert_eq!(ours.files, official.files);
+        assert_eq!(ours.rowids, official.rowids);
         // Every row keeps the rowid it had before the merge, at the head and
         // at every earlier snapshot. The sorted inserts drew their rows' ids
         // in `val` order: ids 1, 2, 0 took 0, 1, 2 and ids 3, 4 took 3, 4.
@@ -3762,8 +3737,8 @@ mod official_parity {
     /// An earlier merge's output (new, higher id; old `begin_snapshot` and
     /// range) followed by a file appended before that merge ran: official
     /// orders them by `begin_snapshot`, finds them adjacent and keeps the
-    /// range. Every rowid is unchanged on both sides; this crate's output
-    /// embeds them as upstream main's does since duckdb/ducklake#1611.
+    /// range. Every rowid is unchanged on both sides, and both outputs embed
+    /// them.
     #[tokio::test(flavor = "multi_thread")]
     async fn earlier_merge_output_and_older_file_match_official() {
         let (official, ours) = merge_both(
@@ -3779,7 +3754,7 @@ mod official_parity {
         )
         .await;
         assert_eq!(ours.rowids, official.rowids);
-        assert_eq!(ours.files, embedding(&official));
+        assert_eq!(ours.files, official.files);
         let file = &official.files[0];
         assert_eq!(
             (
@@ -3788,7 +3763,7 @@ mod official_parity {
                 file.record_count,
                 file.embeds_rowids
             ),
-            (1, Some(0), 2004, false)
+            (1, Some(0), 2004, true)
         );
         assert_eq!(file.ids, (1..=2004).collect::<Vec<_>>());
     }
@@ -3796,8 +3771,8 @@ mod official_parity {
     /// Upstream `test/sql/compaction/small_insert_compaction.test`: five
     /// single-row inserts, each flushed to its own file (with an unrelated
     /// table's insert in between), merge into one file that keeps rowids
-    /// 0..5 at the head and at every earlier snapshot. This crate's output also
-    /// embeds them, as upstream main's does since duckdb/ducklake#1611.
+    /// 0..5 at the head and at every earlier snapshot. Both outputs embed
+    /// them.
     #[tokio::test(flavor = "multi_thread")]
     async fn small_insert_compaction_matches_official() {
         let (official, ours) = merge_both(
@@ -3821,13 +3796,13 @@ mod official_parity {
         )
         .await;
         assert_eq!(ours.rowids, official.rowids);
-        assert_eq!(ours.files, embedding(&official));
+        assert_eq!(ours.files, official.files);
         assert_eq!(
             official.files,
             vec![FileShape {
                 row_id_start: Some(0),
                 record_count: 5,
-                embeds_rowids: false,
+                embeds_rowids: true,
                 ids: (1..=5).collect(),
             }]
         );

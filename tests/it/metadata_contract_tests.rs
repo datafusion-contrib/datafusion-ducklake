@@ -98,11 +98,11 @@ fn write_contract_data(writer: &dyn MetadataWriter, identity: &str) -> (i64, i64
     (setup.table_id, commit.snapshot_id)
 }
 
-/// Every option official's `ducklake_set_option` knows, with a value and the
-/// value official stores for it — the same at table and schema scope
-/// (checked with the DuckDB 1.5.5 CLI: `CALL l.set_option('<option>', <value>,
-/// table_name => 't')` and `..., schema => 'main')`).
-const EVERY_OPTION: [(&str, &str, &str); 16] = [
+/// Every option official's `ducklake_set_option` takes on a schema or a table,
+/// with a value and the value official stores for it (checked with the DuckDB
+/// CLI: `CALL l.set_option('<option>', <value>, table_name => 't')` and
+/// `..., schema => 'main')`). `skip_stats_columns` is not written by this crate.
+const EVERY_OPTION: [(&str, &str, &str); 14] = [
     ("parquet_compression", "ZSTD", "zstd"),
     ("parquet_compression_level", "3", "3"),
     ("parquet_version", "2", "V2"),
@@ -117,8 +117,6 @@ const EVERY_OPTION: [(&str, &str, &str); 16] = [
     ("per_thread_output", "true", "true"),
     ("write_deletion_vectors", "yes", "true"),
     ("require_commit_message", "1", "true"),
-    ("delete_older_than", "1 day", "1 day"),
-    ("expire_older_than", "2 days", "2 days"),
 ];
 
 fn assert_every_option_at_table_and_schema_scope(
@@ -746,10 +744,12 @@ async fn sqlite_migrates_a_legacy_catalog() {
         .await
         .unwrap();
     // The legacy release recorded no layout version.
-    sqlx::query("DELETE FROM ducklake_metadata WHERE key = 'datafusion_ducklake_version'")
-        .execute(&pool)
-        .await
-        .unwrap();
+    sqlx::query(
+        "DELETE FROM ducklake_metadata WHERE key IN ('datafusion_ducklake_version', 'version')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
     SqliteMetadataWriter::migrate(&url).await.unwrap();
     let writer = SqliteMetadataWriter::new(&url).await.unwrap();
     let (replaced_table_id, replaced_snapshot) = write_contract_data(&writer, "replacement");

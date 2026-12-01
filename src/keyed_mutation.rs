@@ -99,9 +99,9 @@ use futures::future::BoxFuture;
 use crate::rowid_lookup::bounded;
 
 use crate::DuckLakeError;
-use crate::delete_exec::{DeletionTarget, FileDeletions, LatestDeleteFiles};
+use crate::delete_exec::{DeletionTarget, FileDeletions};
 use crate::metadata_provider::DuckLakeTableFile;
-use crate::metadata_writer::{InlinedRowRef, StagedTableData, WriteMode};
+use crate::metadata_writer::{InlinedRowRef, StagedTableData};
 use crate::table::{DuckLakeTable, UpdateSourceScan};
 use crate::table_writer::DuckLakeTableWriter;
 
@@ -415,7 +415,7 @@ impl DuckLakeTable {
                 inline_limit: context.inline_limit,
             },
             vec![updated],
-            Vec::new(),
+            None,
             superseded_positions,
             Vec::new(),
             superseded_inlined,
@@ -736,7 +736,7 @@ impl<'a> KeyedMutation<'a> {
                 inline_limit: context.inline_limit,
             },
             updated_batches,
-            Vec::new(),
+            None,
             superseded_positions,
             Vec::new(),
             superseded_inlined,
@@ -808,30 +808,19 @@ impl<'a> KeyedMutation<'a> {
         // carries no resolved limit of its own.
         let inline_limit =
             table_writer.table_data_inlining_row_limit(&schema_name, table.table_name())?;
-        let sort_spec = table.live_sort_spec()?;
-        // Read only for a sorted table: they decide only how its rows sort.
-        let (sort_on_insert, inlining_enabled) = match &sort_spec {
-            Some(_) => {
-                let on = table_writer.table_sort_on_insert(&schema_name, table.table_name())?;
-                let enabled = !on
-                    && table_writer.inlining_enabled(
-                        &schema_name,
-                        table.table_name(),
-                        &physical_schema,
-                    )?;
-                (on, enabled)
-            },
-            None => (false, false),
-        };
+        let insert_layout = table_writer.insert_layout(
+            &schema_name,
+            table.table_name(),
+            &physical_schema,
+            table.live_sort_spec()?,
+        )?;
         Ok(MutationContext {
             table_writer,
             schema_name,
             physical_schema,
             key_indices,
             inline_limit,
-            sort_spec,
-            sort_on_insert,
-            inlining_enabled,
+            insert_layout,
             table_name: table.table_name().to_string(),
             base_snapshot: table.snapshot_id(),
         })
@@ -1031,12 +1020,7 @@ impl<'a> KeyedMutation<'a> {
                 .await;
             return Err(from_df(error));
         }
-        let latest = LatestDeleteFiles {
-            table,
-            state,
-        };
         let mut transaction = context.table_writer.transaction();
-        transaction.set_delete_file_positions(&latest);
         transaction
             .stage_row_mutation(
                 &context.schema_name,
@@ -1072,16 +1056,8 @@ struct MutationContext {
     key_indices: Vec<usize>,
     /// The table's scoped `data_inlining_row_limit`.
     inline_limit: usize,
-    /// The table's `SET SORTED BY` order at the head, if any.
-    sort_spec: Option<crate::sort::SortSpec>,
-    /// The table's `sort_on_insert`
-    /// ([`DuckLakeTableWriter::table_sort_on_insert`]); read only when
-    /// `sort_spec` is set.
-    sort_on_insert: bool,
-    /// Whether inlining is enabled for the table
-    /// ([`DuckLakeTableWriter::inlining_enabled`]); read only when `sort_spec`
-    /// is set and `sort_on_insert` off.
-    inlining_enabled: bool,
+    /// How an insert lays the table's rows out, at the head.
+    insert_layout: crate::table_writer::InsertLayout,
     base_snapshot: i64,
 }
 
@@ -1149,60 +1125,19 @@ impl MutationContext {
             .collect()
     }
 
-    /// The appended rows as staged data: inlined when they number at most the
-    /// limit and the backend inlines them, else written to Parquet files the
-    /// commit registers.
+    /// The appended rows as staged data, stored as an insert stores them
+    /// ([`DuckLakeTableWriter::stage_inserted_rows`]).
     async fn stage_new_rows(&self, rows: Vec<RecordBatch>) -> crate::Result<StagedTableData> {
-        // The shared validator names a NULL in a NOT NULL column before the
-        // table's schema, which refuses it with an Arrow error, is applied.
-        crate::table_writer::validate_not_null_batches(&self.physical_schema, &rows)?;
-        let rows = rows
-            .into_iter()
-            .map(|batch| {
-                RecordBatch::try_new(Arc::clone(&self.physical_schema), batch.columns().to_vec())
-            })
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        let count: usize = rows.iter().map(RecordBatch::num_rows).sum();
-        let inline = self.table_writer.should_inline(
-            &self.schema_name,
-            &self.table_name,
-            count,
-            &self.physical_schema,
-            &rows,
-        )?;
-        // In the table's `SET SORTED BY` order, as official's insert lays them
-        // out (`DuckLakeCatalog::PlanInsert`), its keys' columns validated
-        // whenever that insert plans the sort, inlined rows or not.
-        if let Some(spec) = &self.sort_spec
-            && (self.sort_on_insert || self.inlining_enabled)
-        {
-            crate::sort::validate_sort_columns(spec, &self.physical_schema)?;
-        }
-        let sort =
-            crate::table_writer::insert_sorts(self.sort_on_insert, self.inlining_enabled, inline);
-        let rows = match self.sort_spec.as_ref().filter(|_| sort) {
-            Some(spec) => crate::table_writer::sort_insert_rows(rows, &self.physical_schema, spec)?,
-            None => rows,
-        };
-        if inline {
-            return Ok(StagedTableData::Inlined(rows));
-        }
-        let mut session = self
-            .table_writer
-            .begin_write(
+        self.table_writer
+            .stage_inserted_rows(
                 &self.schema_name,
                 &self.table_name,
                 &self.physical_schema,
-                WriteMode::Append,
-            )?
-            .with_base_snapshot_id(self.base_snapshot);
-        for batch in &rows {
-            session.write_batch_async(batch).await?;
-        }
-        Ok(session
-            .finish_staged()
-            .await?
-            .unwrap_or(StagedTableData::None))
+                self.base_snapshot,
+                &self.insert_layout,
+                rows,
+            )
+            .await
     }
 
     /// The new versions of the matched rows `matched` (`[physical

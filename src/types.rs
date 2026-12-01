@@ -460,6 +460,7 @@ fn ducklake_to_arrow_type_inner(ducklake_type: &str, depth: usize) -> Result<Dat
         "timestamp_ms" => Ok(DataType::Timestamp(TimeUnit::Millisecond, None)),
         "timestamp_ns" => Ok(DataType::Timestamp(TimeUnit::Nanosecond, None)),
         "interval" => Ok(DataType::Interval(IntervalUnit::MonthDayNano)),
+        "null" => Ok(DataType::Null),
 
         // String types. Mapped to the "view" layout (Utf8View) rather than Utf8
         // to match DataFusion's default parquet read behaviour: its

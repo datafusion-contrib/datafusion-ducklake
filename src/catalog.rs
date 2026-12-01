@@ -121,7 +121,8 @@ impl DuckLakeCatalog {
 
     /// Create a read-only catalog bound to the latest snapshot at or before a
     /// UTC timestamp. When snapshots share a timestamp, selects the highest
-    /// snapshot ID so every commit recorded at that instant is visible.
+    /// snapshot ID so every commit recorded at that instant is visible. A
+    /// timestamp later than the current time is an error.
     pub fn with_snapshot_at(
         provider: Arc<dyn MetadataProvider>,
         timestamp: chrono::DateTime<chrono::Utc>,

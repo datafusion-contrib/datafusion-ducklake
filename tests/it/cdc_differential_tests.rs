@@ -333,6 +333,13 @@ async fn crate_context(path: &Path) -> DataFusionResult<SessionContext> {
     Ok(ctx)
 }
 
+/// The newest snapshot of the catalog at `path`, the latest version a change
+/// feed window can end at.
+async fn head_snapshot(path: &Path) -> DataFusionResult<i64> {
+    let provider = crate_provider(path.to_str().expect("utf8 path")).await?;
+    Ok(provider.get_current_snapshot()?)
+}
+
 /// The snapshot windows to diff for a catalog whose snapshots are `ids`
 /// (official inclusive-both-ends convention): every window `[a, b]` from the
 /// table's creation on, and the full range from snapshot 0.
@@ -447,82 +454,7 @@ async fn assert_cdc_conformance(table: &str, statements: &[&str]) -> DataFusionR
 /// Diff the three feeds of `table` between the two engines over every derived
 /// snapshot window of the catalog at `path`.
 async fn assert_catalog_feeds_conform(table: &str, path: &Path) -> DataFusionResult<()> {
-    assert_catalog_feeds_conform_with(table, path, None).await
-}
-
-/// [`assert_catalog_feeds_conform`], where `rewrite_repeats` names a rewrite
-/// whose window official's pinned extension reports some rows of twice in.
-///
-/// The feeds follow official's main branch for a rewrite
-/// (`ducklake_rewrite_data_files`), ahead of the extension the tests run
-/// (duckdb/ducklake#1571, see COMPATIBILITY.md): a rewrite changes no row, so
-/// upstream main reports nothing at its snapshot, where the pinned extension
-/// reports the rewritten file's rows (as inserts, update pairs, or the
-/// deletions of an earlier window again). A rewrite's snapshot makes no other
-/// change, and the rows the extension reports at other snapshots are upstream
-/// main's, so the expected feed is the extension's without the rows dated at a
-/// rewrite's snapshot.
-async fn assert_catalog_feeds_conform_with(
-    table: &str,
-    path: &Path,
-    rewrite_repeats: Option<(i64, &[i64])>,
-) -> DataFusionResult<()> {
     let path = path.to_path_buf();
-    let rewrites: Vec<i64> = {
-        let conn = official_connection(&path)?;
-        let mut stmt = conn
-            .prepare(
-                "SELECT snapshot_id FROM ducklake_snapshots('c') \
-                 WHERE CAST(changes AS VARCHAR) LIKE '%rewrite_delete%'",
-            )
-            .map_err(box_err)?;
-        stmt.query_map([], |row| row.get(0))
-            .map_err(box_err)?
-            .collect::<Result<_, _>>()
-            .map_err(box_err)?
-    };
-    let upstream_main = |feed: CanonFeed| -> CanonFeed {
-        let rows = feed
-            .rows
-            .into_iter()
-            .filter(|row| !rewrites.contains(&row.snapshot_id))
-            .collect();
-        CanonFeed::new(feed.all_columns, feed.table_columns, rows)
-    };
-    // The sibling of duckdb/ducklake#1571 (see COMPATIBILITY.md): when a data
-    // file with a delete file and inlined deletions is rewritten at snapshot
-    // `R`, the pinned extension's change and deletion feeds report every row of
-    // the snapshots that inlined those deletions (`repeated`) twice in a window
-    // that also holds `R`; its insertion feed reports each once. Upstream main
-    // and this crate report each once: the expected feed is the extension's
-    // with each such row once, after checking it was repeated exactly twice.
-    let correct = |(a, b): (i64, i64), feed: CanonFeed| -> CanonFeed {
-        let feed = upstream_main(feed);
-        let Some((rewrite, repeated)) = rewrite_repeats else {
-            return feed;
-        };
-        if !(a < rewrite && rewrite <= b) {
-            return feed;
-        }
-        let mut rows = Vec::with_capacity(feed.rows.len());
-        let mut index = 0;
-        while index < feed.rows.len() {
-            let row = &feed.rows[index];
-            if repeated.contains(&row.snapshot_id) {
-                assert_eq!(
-                    feed.rows.get(index + 1),
-                    Some(row),
-                    "official reports {row:?} of window [{a},{b}] twice"
-                );
-                rows.push(row.clone());
-                index += 2;
-            } else {
-                rows.push(row.clone());
-                index += 1;
-            }
-        }
-        CanonFeed::new(feed.all_columns, feed.table_columns, rows)
-    };
     // Official side first, then drop the connection before the crate's
     // provider opens the metadata database.
     let mut official: Vec<((i64, i64), CanonFeed, CanonFeed, CanonFeed)> = Vec::new();
@@ -549,12 +481,7 @@ async fn assert_catalog_feeds_conform_with(
                 ),
                 false,
             )?;
-            official.push((
-                (a, b),
-                correct((a, b), changes),
-                correct((a, b), deletions),
-                upstream_main(insertions),
-            ));
+            official.push(((a, b), changes, deletions, insertions));
         }
     }
 
@@ -937,13 +864,15 @@ async fn diff_delete_targeting_merged_file() -> DataFusionResult<()> {
     )?;
     let ctx = crate_context(&path).await?;
     // Snapshots: 2/3/4 = inserts (rowids 0/1/2), 5 = merge, 6 = insert, 7 = delete.
+    let head = head_snapshot(&path).await?;
+    assert_eq!(head, 7, "the delete is the newest snapshot");
     let deleted = CanonRow {
         snapshot_id: 7,
         rowid: Some(1),
         change_type: Some("delete".to_string()),
         cells: vec!["2".to_string(), "b".to_string()],
     };
-    for (a, b) in [(7, 7), (0, 1000), (6, 1000)] {
+    for (a, b) in [(7, 7), (0, head), (6, head)] {
         let got = crate_feed(
             &ctx,
             &format!(
@@ -973,7 +902,8 @@ async fn diff_delete_targeting_merged_file() -> DataFusionResult<()> {
 
 /// Timestamp bounds: a full-range timestamp window must equal the full-range
 /// integer window, and live-diff against official's TIMESTAMPTZ overloads.
-/// (The crate accepts timestamp STRINGS; snapshot times are UTC.)
+/// (The crate accepts timestamp STRINGS; snapshot times are UTC.) A bound later
+/// than the current time is refused by both.
 #[tokio::test]
 async fn diff_timestamp_bounds() -> DataFusionResult<()> {
     let tmp = TempDir::new().map_err(box_err)?;
@@ -987,25 +917,43 @@ async fn diff_timestamp_bounds() -> DataFusionResult<()> {
             "DELETE FROM c.t WHERE id = 1;",
         ],
     )?;
+    const FUTURE: &str = "Cannot time travel to a future timestamp";
     let official = {
         let conn = official_connection(&path)?;
+        let refused = conn
+            .prepare(
+                "SELECT * FROM ducklake_table_changes('c', 'main', 't', \
+                 TIMESTAMP '1970-01-01 00:00:00+00', TIMESTAMP '2100-01-01 00:00:00+00')",
+            )
+            .and_then(|mut statement| statement.query_arrow([]).map(|rows| rows.count()))
+            .unwrap_err()
+            .to_string();
+        assert!(refused.contains(FUTURE), "{refused}");
         official_feed(
             &conn,
             "SELECT * FROM ducklake_table_changes('c', 'main', 't', \
-             TIMESTAMP '1970-01-01 00:00:00+00', TIMESTAMP '2100-01-01 00:00:00+00')",
+             TIMESTAMP '1970-01-01 00:00:00+00', now())",
             true,
         )?
     };
     let ctx = crate_context(&path).await?;
+    let refused = ctx
+        .sql("SELECT * FROM ducklake_table_changes('main.t', '1970-01-01', '2100-01-01')")
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(refused.contains(FUTURE), "{refused}");
+    let now = chrono::Utc::now().format("%Y-%m-%d %H:%M:%S%.6f");
     let by_timestamp = crate_feed(
         &ctx,
-        "SELECT * FROM ducklake_table_changes('main.t', '1970-01-01', '2100-01-01')",
+        &format!("SELECT * FROM ducklake_table_changes('main.t', '1970-01-01', '{now}')"),
         true,
     )
     .await?;
+    let head = head_snapshot(&path).await?;
     let by_id = crate_feed(
         &ctx,
-        "SELECT * FROM ducklake_table_changes('main.t', 0, 1000)",
+        &format!("SELECT * FROM ducklake_table_changes('main.t', 0, {head})"),
         true,
     )
     .await?;
@@ -1437,10 +1385,11 @@ async fn cdc_output_fields_carry_no_parquet_metadata() -> DataFusionResult<()> {
         ],
     )?;
     let ctx = crate_context(&path).await?;
+    let head = head_snapshot(&path).await?;
     for feed in ["ducklake_table_changes", "ducklake_table_insertions", "ducklake_table_deletions"]
     {
         let batches = ctx
-            .sql(&format!("SELECT * FROM {feed}('main.t', 0, 1000)"))
+            .sql(&format!("SELECT * FROM {feed}('main.t', 0, {head})"))
             .await?
             .collect()
             .await?;
@@ -1938,11 +1887,8 @@ async fn diff_inlined_changes_on_a_large_table() -> DataFusionResult<()> {
 }
 
 /// A data file retired by a rewrite after an inlined deletion of one of its
-/// rows. The pinned extension reports a window that holds both the inlined
-/// deletion and the retirement with the inlined deletion and the rewritten
-/// rows as inserts, and a window holding only the retirement with every row
-/// of the file, the one deleted earlier included (duckdb/ducklake#1571).
-/// Upstream main and this crate report nothing at the rewrite's snapshot.
+/// rows: a window holding the deletion and the retirement reports the
+/// deletion once, and nothing at the rewrite's snapshot, as official's does.
 #[tokio::test]
 async fn diff_rewrite_after_inlined_delete() -> DataFusionResult<()> {
     assert_inlined_cdc_conformance(
@@ -1960,12 +1906,9 @@ async fn diff_rewrite_after_inlined_delete() -> DataFusionResult<()> {
 }
 
 /// A data file with a delete file and inlined deletions, retired by a rewrite.
-/// The pinned extension reports each inlined deletion and each inlined
-/// update's preimage and postimage twice in every window that holds both the
-/// change and the rewrite's snapshot, a sibling of duckdb/ducklake#1571; a
-/// window of the rewrite alone matches #1571. Upstream main, whose rewrite
-/// ends no file in the feed, and this crate report each once, and nothing at
-/// the rewrite's snapshot.
+/// Official and this crate report each inlined deletion and each inlined
+/// update's preimage and postimage once in a window that holds both the
+/// change and the rewrite's snapshot, and nothing at the rewrite's snapshot.
 #[tokio::test]
 async fn diff_rewrite_of_file_with_delete_file_and_inlined_deletes() -> DataFusionResult<()> {
     let tmp = TempDir::new().map_err(box_err)?;
@@ -1981,8 +1924,8 @@ async fn diff_rewrite_of_file_with_delete_file_and_inlined_deletes() -> DataFusi
             "CALL ducklake_rewrite_data_files('c', 't', delete_threshold => 0.0);",
         ],
     )?;
-    // The pinned extension's change feed over [4, 6]: the inlined deletion of
-    // snapshot 4 and the inlined update of snapshot 5 each reported twice.
+    // Official's change feed over [4, 6]: the inlined deletion of snapshot 4
+    // and the inlined update of snapshot 5, each once.
     let row =
         |snapshot: i64, rowid: i64, kind: &str, id: i32| format!("{snapshot},{rowid},{kind},{id}");
     let window_4_6 = "SELECT * FROM ducklake_table_changes('c', 'main', 't', 4, 6) \
@@ -1995,10 +1938,7 @@ async fn diff_rewrite_of_file_with_delete_file_and_inlined_deletes() -> DataFusi
         official_rows,
         vec![
             row(4, 15, "delete", 15),
-            row(4, 15, "delete", 15),
             row(5, 16, "update_postimage", 116),
-            row(5, 16, "update_postimage", 116),
-            row(5, 16, "update_preimage", 16),
             row(5, 16, "update_preimage", 16),
         ],
         "official's feed over [4, 6]"
@@ -2027,7 +1967,7 @@ async fn diff_rewrite_of_file_with_delete_file_and_inlined_deletes() -> DataFusi
         );
     }
     assert!(!crate_rows.contains("| 6           |"), "{crate_rows}");
-    assert_catalog_feeds_conform_with("t", &path, Some((6, &[4, 5]))).await?;
+    assert_catalog_feeds_conform("t", &path).await?;
     assert_rowid_scans_conform("t", &path, "").await
 }
 
@@ -2138,8 +2078,7 @@ async fn default_column_feeds_unchanged_by_crate_flush() -> DataFusionResult<()>
 /// Inlined rows deleted at several snapshots, then flushed: the flush writes
 /// their deletions to one delete file dated at the earliest of them, each row
 /// keeping its own snapshot. Deletions, an update and an insert follow the
-/// flush. (Official repeats the update pairs of rows updated while inlined
-/// once they are flushed, duckdb/ducklake#1603; the fuzz harness models it.)
+/// flush.
 const FLUSHED_DELETIONS_HISTORY: [&str; 9] = [
     "CREATE TABLE c.t(id INTEGER, v VARCHAR);",
     "INSERT INTO c.t VALUES (1, 'a'), (2, 'b'), (3, 'c'), (4, 'd'), (5, 'e');",

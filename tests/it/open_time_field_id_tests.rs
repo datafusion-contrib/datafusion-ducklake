@@ -800,103 +800,164 @@ async fn a_filter_on_an_evolved_struct_child_matches_duckdb() -> anyhow::Result<
     Ok(())
 }
 
+/// Rows of `sql` from this crate, once with filters pushed into the reader and
+/// once without, which must agree.
+async fn crate_both_pushdowns(
+    temp: &TempDir,
+    datafusion_sql: &str,
+) -> anyhow::Result<Vec<Vec<Option<String>>>> {
+    let mut rows = Vec::new();
+    for config in [SessionConfig::new(), pushdown_config()] {
+        let store = ReadRecordingStore::new();
+        let ctx = session(temp, &store, config).await?;
+        let batches = ctx
+            .sql(&datafusion_sql.replace("{table}", "ducklake.main.t"))
+            .await?
+            .collect()
+            .await?;
+        rows.push(text_rows(&batches));
+    }
+    assert_eq!(rows[0], rows[1], "pushdown changes {datafusion_sql}");
+    Ok(rows.remove(0))
+}
+
 /// A struct child added with a default takes that default in files written before
 /// it, as a child and inside the whole struct, and a filter on it sees it there.
 /// Where the struct holding the child is NULL the child is NULL, as official
 /// DuckLake's `remap_struct` gives a defaulted child its parent's validity.
+///
+/// Official DuckDB fails to read the table once an older file holds a NULL
+/// struct (an internal error in `remap_struct`), so that row is checked against
+/// the values alone and the table without it against official too.
 #[tokio::test]
 async fn a_struct_child_added_with_a_default_reads_it_in_older_files() -> anyhow::Result<()> {
-    let temp = TempDir::new()?;
-    let conn = duckdb_lake(&temp)?;
-    conn.execute(
-        "CREATE TABLE lake.t (id INT, s STRUCT(x INT, n STRUCT(p INT)))",
-        [],
-    )?;
-    conn.execute(
-        "INSERT INTO lake.t VALUES (1, {'x': 1, 'n': {'p': 10}}), (2, NULL), \
-         (4, {'x': 4, 'n': NULL})",
-        [],
-    )?;
-    conn.execute("ALTER TABLE lake.t ADD COLUMN s.z INT DEFAULT 7", [])?;
-    conn.execute(
-        "INSERT INTO lake.t VALUES (3, {'x': 3, 'n': {'p': 30}, 'z': 9})",
-        [],
-    )?;
-    conn.execute("DETACH lake", [])?;
-    drop(conn);
-
-    let text = |value: &str| Some(value.to_string());
-    let children = both_engines_both_pushdowns(
-        &temp,
-        "SELECT CAST(id AS VARCHAR), CAST(s['z'] AS VARCHAR) FROM {table} ORDER BY id",
-        "SELECT CAST(id AS VARCHAR) AS id_text, CAST(s['z'] AS VARCHAR) AS z_text \
-         FROM {table} ORDER BY id",
-    )
-    .await?;
-    assert_eq!(
-        children,
-        vec![
-            vec![text("1"), text("7")],
-            vec![text("2"), None],
-            vec![text("3"), text("9")],
-            vec![text("4"), text("7")]
-        ]
-    );
-    for (filter, ids) in
-        [("s['z'] = 7", vec!["1", "4"]), ("s['z'] IS NULL", vec!["2"]), ("s['z'] > 8", vec!["3"])]
-    {
-        let got = both_engines_both_pushdowns(
-            &temp,
-            &format!("SELECT CAST(id AS VARCHAR) FROM {{table}} WHERE {filter} ORDER BY id"),
+    for null_struct in [false, true] {
+        let temp = TempDir::new()?;
+        let conn = duckdb_lake(&temp)?;
+        conn.execute(
+            "CREATE TABLE lake.t (id INT, s STRUCT(x INT, n STRUCT(p INT)))",
+            [],
+        )?;
+        conn.execute(
             &format!(
-                "SELECT CAST(id AS VARCHAR) AS id_text FROM {{table}} WHERE {filter} ORDER BY id"
+                "INSERT INTO lake.t VALUES (1, {{'x': 1, 'n': {{'p': 10}}}}), {} \
+                 (4, {{'x': 4, 'n': NULL}})",
+                if null_struct {
+                    "(2, NULL),"
+                } else {
+                    ""
+                }
             ),
+            [],
+        )?;
+        conn.execute("ALTER TABLE lake.t ADD COLUMN s.z INT DEFAULT 7", [])?;
+        conn.execute(
+            "INSERT INTO lake.t VALUES (3, {'x': 3, 'n': {'p': 30}, 'z': 9})",
+            [],
+        )?;
+        conn.execute("DETACH lake", [])?;
+        drop(conn);
+
+        let text = |value: &str| Some(value.to_string());
+        // The rows of `expected` the table holds: all, or all but the NULL struct's.
+        let held = |expected: Vec<Vec<Option<String>>>| -> Vec<Vec<Option<String>>> {
+            expected
+                .into_iter()
+                .filter(|row| null_struct || row[0] != text("2"))
+                .collect()
+        };
+        let rows = |duckdb_sql: String, datafusion_sql: String| {
+            let temp = &temp;
+            async move {
+                if null_struct {
+                    crate_both_pushdowns(temp, &datafusion_sql).await
+                } else {
+                    both_engines_both_pushdowns(temp, &duckdb_sql, &datafusion_sql).await
+                }
+            }
+        };
+        let children = rows(
+            "SELECT CAST(id AS VARCHAR), CAST(s['z'] AS VARCHAR) FROM {table} ORDER BY id"
+                .to_string(),
+            "SELECT CAST(id AS VARCHAR) AS id_text, CAST(s['z'] AS VARCHAR) AS z_text \
+             FROM {table} ORDER BY id"
+                .to_string(),
         )
         .await?;
         assert_eq!(
-            got,
-            ids.iter().map(|id| vec![text(id)]).collect::<Vec<_>>(),
-            "{filter}"
+            children,
+            held(vec![
+                vec![text("1"), text("7")],
+                vec![text("2"), None],
+                vec![text("3"), text("9")],
+                vec![text("4"), text("7")]
+            ])
         );
-    }
-    let aggregates = both_engines_both_pushdowns(
-        &temp,
-        "SELECT CAST(count(s['z']) AS VARCHAR), CAST(sum(s['z']) AS VARCHAR) FROM {table}",
-        "SELECT CAST(count(s['z']) AS VARCHAR) AS n, CAST(sum(s['z']) AS VARCHAR) AS total \
-         FROM {table}",
-    )
-    .await?;
-    assert_eq!(aggregates, vec![vec![text("3"), text("23")]]);
-
-    // The whole struct, read without naming the child.
-    for config in [SessionConfig::new(), pushdown_config()] {
-        let store = ReadRecordingStore::new();
-        let ctx = session(&temp, &store, config).await?;
-        let batches = ctx
-            .sql("SELECT id, s FROM ducklake.main.t ORDER BY id")
-            .await?
-            .collect()
+        for (filter, ids) in [
+            ("s['z'] = 7", vec!["1", "4"]),
+            ("s['z'] IS NULL", vec!["2"]),
+            ("s['z'] > 8", vec!["3"]),
+        ] {
+            let got = rows(
+                format!("SELECT CAST(id AS VARCHAR) FROM {{table}} WHERE {filter} ORDER BY id"),
+                format!(
+                    "SELECT CAST(id AS VARCHAR) AS id_text FROM {{table}} WHERE {filter} \
+                     ORDER BY id"
+                ),
+            )
             .await?;
-        let mut z = Vec::new();
-        for batch in &batches {
-            let s = batch
-                .column(1)
-                .as_any()
-                .downcast_ref::<arrow::array::StructArray>()
-                .unwrap();
-            let child = arrow::compute::cast(
-                s.column_by_name("z").unwrap(),
-                &arrow::datatypes::DataType::Utf8,
-            )?;
-            let child = child.as_any().downcast_ref::<StringArray>().unwrap();
-            // The child array itself, not masked by the struct's validity: a
-            // consumer reading the child directly must see NULL under a NULL struct.
-            z.extend(
-                (0..child.len())
-                    .map(|row| (!child.is_null(row)).then(|| child.value(row).to_string())),
+            assert_eq!(
+                got,
+                held(ids.iter().map(|id| vec![text(id)]).collect()),
+                "{filter}"
             );
         }
-        assert_eq!(z, vec![text("7"), None, text("9"), text("7")]);
+        let aggregates = rows(
+            "SELECT CAST(count(s['z']) AS VARCHAR), CAST(sum(s['z']) AS VARCHAR) FROM {table}"
+                .to_string(),
+            "SELECT CAST(count(s['z']) AS VARCHAR) AS n, CAST(sum(s['z']) AS VARCHAR) AS total \
+             FROM {table}"
+                .to_string(),
+        )
+        .await?;
+        assert_eq!(aggregates, vec![vec![text("3"), text("23")]]);
+
+        // The whole struct, read without naming the child.
+        for config in [SessionConfig::new(), pushdown_config()] {
+            let store = ReadRecordingStore::new();
+            let ctx = session(&temp, &store, config).await?;
+            let batches = ctx
+                .sql("SELECT id, s FROM ducklake.main.t ORDER BY id")
+                .await?
+                .collect()
+                .await?;
+            let mut z = Vec::new();
+            for batch in &batches {
+                let s = batch
+                    .column(1)
+                    .as_any()
+                    .downcast_ref::<arrow::array::StructArray>()
+                    .unwrap();
+                let child = arrow::compute::cast(
+                    s.column_by_name("z").unwrap(),
+                    &arrow::datatypes::DataType::Utf8,
+                )?;
+                let child = child.as_any().downcast_ref::<StringArray>().unwrap();
+                // The child array itself, not masked by the struct's validity: a
+                // consumer reading the child directly must see NULL under a NULL struct.
+                z.extend(
+                    (0..child.len())
+                        .map(|row| (!child.is_null(row)).then(|| child.value(row).to_string())),
+                );
+            }
+            let expected: Vec<Option<String>> = [text("7"), None, text("9"), text("7")]
+                .into_iter()
+                .enumerate()
+                .filter(|(index, _)| null_struct || *index != 1)
+                .map(|(_, value)| value)
+                .collect();
+            assert_eq!(z, expected);
+        }
     }
     Ok(())
 }

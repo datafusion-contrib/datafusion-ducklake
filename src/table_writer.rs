@@ -901,34 +901,6 @@ pub struct DuckLakeWriteTransaction<'a> {
     writes: Vec<PreparedTableWrite>,
     commit_metadata: SnapshotCommitMetadata,
     expected_base_snapshot_id: Option<i64>,
-    delete_file_positions: Option<DeleteFilePositionsRef<'a>>,
-}
-
-/// A data file's live delete file: its id and every position it deletes.
-pub(crate) type LiveDeleteFile = (i64, std::collections::HashSet<i64>);
-
-/// Reads the live delete file of a data file at the catalog's latest
-/// snapshot, for a commit whose inlined deletions met a delete file their
-/// statement did not read ([`changed_delete_file_of`](crate::metadata_writer::changed_delete_file_of)).
-pub(crate) trait DeleteFilePositions: Send + Sync {
-    /// The live delete file of data file `data_file_id` of table `table_id`
-    /// and every position it deletes, or `None` when the data file is not
-    /// live or has no live delete file.
-    fn live_delete_file<'a>(
-        &'a self,
-        table_id: i64,
-        data_file_id: i64,
-    ) -> futures::future::BoxFuture<'a, Result<Option<LiveDeleteFile>>>;
-}
-
-/// A [`DeleteFilePositions`] a transaction holds.
-#[derive(Clone, Copy)]
-struct DeleteFilePositionsRef<'a>(&'a dyn DeleteFilePositions);
-
-impl std::fmt::Debug for DeleteFilePositionsRef<'_> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("DeleteFilePositions")
-    }
 }
 
 /// High-level writer for DuckLake tables.
@@ -1057,7 +1029,6 @@ impl DuckLakeTableWriter {
             writes: Vec::new(),
             commit_metadata: SnapshotCommitMetadata::default(),
             expected_base_snapshot_id: None,
-            delete_file_positions: None,
         }
     }
 
@@ -1307,10 +1278,12 @@ impl DuckLakeTableWriter {
         self
     }
 
-    /// Refuse a write that creates `table_name` or adds a top-level column to
-    /// it named like an inlined data table's system column while the table's
-    /// scoped inlining limit is above `0`, as official refuses `CREATE TABLE`
-    /// and `ADD COLUMN`. It runs before the setup, which on some backends
+    /// Refuse a write that creates `table_name` with, or adds to it, a
+    /// top-level column whose name the catalog's DuckLake format reserves, as
+    /// official refuses `CREATE TABLE`, `ADD COLUMN` and `RENAME COLUMN`: in
+    /// 1.1 any name starting with `_ducklake_`, at any inlining limit; in 1.0
+    /// an inlined system column name, while the table's scoped inlining limit
+    /// is above `0`. It runs before the setup, which on some backends
     /// creates the table, and before anything is uploaded; the commit checks
     /// again under its lock.
     fn refuse_new_reserved_columns(
@@ -1342,11 +1315,13 @@ impl DuckLakeTableWriter {
         let Some(column) = self.metadata.reserved_inlining_column(&new_columns)? else {
             return Ok(());
         };
-        if self.table_data_inlining_row_limit(schema_name, table_name)? == 0 {
+        let reserves_prefix = self.metadata.reserves_ducklake_prefix()?;
+        if !reserves_prefix && self.table_data_inlining_row_limit(schema_name, table_name)? == 0 {
             return Ok(());
         }
-        Err(crate::metadata_writer::reserved_inlining_column_error(
+        Err(crate::metadata_writer::reserved_column_error(
             &column,
+            reserves_prefix,
         ))
     }
 
@@ -1460,32 +1435,82 @@ impl DuckLakeTableWriter {
         )
     }
 
-    /// Begin an append session that writes Parquet files as
-    /// [`Self::begin_write`] does but never inlines, for the rows a `MERGE`
-    /// inserts: official plans its `INSERT` action without inlining
-    /// (`ducklake_merge_into.cpp`).
-    pub(crate) fn begin_write_without_inlining(
+    /// How an insert into `schema_name.table_name`, whose live `SET SORTED BY`
+    /// order is `sort_spec`, lays its rows out. The table's `sort_on_insert`
+    /// and whether it inlines are read only where they decide a sort.
+    pub(crate) fn insert_layout(
         &self,
         schema_name: &str,
         table_name: &str,
         arrow_schema: &Schema,
-    ) -> Result<TableWriteSession> {
-        let table_key = self.table_key(schema_name, table_name)?;
-        let file_name = format!("{}.parquet", Uuid::new_v4());
-        self.begin_write_internal(
-            schema_name,
-            table_name,
-            arrow_schema,
-            table_key,
-            file_name.clone(),
-            file_name,
-            true,
-            false,
-            WriteMode::Append,
-            StreamPartitionMode::Split,
-            true,
-            false,
-        )
+        sort_spec: Option<crate::sort::SortSpec>,
+    ) -> Result<InsertLayout> {
+        let (sort_on_insert, inlining_enabled) = match &sort_spec {
+            Some(_) => {
+                let on = self.table_sort_on_insert(schema_name, table_name)?;
+                let enabled =
+                    !on && self.inlining_enabled(schema_name, table_name, arrow_schema)?;
+                (on, enabled)
+            },
+            None => (false, false),
+        };
+        Ok(InsertLayout {
+            sort_spec,
+            sort_on_insert,
+            inlining_enabled,
+        })
+    }
+
+    /// `rows` (the table's columns `arrow_schema`, in order) as one staged
+    /// write's data, without committing them, as official's insert stores
+    /// rows (`DuckLakeCatalog::PlanInsert`): inlined when they number at most
+    /// the scoped limit and the backend inlines them, else written to Parquet
+    /// files the caller's commit registers, in the table's `SET SORTED BY`
+    /// order where `layout` sorts them. `StagedTableData::None` when there are
+    /// no rows.
+    pub(crate) async fn stage_inserted_rows(
+        &self,
+        schema_name: &str,
+        table_name: &str,
+        arrow_schema: &SchemaRef,
+        base_snapshot: i64,
+        layout: &InsertLayout,
+        rows: Vec<RecordBatch>,
+    ) -> Result<StagedTableData> {
+        // The shared validator names a NULL in a NOT NULL column before the
+        // table's schema, which refuses it with an Arrow error, is applied.
+        validate_not_null_batches(arrow_schema, &rows)?;
+        let rows = rows
+            .into_iter()
+            .map(|batch| RecordBatch::try_new(Arc::clone(arrow_schema), batch.columns().to_vec()))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let count: usize = rows.iter().map(RecordBatch::num_rows).sum();
+        let inline = self.should_inline(schema_name, table_name, count, arrow_schema, &rows)?;
+        // The sort keys' columns are validated whenever official's insert
+        // plans the sort, inlined rows or not.
+        if let Some(spec) = &layout.sort_spec
+            && (layout.sort_on_insert || layout.inlining_enabled)
+        {
+            crate::sort::validate_sort_columns(spec, arrow_schema)?;
+        }
+        let sort = insert_sorts(layout.sort_on_insert, layout.inlining_enabled, inline);
+        let rows = match layout.sort_spec.as_ref().filter(|_| sort) {
+            Some(spec) => sort_insert_rows(rows, arrow_schema, spec)?,
+            None => rows,
+        };
+        if inline {
+            return Ok(StagedTableData::Inlined(rows));
+        }
+        let mut session = self
+            .begin_write(schema_name, table_name, arrow_schema, WriteMode::Append)?
+            .with_base_snapshot_id(base_snapshot);
+        for batch in &rows {
+            session.write_batch_async(batch).await?;
+        }
+        Ok(session
+            .finish_staged()
+            .await?
+            .unwrap_or(StagedTableData::None))
     }
 
     /// Begin a streaming write session that writes ONE data file, however large the
@@ -3648,13 +3673,6 @@ impl<'a> DuckLakeWriteTransaction<'a> {
             prepared.write.exclusive = true;
         }
     }
-
-    /// Read concurrent delete files through `positions` when the commit's
-    /// inlined deletions meet one, retrying the commit when it deletes none of
-    /// their rows instead of aborting.
-    pub(crate) fn set_delete_file_positions(&mut self, positions: &'a dyn DeleteFilePositions) {
-        self.delete_file_positions = Some(DeleteFilePositionsRef(positions));
-    }
 }
 
 impl DuckLakeWriteTransaction<'_> {
@@ -4192,11 +4210,11 @@ impl DuckLakeWriteTransaction<'_> {
     /// after official DuckLake's backoff, for at most 10 attempts as its
     /// default `ducklake_max_retry_count` allows; then it fails with
     /// official's "Exceeded the maximum retry count" error.
-    /// An inlined deletion of rows of a data file that got a delete file since
-    /// the statement read it is retried, within the same attempts, when that
-    /// delete file deletes none of its rows. Any other change to the same data
-    /// file or delete file since the statement read it aborts with
-    /// [`DuckLakeError::Conflict`](crate::DuckLakeError::Conflict).
+    /// Each attempt checks the commit's conflicts first: another transaction's
+    /// deletion from, or compaction of, a data file the statement deletes
+    /// from since it read the file aborts with
+    /// [`DuckLakeError::Conflict`](crate::DuckLakeError::Conflict) and is not
+    /// retried.
     pub async fn commit(mut self) -> Result<Vec<WriteResult>> {
         if self.writes.is_empty() {
             return Ok(Vec::new());
@@ -4219,16 +4237,6 @@ impl DuckLakeWriteTransaction<'_> {
                 Ok(committed) => break committed,
                 Err(e) => e,
             };
-            // An inlined deletion that met a delete file its statement did not
-            // read is retried when that delete file deletes none of its rows,
-            // as official commits both.
-            if let Some(data_file_id) = crate::metadata_writer::changed_delete_file_of(&e)
-                && attempt + 1 < MAX_COMMIT_ATTEMPTS
-                && self.accept_disjoint_delete_file(data_file_id).await
-            {
-                attempt += 1;
-                continue;
-            }
             // Only the refusal of a rewritten delete file's date is retried, as
             // official retries only a commit that lost the race for its
             // snapshot id and passes the conflict check.
@@ -4288,50 +4296,6 @@ impl DuckLakeWriteTransaction<'_> {
                 records_written: prepared.records_written,
             })
             .collect())
-    }
-
-    /// After a [`changed_delete_file_conflict`](crate::metadata_writer::changed_delete_file_conflict)
-    /// on `data_file_id`: whether the file's live delete file deletes none of
-    /// the rows a stage deletes from it inline, in which case each such stage
-    /// now expects that delete file. `false` when no [`DeleteFilePositions`]
-    /// was given, the file has no live delete file, or reading it failed.
-    async fn accept_disjoint_delete_file(&mut self, data_file_id: i64) -> bool {
-        let Some(DeleteFilePositionsRef(reader)) = self.delete_file_positions else {
-            return false;
-        };
-        let mut accepted = false;
-        for prepared in &mut self.writes {
-            let table_id = prepared.write.table_id;
-            for delete in &mut prepared.write.inlined_file_deletes {
-                if delete.data_file_id != data_file_id {
-                    continue;
-                }
-                let live = match reader.live_delete_file(table_id, data_file_id).await {
-                    Ok(Some(live)) => live,
-                    Ok(None) => return false,
-                    Err(error) => {
-                        tracing::warn!(
-                            data_file_id,
-                            %error,
-                            "could not read a concurrent delete file; aborting the commit"
-                        );
-                        return false;
-                    },
-                };
-                let (delete_file_id, positions) = live;
-                if delete.expected_delete_file == Some(delete_file_id)
-                    || delete
-                        .positions
-                        .iter()
-                        .any(|position| positions.contains(position))
-                {
-                    return false;
-                }
-                delete.expected_delete_file = Some(delete_file_id);
-                accepted = true;
-            }
-        }
-        accepted
     }
 
     /// The snapshot to re-date rewritten delete files to after a refused
@@ -4548,6 +4512,20 @@ struct InlineDecision {
     inline: bool,
     /// The table's scoped `data_inlining_row_limit`, when read to decide.
     limit: Option<usize>,
+}
+
+/// How an insert lays its rows out ([`DuckLakeTableWriter::insert_layout`]).
+pub(crate) struct InsertLayout {
+    /// The table's live `SET SORTED BY` order, if any.
+    sort_spec: Option<crate::sort::SortSpec>,
+    /// The table's `sort_on_insert`
+    /// ([`DuckLakeTableWriter::table_sort_on_insert`]); read only when
+    /// `sort_spec` is set.
+    sort_on_insert: bool,
+    /// Whether inlining is enabled for the table
+    /// ([`DuckLakeTableWriter::inlining_enabled`]); read only when `sort_spec`
+    /// is set and `sort_on_insert` off.
+    inlining_enabled: bool,
 }
 
 /// Whether an insert lays its rows out in the table's `SET SORTED BY` order,

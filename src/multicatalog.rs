@@ -169,6 +169,7 @@ pub(crate) async fn drop_live_table(
     .bind(table_id)
     .execute(&mut **tx)
     .await?;
+    crate::metadata_writer_postgres::record_file_id_watermark(tx, catalog_id).await?;
 
     Ok(true)
 }
@@ -184,9 +185,28 @@ pub async fn initialize_multicatalog_schema(pool: &PgPool) -> Result<()> {
 }
 
 /// Bring a store an earlier release created to the multicatalog layout this
-/// release writes, and record its layout version. Adds the tables, columns and
-/// indexes it lacks in one transaction, and runs the data migrations of
-/// earlier releases. Idempotent; a current store is left as it is.
+/// release writes, which has the DuckLake 1.1 shape, and record its format and
+/// layout version. Idempotent; a current store is left as it is.
+///
+/// Stop every reader and writer of the store first, of this release and of
+/// earlier ones, and do not roll back afterwards: an earlier release cannot
+/// read or write the migrated store.
+///
+/// The migration is several transactions: one adds the tables, columns and
+/// indexes the store lacks, runs the data migrations of earlier releases and
+/// declares `ducklake_snapshot.snapshot_time` `TIMESTAMPTZ`; then the system
+/// columns of the inlined data tables are renamed, a bounded number of tables
+/// to a transaction, so a store with many of them does not exhaust
+/// PostgreSQL's lock table; the last applies the data fixes of official's
+/// migration to DuckLake 1.1 and records the format and the layout version.
+/// A run that fails or is interrupted leaves a store that this release
+/// refuses to read or write with
+/// [`crate::DuckLakeError::MigrationRequired`], and that the next run
+/// completes: each step skips what an earlier run did. Two runs at once take
+/// turns, transaction by transaction, on a PostgreSQL advisory lock, and both
+/// succeed. A store with an inlined data table that cannot be renamed (a
+/// table with a column named like a DuckLake 1.1 system column) is refused
+/// before anything changes. Progress is reported through `tracing`.
 pub async fn migrate_multicatalog_schema(pool: &PgPool) -> Result<()> {
     crate::metadata_writer_postgres::migrate_multicatalog_layout(pool).await
 }
@@ -792,8 +812,10 @@ impl MulticatalogManager {
     /// (tagged with `catalog_id`) for later deletion via
     /// [`crate::maintenance::cleanup_old_files_in_catalog`]. A fully expired table's
     /// inlined data and inlined delete tables are dropped with its registry rows in the
-    /// same transaction; a live table's inlined rows are kept, also those no surviving
-    /// snapshot can read. Returns the expired snapshots.
+    /// same transaction, and a live table's inlined rows that no surviving snapshot of
+    /// this catalog can read are deleted, as official deletes them. The expired
+    /// snapshots' `ducklake_snapshot_changes` rows stay, as official keeps them.
+    /// Returns the expired snapshots.
     ///
     /// # Concurrency
     ///
@@ -860,7 +882,8 @@ impl MulticatalogManager {
                     .filter(|&v| v != most_recent)
                     .collect();
                 sqlx::query(
-                    "SELECT s.snapshot_id, s.snapshot_time::text FROM ducklake_snapshot s
+                    "SELECT s.snapshot_id, (s.snapshot_time AT TIME ZONE 'UTC')::text
+                     FROM ducklake_snapshot s
                      JOIN ducklake_catalog_snapshot_map m
                        ON m.snapshot_id = s.snapshot_id AND m.catalog_id = $1
                      WHERE s.snapshot_id <> $2 AND s.snapshot_id = ANY($3)
@@ -874,10 +897,12 @@ impl MulticatalogManager {
             },
             ExpireCriteria::OlderThan(ts) => {
                 sqlx::query(
-                    "SELECT s.snapshot_id, s.snapshot_time::text FROM ducklake_snapshot s
+                    "SELECT s.snapshot_id, (s.snapshot_time AT TIME ZONE 'UTC')::text
+                     FROM ducklake_snapshot s
                      JOIN ducklake_catalog_snapshot_map m
                        ON m.snapshot_id = s.snapshot_id AND m.catalog_id = $1
-                     WHERE s.snapshot_id <> $2 AND s.snapshot_time < $3::timestamp
+                     WHERE s.snapshot_id <> $2
+                       AND s.snapshot_time < ($3::timestamp AT TIME ZONE 'UTC')
                      ORDER BY s.snapshot_id",
                 )
                 .bind(catalog_id)
@@ -892,7 +917,7 @@ impl MulticatalogManager {
             .map(|r| {
                 Ok(ExpiredSnapshot {
                     snapshot_id: r.try_get(0)?,
-                    snapshot_time: r.try_get(1)?,
+                    snapshot_time: crate::metadata_provider::listed_snapshot_time(r.try_get(1)?),
                 })
             })
             .collect::<Result<_>>()?;
@@ -915,13 +940,9 @@ impl MulticatalogManager {
             .bind(&expire_ids)
             .execute(&mut *tx)
             .await?;
-        // Official deletes ducklake_snapshot_changes in the same loop as
-        // ducklake_snapshot (DeleteSnapshots). We write one row per commit, so
-        // leaving them behind orphans at commit rate rather than at expiry rate.
-        sqlx::query("DELETE FROM ducklake_snapshot_changes WHERE snapshot_id = ANY($1)")
-            .bind(&expire_ids)
-            .execute(&mut *tx)
-            .await?;
+        // Their `ducklake_snapshot_changes` rows stay, as official keeps them
+        // (DeleteSnapshots): a transaction that started before an expired
+        // snapshot still conflicts with what it changed.
 
         // 3. Tables in this catalog no longer covered by any surviving snapshot and with
         //    no surviving live version.
@@ -1111,6 +1132,41 @@ impl MulticatalogManager {
         .execute(&mut *tx)
         .await?;
 
+        // Inlined rows no surviving snapshot of this catalog can read, as
+        // official's expiry deletes them.
+        if self.has_inlined_data_registry(&mut tx).await? {
+            let inlined: Vec<String> = sqlx::query_scalar(
+                "SELECT DISTINCT i.table_name FROM ducklake_inlined_data_tables i
+                 JOIN ducklake_table t ON t.table_id = i.table_id
+                 JOIN ducklake_catalog_schema_map csm
+                   ON csm.schema_id = t.schema_id AND csm.catalog_id = $1",
+            )
+            .bind(catalog_id)
+            .fetch_all(&mut *tx)
+            .await?;
+            for table in inlined {
+                let system =
+                    crate::metadata_provider_postgres::inlined_table_layout(&mut *tx, &table)
+                        .await?
+                        .system;
+                let table = quote_ident(&table);
+                sqlx::query(AssertSqlSafe(format!(
+                    "DELETE FROM {table}
+                     WHERE {end} IS NOT NULL AND NOT EXISTS (
+                         SELECT 1 FROM ducklake_snapshot ss
+                         JOIN ducklake_catalog_snapshot_map m
+                           ON m.snapshot_id = ss.snapshot_id AND m.catalog_id = $1
+                         WHERE ss.snapshot_id >= {table}.{begin}
+                           AND ss.snapshot_id < {table}.{end})",
+                    begin = system.begin_snapshot,
+                    end = system.end_snapshot,
+                )))
+                .bind(catalog_id)
+                .execute(&mut *tx)
+                .await?;
+            }
+        }
+
         // 7. Reclaim schemas no longer covered by a surviving snapshot of this catalog,
         //    along with their catalog_schema_map rows (no orphan maps).
         let dead_schemas: Vec<i64> = sqlx::query(
@@ -1171,7 +1227,7 @@ impl MulticatalogManager {
                 sqlx::query(
                     "SELECT data_file_id, path, path_is_relative, scheduled_by_owner
                  FROM ducklake_files_scheduled_for_deletion
-                 WHERE catalog_id = $1 AND schedule_start < $2::timestamptz",
+                 WHERE catalog_id = $1 AND schedule_start < ($2::timestamp AT TIME ZONE 'UTC')",
                 )
                 .bind(catalog_id)
                 .bind(format_sql_timestamp(ts))

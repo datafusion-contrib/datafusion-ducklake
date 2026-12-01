@@ -27,7 +27,10 @@
 //!    monotonic counter row rather than `SELECT MAX(snapshot_id)+1`.
 
 use crate::Result;
-use crate::catalog_version::{CatalogState, SINGLE_CATALOG, require_migratable, require_writable};
+use crate::catalog_version::{
+    CatalogState, DUCKLAKE_FORMAT, DUCKLAKE_FORMAT_KEY, DuckLakeFormat, SINGLE_CATALOG,
+    require_migratable, require_writable,
+};
 use crate::error::{TypeChangeOperation, TypeChangeWriteMode};
 use crate::inlined_reclaim::{SUPERSEDED_INLINED_TABLES_SQL, dead_table_inlined_storage};
 use crate::maintenance::{
@@ -51,12 +54,11 @@ use crate::metadata_writer::{
     validate_delete_entries, validate_inlined_flush, validate_inlined_index_columns, validate_name,
 };
 use crate::metadata_writer::{
-    DroppedDataFile, InlinedFileDelete, InlinedFlushFileDelete, LEGACY_CATALOG_ID_COUNTERS,
-    SQL_TABLE_INLINING_COLUMNS, SourceFile, TableChanges, enables_inlining,
-    inlined_deletion_conflict, inlined_inserts, positional_columns,
+    DroppedDataFile, FileChanges, InlinedFileDelete, InlinedFlushFileDelete,
+    LEGACY_CATALOG_ID_COUNTERS, OtherFileChanges, SQL_TABLE_INLINING_COLUMNS, TableChanges,
+    commit_conflict, enables_inlining, inlined_inserts, positional_columns,
     reject_reserved_inlining_columns, rewritten_delete_conflict, rewritten_deletes_snapshot,
-    row_mutation_source_files, source_file_id_list, staged_conflict, table_conflict,
-    validate_row_mutation_stage,
+    staged_conflict, validate_row_mutation_stage,
 };
 use crate::metadata_writer::{directory_path, table_directory};
 use crate::partition::PartitionTransform;
@@ -399,8 +401,7 @@ const SQL_CREATE_TABLES: &[&str] = &[
     r#"CREATE TABLE IF NOT EXISTS ducklake_schema_versions (
         begin_snapshot BIGINT NOT NULL,
         schema_version BIGINT NOT NULL,
-        table_id BIGINT NOT NULL,
-        UNIQUE (table_id, begin_snapshot)
+        table_id BIGINT NOT NULL
     ) ENGINE = InnoDB"#,
     r#"CREATE TABLE IF NOT EXISTS ducklake_view (
         view_id BIGINT,
@@ -694,6 +695,30 @@ impl MySqlMetadataWriter {
         Ok(writer)
     }
 
+    /// Open a writer and, where the database holds no catalog, create one in
+    /// the DuckLake `format`, as official DuckDB's `DUCKLAKE_VERSION` option
+    /// on `ATTACH` does. An existing catalog keeps its format.
+    pub async fn new_with_init_format(
+        connection_string: &str,
+        format: DuckLakeFormat,
+    ) -> Result<Self> {
+        let writer = Self::new(connection_string).await?;
+        writer.create_catalog(format)?;
+        Ok(writer)
+    }
+
+    /// Create the catalog tables in `format` in a database without a
+    /// catalog; an existing catalog is checked to be writable and left as it
+    /// is.
+    fn create_catalog(&self, format: DuckLakeFormat) -> Result<()> {
+        self.block_on(async {
+            match catalog_state(&self.pool).await? {
+                CatalogState::Absent => upgrade_and_stamp(&self.pool, Some(format)).await,
+                state => require_writable(&state, "MySqlMetadataWriter::migrate"),
+            }
+        })
+    }
+
     /// Bring the catalog at `connection_string`, which an earlier release of
     /// this crate created, to the layout this release writes, and record its
     /// layout version. A catalog official DuckDB created is refused. Opening a
@@ -707,12 +732,188 @@ impl MySqlMetadataWriter {
             CatalogState::Absent => Err(crate::DuckLakeError::InvalidConfig(
                 "no DuckLake catalog to migrate; create one with new_with_init".to_string(),
             )),
-            CatalogState::Current | CatalogState::NewerCompatible(_) => Ok(()),
+            CatalogState::Current | CatalogState::NewerCompatible(_) => {
+                crate::metadata_writer::log_migration_not_needed(BACKEND, "migrate", &state);
+                Ok(())
+            },
             _ => {
                 require_migratable(&state)?;
-                upgrade_and_stamp(&pool).await
+                crate::metadata_writer::log_migration_start(BACKEND, "migrate", &state);
+                let before = catalog_shape(&pool).await?;
+                upgrade_and_stamp(&pool, None).await?;
+                crate::metadata_writer::log_migration_finished(
+                    BACKEND,
+                    "migrate",
+                    &before,
+                    &catalog_shape(&pool).await?,
+                );
+                Ok(())
             },
         }
+    }
+
+    /// Convert the catalog at `connection_string`, which this crate created, to the DuckLake
+    /// [`DUCKLAKE_FORMAT`] format, as official DuckDB converts a catalog it
+    /// attaches with `AUTOMATIC_MIGRATION`: the inlined data tables' system
+    /// columns are renamed, the catalog tables get the format's columns, and
+    /// the catalog records the format. MySQL commits each DDL statement, so an interrupted run leaves some tables renamed, and running it again completes it; until then official DuckDB cannot read the inlined rows of the renamed tables. A catalog already in the format is
+    /// left alone. Stop every writer of the catalog first: a release that does
+    /// not write the format cannot write the catalog afterwards.
+    ///
+    /// Runs under a MySQL named lock of the database, so conversions started
+    /// at once run one after another, and one that finds the catalog
+    /// converted leaves it alone.
+    pub async fn migrate_to_ducklake_format(connection_string: &str) -> Result<()> {
+        let pool = connect(connection_string, DEFAULT_MAX_CONNECTIONS).await?;
+        // A named lock belongs to its connection, so this one is held until
+        // the end; closing it on drop releases the lock on an error too.
+        let mut lock = pool.acquire().await?;
+        lock.close_on_drop();
+        let acquired: Option<i64> =
+            sqlx::query_scalar("SELECT GET_LOCK(SHA2(CONCAT(?, ':', DATABASE()), 256), -1)")
+                .bind(FORMAT_MIGRATION_LOCK)
+                .fetch_one(&mut *lock)
+                .await?;
+        if acquired != Some(1) {
+            return Err(crate::DuckLakeError::Conflict(
+                "the format migration lock was not acquired".to_string(),
+            ));
+        }
+        let result = Self::convert_to_ducklake_format(&pool).await;
+        let released = sqlx::query_scalar::<_, Option<i64>>(
+            "SELECT RELEASE_LOCK(SHA2(CONCAT(?, ':', DATABASE()), 256))",
+        )
+        .bind(FORMAT_MIGRATION_LOCK)
+        .fetch_one(&mut *lock)
+        .await;
+        match (result, released) {
+            (Err(error), _) => Err(error),
+            (Ok(()), Ok(Some(1))) => Ok(()),
+            (Ok(()), Ok(_)) => Err(crate::DuckLakeError::Internal(
+                "the format migration lock was not released".to_string(),
+            )),
+            (Ok(()), Err(error)) => Err(error.into()),
+        }
+    }
+
+    /// The conversion of [`Self::migrate_to_ducklake_format`], run under its
+    /// lock: every read that decides what to change happens here, after
+    /// any conversion that ran first has finished.
+    async fn convert_to_ducklake_format(pool: &MySqlPool) -> Result<()> {
+        use crate::metadata_writer as shared;
+        const MIGRATION: &str = "migrate_to_ducklake_format";
+        let state = catalog_state(pool).await?;
+
+        if state == CatalogState::Absent {
+            return Err(crate::DuckLakeError::InvalidConfig(
+                "no DuckLake catalog to convert; create one with new_with_init".to_string(),
+            ));
+        }
+        require_writable(&state, "MySqlMetadataWriter::migrate")?;
+        if catalog_inlined_system_columns(pool).await? == InlinedSystemColumns::PREFIXED {
+            shared::log_migration_not_needed(BACKEND, MIGRATION, &state);
+            return Ok(());
+        }
+        shared::log_migration_start(BACKEND, MIGRATION, &state);
+        let before = catalog_shape(pool).await?;
+        let mut renamed_tables = 0u64;
+        let tables: Vec<(String, String)> =
+            sqlx::query_as(shared::SQL_INLINED_TABLES_WITH_USER_TABLE)
+                .fetch_all(pool)
+                .await?;
+        for (table, user_table) in tables {
+            let columns: Vec<String> = sqlx::query_scalar(
+                "SELECT CAST(column_name AS CHAR) FROM information_schema.columns
+                 WHERE table_schema = DATABASE() AND table_name = ?
+                 ORDER BY ordinal_position",
+            )
+            .bind(&table)
+            .fetch_all(pool)
+            .await?;
+            let pending = shared::inlined_system_column_renames(
+                &table,
+                &user_table,
+                &columns,
+                &shared::FORMAT_1_1_SYSTEM_COLUMN_RENAMES,
+            )?;
+            renamed_tables += u64::from(!pending.is_empty());
+            for (from, to) in pending {
+                sqlx::query(AssertSqlSafe(format!(
+                    "ALTER TABLE {} RENAME COLUMN {from} TO {to}",
+                    quote_ident(&table)
+                )))
+                .execute(pool)
+                .await?;
+            }
+        }
+        shared::log_migration_step(
+            BACKEND,
+            MIGRATION,
+            "rename inlined system columns",
+            renamed_tables,
+            "tables",
+        );
+        add_format_1_1(pool).await?;
+        let mut tx = pool.begin().await?;
+        let schema_versions = sqlx::query(shared::SQL_FORMAT_1_1_INLINED_SCHEMA_VERSIONS)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+        shared::log_migration_step(
+            BACKEND,
+            MIGRATION,
+            "record inlined tables' schema versions",
+            schema_versions,
+            "rows",
+        );
+        let defaults = sqlx::query(SQL_FORMAT_1_1_RENAMED_FIELD_DEFAULTS)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+        shared::log_migration_step(
+            BACKEND,
+            MIGRATION,
+            "restore renamed fields' defaults",
+            defaults,
+            "rows",
+        );
+        let floats: Vec<shared::FloatBoundCandidate> =
+            sqlx::query_as(shared::SQL_FORMAT_1_1_FLOAT_BOUND_CANDIDATES)
+                .fetch_all(&mut *tx)
+                .await?;
+        let timestamps: Vec<shared::TimestampBoundCandidate> =
+            sqlx::query_as(shared::SQL_FORMAT_1_1_TIMESTAMP_BOUND_CANDIDATES)
+                .fetch_all(&mut *tx)
+                .await?;
+        let mut stale_bounds = 0;
+        for update in shared::format_1_1_stale_bound_updates(&floats, &timestamps) {
+            stale_bounds += sqlx::query(AssertSqlSafe(update))
+                .execute(&mut *tx)
+                .await?
+                .rows_affected();
+        }
+        for update in shared::SQL_FORMAT_1_1_CLEAR_MERGED_BOUNDS {
+            stale_bounds += sqlx::query(update).execute(&mut *tx).await?.rows_affected();
+        }
+        shared::log_migration_step(
+            BACKEND,
+            MIGRATION,
+            "clear bounds stale under the format",
+            stale_bounds,
+            "rows",
+        );
+        sqlx::query("DELETE FROM ducklake_metadata WHERE `key` = ? AND scope IS NULL")
+            .bind(DUCKLAKE_FORMAT_KEY)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("INSERT INTO ducklake_metadata (`key`, `value`, scope) VALUES (?, ?, NULL)")
+            .bind(DUCKLAKE_FORMAT_KEY)
+            .bind(DUCKLAKE_FORMAT)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        shared::log_migration_finished(BACKEND, MIGRATION, &before, &catalog_shape(pool).await?);
+        Ok(())
     }
 
     /// Bring the catalog tables official DuckDB inserts into by position to
@@ -758,7 +959,9 @@ impl MySqlMetadataWriter {
     /// Expire snapshots and remove catalog rows no longer reachable from a
     /// surviving snapshot. Physical files are queued for later cleanup. A fully
     /// expired table's inlined data and inlined delete tables are dropped with its
-    /// registry rows.
+    /// registry rows, and the inlined rows no surviving snapshot can read are
+    /// deleted from the tables still live, as official deletes them. The expired
+    /// snapshots' `ducklake_snapshot_changes` rows stay, as official keeps them.
     ///
     /// MySQL commits DDL implicitly, so the drops cannot share the metadata
     /// transaction. The expire commits first and keeps a dead table's
@@ -820,7 +1023,9 @@ impl MySqlMetadataWriter {
                 .map(|row| {
                     Ok(ExpiredSnapshot {
                         snapshot_id: row.try_get(0)?,
-                        snapshot_time: row.try_get(1)?,
+                        snapshot_time: crate::metadata_provider::listed_snapshot_time(
+                            row.try_get(1)?,
+                        ),
                     })
                 })
                 .collect::<Result<Vec<_>>>()?;
@@ -861,8 +1066,8 @@ impl MySqlMetadataWriter {
                 let ids = id_list(&dead_data_files);
                 sqlx::query(AssertSqlSafe(format!(
                     "INSERT INTO ducklake_files_scheduled_for_deletion
-                         (data_file_id, path, path_is_relative)
-                     SELECT df.data_file_id, {RESOLVED_PATH}, {REL_FLAG}
+                         (data_file_id, path, path_is_relative, schedule_start)
+                     SELECT df.data_file_id, {RESOLVED_PATH}, {REL_FLAG}, UTC_TIMESTAMP(6)
                      FROM ducklake_data_file df
                      JOIN ducklake_table t ON t.table_id = df.table_id
                      JOIN ducklake_schema s ON s.schema_id = t.schema_id
@@ -902,8 +1107,8 @@ impl MySqlMetadataWriter {
                 let ids = id_list(&dead_delete_files);
                 sqlx::query(AssertSqlSafe(format!(
                     "INSERT INTO ducklake_files_scheduled_for_deletion
-                         (data_file_id, path, path_is_relative)
-                     SELECT df.delete_file_id, {RESOLVED_PATH}, {REL_FLAG}
+                         (data_file_id, path, path_is_relative, schedule_start)
+                     SELECT df.delete_file_id, {RESOLVED_PATH}, {REL_FLAG}, UTC_TIMESTAMP(6)
                      FROM ducklake_delete_file df
                      JOIN ducklake_table t ON t.table_id = df.table_id
                      JOIN ducklake_schema s ON s.schema_id = t.schema_id
@@ -940,6 +1145,33 @@ impl MySqlMetadataWriter {
             )
             .execute(&mut *tx)
             .await?;
+            // Inlined rows no surviving snapshot can read. The registry's
+            // existence is read on this transaction's connection: the pool
+            // may have no other to give while it is held.
+            let has_registry: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM information_schema.tables
+                 WHERE table_schema = DATABASE() AND table_name = 'ducklake_inlined_data_tables'",
+            )
+            .fetch_one(&mut *tx)
+            .await?;
+            let inlined: Vec<String> = if has_registry > 0 {
+                sqlx::query_scalar("SELECT table_name FROM ducklake_inlined_data_tables")
+                    .fetch_all(&mut *tx)
+                    .await?
+            } else {
+                Vec::new()
+            };
+            for table in inlined {
+                let system = inlined_table_layout(&mut *tx, &table).await?.system;
+                sqlx::query(AssertSqlSafe(
+                    crate::metadata_writer::sql_delete_unreachable_inlined_rows(
+                        &quote_ident(&table),
+                        &system,
+                    ),
+                ))
+                .execute(&mut *tx)
+                .await?;
+            }
             tx.commit().await?;
             Ok(candidates)
         })
@@ -1738,16 +1970,47 @@ async fn detect_created_table_conflict(
     Ok(())
 }
 
-async fn detect_new_inlined_deletes(
+/// What the catalog holds about the data files `files`, for a commit's
+/// per-file conflict check against the changes since `base_snapshot` (see
+/// [`OtherFileChanges`]). `table_id` is the table whose inlined deletions
+/// count, or `None` for a commit they do not conflict with. The caller holds
+/// the commit lock and has written none of its own file changes.
+async fn other_file_changes(
     tx: &mut sqlx::Transaction<'_, sqlx::MySql>,
-    table_id: i64,
+    table_id: Option<i64>,
     base_snapshot: i64,
-    sources: &[SourceFile<'_>],
-) -> Result<()> {
-    if sources.is_empty() {
-        return Ok(());
+    files: &FileChanges,
+) -> Result<OtherFileChanges> {
+    let mut other = OtherFileChanges::default();
+    if files.files.is_empty() {
+        return Ok(other);
     }
-
+    other.deleted_from =
+        sqlx::query_scalar::<_, i64>(AssertSqlSafe(files.deleted_from_sql(base_snapshot)))
+            .fetch_all(&mut **tx)
+            .await?
+            .into_iter()
+            .collect();
+    other.existing = sqlx::query_scalar::<_, i64>(AssertSqlSafe(files.existing_sql()))
+        .fetch_all(&mut **tx)
+        .await?
+        .into_iter()
+        .collect();
+    other.live_delete_files =
+        sqlx::query_as::<_, (i64, i64)>(AssertSqlSafe(files.live_delete_files_sql()))
+            .fetch_all(&mut **tx)
+            .await?
+            .into_iter()
+            .collect();
+    other.base_next_file_id = sqlx::query_scalar::<_, Option<i64>>(AssertSqlSafe(
+        FileChanges::base_next_file_id_sql(base_snapshot),
+    ))
+    .fetch_optional(&mut **tx)
+    .await?
+    .flatten();
+    let Some(table_id) = table_id else {
+        return Ok(other);
+    };
     let table = crate::metadata_provider::inlined_delete_table_name(table_id)?;
     let exists: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM information_schema.tables
@@ -1756,43 +2019,34 @@ async fn detect_new_inlined_deletes(
     .bind(&table)
     .fetch_one(&mut **tx)
     .await?;
-    if exists == 0 {
-        return Ok(());
+    if exists != 0 {
+        other.inlined_deleted = sqlx::query_scalar::<_, i64>(AssertSqlSafe(
+            files.inlined_deleted_sql(&quote_ident(&table), base_snapshot),
+        ))
+        .fetch_all(&mut **tx)
+        .await?
+        .into_iter()
+        .collect();
     }
-
-    let concurrent: Vec<(i64, Option<i64>)> = sqlx::query_as(AssertSqlSafe(format!(
-        "SELECT newer.file_id, newer.row_id FROM {} newer
-         WHERE newer.file_id IN ({})
-           AND (newer.begin_snapshot IS NULL OR (
-             newer.begin_snapshot > ?
-             AND (newer.row_id IS NULL OR NOT EXISTS (
-               SELECT 1 FROM {} prior
-               WHERE prior.file_id = newer.file_id
-                 AND prior.row_id = newer.row_id
-                 AND prior.begin_snapshot <= ?
-             ))
-           ))",
-        quote_ident(&table),
-        source_file_id_list(sources),
-        quote_ident(&table),
-    )))
-    .bind(base_snapshot)
-    .bind(base_snapshot)
-    .fetch_all(&mut **tx)
-    .await?;
-    inlined_deletion_conflict(table_id, base_snapshot, sources, &concurrent)
+    Ok(other)
 }
 
 /// Retire the prior generation's still-visible data files and inlined rows at
 /// `snapshot_id`. The `begin_snapshot < snapshot_id` guard spares files
 /// registered for *this* snapshot, so a multi-file write does not retire its
-/// own siblings. `ducklake_table_stats` is left as it is, as official's `DELETE`
-/// leaves it: `record_count` counts every row ever inserted.
+/// own siblings. The retired files leave `ducklake_table_stats` and the column
+/// statistics as official's dropped files do (see
+/// [`apply_dropped_file_stats`]); retired inlined rows leave both as they are.
 async fn retire_prior_generation(
     tx: &mut sqlx::Transaction<'_, sqlx::MySql>,
     table_id: i64,
     snapshot_id: i64,
 ) -> Result<()> {
+    let (files, rows, bytes) =
+        dropped_file_totals(tx, table_id, "begin_snapshot < ?", snapshot_id).await?;
+    if files > 0 {
+        apply_dropped_file_stats(tx, table_id, rows, bytes).await?;
+    }
     sqlx::query(
         "UPDATE ducklake_data_file SET end_snapshot = ?
          WHERE table_id = ? AND end_snapshot IS NULL AND begin_snapshot < ?",
@@ -1855,8 +2109,8 @@ async fn replace_delete_files(
         if let Some(previous) = entry.expected_prev_delete_file {
             sqlx::query(AssertSqlSafe(format!(
                 "INSERT INTO ducklake_files_scheduled_for_deletion
-                     (data_file_id, path, path_is_relative)
-                 SELECT df.delete_file_id, {RESOLVED_PATH}, {REL_FLAG}
+                     (data_file_id, path, path_is_relative, schedule_start)
+                 SELECT df.delete_file_id, {RESOLVED_PATH}, {REL_FLAG}, UTC_TIMESTAMP(6)
                  FROM ducklake_delete_file df
                  JOIN ducklake_table t ON t.table_id = df.table_id
                  JOIN ducklake_schema s ON s.schema_id = t.schema_id
@@ -1904,6 +2158,21 @@ async fn insert_flush_delete_file(
     .execute(&mut **tx)
     .await?;
     Ok(())
+}
+
+/// Refuse a commit to a catalog that holds a nested schema; see
+/// [`crate::metadata_writer::nested_schemas_unsupported`].
+async fn refuse_nested_schemas(tx: &mut sqlx::Transaction<'_, sqlx::MySql>) -> Result<()> {
+    if catalog_inlined_system_columns(&mut **tx).await? != InlinedSystemColumns::PREFIXED {
+        return Ok(());
+    }
+    let nested: Option<i64> = sqlx::query_scalar(crate::metadata_writer::SQL_LIVE_NESTED_SCHEMA)
+        .fetch_optional(&mut **tx)
+        .await?;
+    match nested {
+        Some(_) => Err(crate::metadata_writer::nested_schemas_unsupported()),
+        None => Ok(()),
+    }
 }
 
 /// Insert the next `ducklake_snapshot` row, carrying `schema_version` forward
@@ -1958,10 +2227,13 @@ async fn insert_snapshot(tx: &mut sqlx::Transaction<'_, sqlx::MySql>) -> Result<
     )))
     .fetch_one(&mut **tx)
     .await?;
+    // `snapshot_time` is a `DATETIME(6)`, in official's catalog too: it holds
+    // no zone. This writer stores UTC there whatever the session's time zone,
+    // which is what official stores from a UTC session.
     sqlx::query(
         "INSERT INTO ducklake_snapshot
              (snapshot_id, snapshot_time, schema_version, next_catalog_id, next_file_id)
-         VALUES (?, NOW(6), ?, ?, ?)",
+         VALUES (?, UTC_TIMESTAMP(6), ?, ?, ?)",
     )
     .bind(snapshot_id)
     .bind(schema_version)
@@ -1976,6 +2248,8 @@ async fn insert_snapshot(tx: &mut sqlx::Transaction<'_, sqlx::MySql>) -> Result<
     .bind(snapshot_id)
     .execute(&mut **tx)
     .await?;
+    // After the commit's first write, which takes its lock.
+    refuse_nested_schemas(tx).await?;
     Ok((snapshot_id, schema_version))
 }
 
@@ -2397,16 +2671,19 @@ async fn live_inlined_row_count(
 /// End the referenced inlined rows at `snapshot_id`, fencing each against
 /// `base_snapshot`. Mirrors the SQLite writer's `apply_inlined_deletes`
 /// (used by the combined `commit_deletes` path).
-/// Official's table-level conflict check for a staged insert, `DELETE` or
-/// `UPDATE` against every snapshot committed after its base snapshot and before
-/// `snapshot_id` (see [`staged_conflict`]).
+/// Official's conflict check for a staged insert, `DELETE` or `UPDATE`
+/// against every snapshot committed after its base snapshot and before
+/// `snapshot_id`, per table and per data file (see [`staged_conflict`]).
 async fn check_staged_conflicts(
     tx: &mut sqlx::Transaction<'_, sqlx::MySql>,
     write: &StagedTableWrite,
     snapshot_id: i64,
 ) -> Result<()> {
     let changes = changes_between(tx, write.base_snapshot_id, snapshot_id).await?;
-    staged_conflict(write, &changes).map_or(Ok(()), Err)
+    let files = FileChanges::of_staged(write);
+    let other =
+        other_file_changes(tx, Some(write.table_id), write.base_snapshot_id, &files).await?;
+    staged_conflict(write, &changes, &other).map_or(Ok(()), Err)
 }
 
 /// The `changes_made` of every snapshot after `base_snapshot` and before
@@ -2444,17 +2721,21 @@ async fn deleted_files_table(
     Ok(source.unwrap_or(table_id))
 }
 
-/// Official's table-level conflict check for a commit at `snapshot_id` making
-/// `ours` to `table_id` (see [`table_conflict`]).
+/// Official's conflict check for a commit at `snapshot_id` making `ours` to
+/// `table_id` and deleting from, dropping or compacting its data files
+/// `files` (see [`commit_conflict`]).
 async fn check_table_conflicts(
     tx: &mut sqlx::Transaction<'_, sqlx::MySql>,
     table_id: i64,
     base_snapshot: i64,
     snapshot_id: i64,
     ours: TableChanges,
+    files: &FileChanges,
 ) -> Result<()> {
     let changes = changes_between(tx, base_snapshot, snapshot_id).await?;
-    table_conflict(table_id, ours, &changes).map_or(Ok(()), Err)
+    let other = other_file_changes(tx, Some(table_id), base_snapshot, files).await?;
+    let files = (!files.is_empty()).then_some((files, &other));
+    commit_conflict(table_id, ours, files, &changes).map_or(Ok(()), Err)
 }
 
 async fn apply_inlined_deletes(
@@ -2519,71 +2800,233 @@ async fn apply_inlined_deletes(
 /// `ducklake_table_column_stats` roll-up, as official DuckLake does when it
 /// commits data files (see [`crate::stats_encode::merge_file_column_stats`]).
 /// Called before the write advances `ducklake_table_stats`, which says whether
-/// the table had statistics before it.
+/// the table had statistics, and rows, before it. A file without statistics of
+/// a live field leaves that field's bounds unknown.
 async fn merge_file_table_column_stats(
     tx: &mut sqlx::Transaction<'_, sqlx::MySql>,
     table_id: i64,
     fields: &[(i64, String)],
     files: &[Vec<crate::stats_encode::FileColumnStat>],
 ) -> Result<()> {
-    let initialized = table_stats_initialized(tx, table_id).await?;
     let live: Vec<i64> = fields.iter().map(|(id, _)| *id).collect();
-    let existing = load_table_column_stats(tx, table_id).await?;
-    let merged =
-        crate::stats_encode::merge_file_column_stats(existing, initialized, files, &live, |id| {
-            crate::metadata_writer::stat_kind_of(fields, id)
-        });
+    merge_new_file_column_stats(tx, table_id, fields, files, &live).await
+}
+
+/// [`merge_file_table_column_stats`] for files flushed from inlined rows. One
+/// flushed from rows written before a column was added records no statistics
+/// of it, and leaves its roll-up as it is, as official's flush does.
+async fn merge_flushed_file_table_column_stats(
+    tx: &mut sqlx::Transaction<'_, sqlx::MySql>,
+    table_id: i64,
+    fields: &[(i64, String)],
+    files: &[Vec<crate::stats_encode::FileColumnStat>],
+) -> Result<()> {
+    merge_new_file_column_stats(tx, table_id, fields, files, &[]).await
+}
+
+async fn merge_new_file_column_stats(
+    tx: &mut sqlx::Transaction<'_, sqlx::MySql>,
+    table_id: i64,
+    fields: &[(i64, String)],
+    files: &[Vec<crate::stats_encode::FileColumnStat>],
+    unknown_fields: &[i64],
+) -> Result<()> {
+    let stored = load_table_stats(tx, table_id).await?;
+    let new = crate::stats_encode::new_file_column_stats(&stored, files, unknown_fields);
+    let candidates = crate::stats_encode::null_only_candidates(&stored, &new);
+    let null_only = null_only_columns(tx, table_id, candidates).await?;
+    let merged = crate::stats_encode::merge_table_column_stats(stored, &null_only, &new, |id| {
+        crate::metadata_writer::stat_kind_of(fields, id)
+    });
     store_table_column_stats(tx, table_id, merged).await
 }
 
-/// The table's stored `ducklake_table_column_stats` rows, less those whose
-/// bounds are unknown. A row with neither bound reads as holding no valid value
-/// (see [`crate::stats_encode::ColumnStats::from_global`]). Official writes one
-/// while the column's live files hold only NULLs or only NaN (whose bounds no
-/// reader uses once `contains_nan` is set), after a rewrite recomputes the
-/// statistics from such files, and for a `GEOMETRY` column, whose bounds are in
-/// `extra_stats`; this crate keeps those rows, as official merges into them.
-/// Releases of this crate up to 0.9 also wrote one, without NaN, when a live
-/// file's bounds were missing: a row with neither bound, no NaN and no
-/// `extra_stats` over a live file of an earlier commit not known to hold only
-/// NULLs or only NaN is dropped here, so the merge leaves the field with no row
-/// (unknown) instead of narrowing it to the new values. The commit's own
-/// snapshot is the newest, so its new files are not counted.
-async fn load_table_column_stats(
+/// The table's stored statistics, as a commit starts from them.
+async fn load_table_stats(
     tx: &mut sqlx::Transaction<'_, sqlx::MySql>,
     table_id: i64,
-) -> Result<Vec<crate::stats_encode::GlobalColumnStat>> {
-    let mut existing = Vec::new();
+) -> Result<crate::stats_encode::StoredTableStats> {
+    let initialized = table_stats_initialized(tx, table_id).await?;
+    let record_count: Option<Option<i64>> =
+        sqlx::query_scalar("SELECT record_count FROM ducklake_table_stats WHERE table_id = ?")
+            .bind(table_id)
+            .fetch_optional(&mut **tx)
+            .await?;
+    let mut columns = Vec::new();
     for row in sqlx::query(
-        "SELECT s.column_id, s.contains_null, s.contains_nan, s.min_value, s.max_value
-         FROM ducklake_table_column_stats s
-         WHERE s.table_id = ?
-           AND NOT (s.min_value IS NULL AND s.max_value IS NULL
-                    AND (s.contains_nan IS NULL OR NOT s.contains_nan)
-                    AND s.extra_stats IS NULL AND EXISTS (
-               SELECT 1 FROM ducklake_data_file d
-               WHERE d.table_id = s.table_id AND d.end_snapshot IS NULL
-                 AND d.begin_snapshot < (SELECT MAX(snapshot_id) FROM ducklake_snapshot)
-                 AND NOT EXISTS (
-                     SELECT 1 FROM ducklake_file_column_stats f
-                     WHERE f.data_file_id = d.data_file_id AND f.column_id = s.column_id
-                       AND ((f.null_count IS NOT NULL AND f.value_count = 0)
-                            OR (f.contains_nan AND f.min_value IS NULL
-                                AND f.max_value IS NULL)))))",
+        "SELECT column_id, contains_null, contains_nan, min_value, max_value, extra_stats
+         FROM ducklake_table_column_stats WHERE table_id = ?",
     )
     .bind(table_id)
     .fetch_all(&mut **tx)
     .await?
     {
-        existing.push(crate::stats_encode::GlobalColumnStat {
+        columns.push(crate::stats_encode::GlobalColumnStat {
             column_id: row.try_get(0)?,
             contains_null: row.try_get(1)?,
             contains_nan: row.try_get(2)?,
             min_value: row.try_get(3)?,
             max_value: row.try_get(4)?,
+            has_extra_stats: row.try_get::<Option<String>, _>(5)?.is_some(),
         });
     }
-    Ok(existing)
+    Ok(crate::stats_encode::StoredTableStats {
+        initialized,
+        has_rows: record_count.is_some_and(|count| count.is_none_or(|count| count > 0)),
+        columns,
+    })
+}
+
+/// Rows of two integers, which every statistics check query returns.
+async fn id_pairs(
+    tx: &mut sqlx::Transaction<'_, sqlx::MySql>,
+    sql: String,
+) -> Result<Vec<(i64, i64)>> {
+    Ok(sqlx::query_as(AssertSqlSafe(sql))
+        .fetch_all(&mut **tx)
+        .await?)
+}
+
+/// The columns among `columns` no live row of the table may hold a value of,
+/// as official's `RemoveColumnsWithValues` finds them: first by the live
+/// files' statistics, then by the files without statistics of a column, then
+/// by the live inlined rows.
+async fn null_only_columns(
+    tx: &mut sqlx::Transaction<'_, sqlx::MySql>,
+    table_id: i64,
+    mut columns: std::collections::BTreeSet<i64>,
+) -> Result<std::collections::BTreeSet<i64>> {
+    use crate::metadata_writer as shared;
+    for sql in [shared::columns_with_recorded_values_sql, shared::columns_with_file_values_sql] {
+        if columns.is_empty() {
+            return Ok(columns);
+        }
+        for (column_id, _) in id_pairs(tx, sql(table_id, &columns)).await? {
+            columns.remove(&column_id);
+        }
+    }
+    if columns.is_empty() {
+        return Ok(columns);
+    }
+    let ids = |rows: Vec<(i64, i64)>| rows.into_iter().map(|(id, _)| id).collect();
+    let value_defaults: std::collections::BTreeSet<i64> =
+        ids(id_pairs(tx, shared::column_defaults_sql(table_id, &columns, true)).await?);
+    let top_level: std::collections::BTreeSet<i64> =
+        ids(id_pairs(tx, shared::column_defaults_sql(table_id, &columns, false)).await?);
+    let held: Vec<(String, String, i64, i64)> =
+        sqlx::query_as(AssertSqlSafe(shared::inlined_table_columns_sql(table_id)))
+            .fetch_all(&mut **tx)
+            .await?;
+    for (table_name, system) in inlined_tables(tx, table_id).await? {
+        let checks =
+            shared::inlined_value_checks(&table_name, &columns, &top_level, &value_defaults, &held);
+        for check in checks {
+            let sql = shared::inlined_value_count_sql(
+                &quote_ident(&table_name),
+                check.column_name.as_deref().map(quote_ident).as_deref(),
+                system.begin_snapshot,
+                system.end_snapshot,
+            );
+            if id_pairs(tx, sql)
+                .await?
+                .first()
+                .is_some_and(|row| row.0 > 0)
+            {
+                columns.remove(&check.column_id);
+            }
+        }
+    }
+    Ok(columns)
+}
+
+/// Lower `ducklake_table_stats` by data files this commit dropped, which held
+/// `dropped_rows` rows in `dropped_bytes` bytes, and remove or reset the
+/// table's column statistics, as official's `ApplyDroppedFileStats` does. Run
+/// before the commit merges the statistics of its own new data.
+async fn apply_dropped_file_stats(
+    tx: &mut sqlx::Transaction<'_, sqlx::MySql>,
+    table_id: i64,
+    dropped_rows: i64,
+    dropped_bytes: i64,
+) -> Result<()> {
+    let stats: Option<(Option<i64>, Option<i64>)> = sqlx::query_as(
+        "SELECT record_count, file_size_bytes FROM ducklake_table_stats WHERE table_id = ?",
+    )
+    .bind(table_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    let Some((record_count, file_size_bytes)) = stats else {
+        return Err(crate::DuckLakeError::Internal(
+            "Missing DuckLake table stats for table with dropped data files".to_string(),
+        ));
+    };
+    let after = crate::metadata_writer::table_stats_after_dropped_files(
+        record_count,
+        file_size_bytes.unwrap_or(0),
+        dropped_rows,
+        dropped_bytes,
+    )?;
+    sqlx::query(
+        "UPDATE ducklake_table_stats
+         SET record_count = ?,
+             file_size_bytes = COALESCE(?, (
+                 SELECT COALESCE(SUM(file_size_bytes), 0) FROM ducklake_data_file
+                 WHERE table_id = ? AND end_snapshot IS NULL))
+         WHERE table_id = ?",
+    )
+    .bind(after.record_count)
+    .bind(after.file_size_bytes)
+    .bind(table_id)
+    .bind(table_id)
+    .execute(&mut **tx)
+    .await?;
+    let stored = load_table_stats(tx, table_id).await?.columns;
+    let columns =
+        crate::stats_encode::column_stats_after_dropped_files(&stored, after.live_rows_remain);
+    store_table_column_stats(tx, table_id, columns).await
+}
+
+/// Lower the table's statistics by `files`, which this commit drops, as
+/// [`apply_dropped_file_stats`] does. Run before the commit registers its own
+/// new data, as official applies the dropped files first: data that replaces
+/// a table's last rows then sets the reset bounds.
+async fn apply_dropped_data_file_stats(
+    tx: &mut sqlx::Transaction<'_, sqlx::MySql>,
+    table_id: i64,
+    files: &[DroppedDataFile],
+) -> Result<()> {
+    if files.is_empty() {
+        return Ok(());
+    }
+    let ids = files
+        .iter()
+        .map(|file| file.data_file_id.to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let filter = format!("data_file_id IN ({ids}) AND begin_snapshot >= ?");
+    let (_, rows, bytes) = dropped_file_totals(tx, table_id, &filter, 0).await?;
+    apply_dropped_file_stats(tx, table_id, rows, bytes).await
+}
+
+/// The number, rows and bytes of the table's live data files `filter` (a
+/// condition on `ducklake_data_file` with one parameter, `bound`) selects,
+/// which a commit is about to drop.
+async fn dropped_file_totals(
+    tx: &mut sqlx::Transaction<'_, sqlx::MySql>,
+    table_id: i64,
+    filter: &str,
+    bound: i64,
+) -> Result<(i64, i64, i64)> {
+    Ok(sqlx::query_as(AssertSqlSafe(format!(
+        "SELECT COUNT(*), CAST(COALESCE(SUM(record_count), 0) AS SIGNED),
+                CAST(COALESCE(SUM(file_size_bytes), 0) AS SIGNED)
+         FROM ducklake_data_file
+         WHERE table_id = ? AND end_snapshot IS NULL AND {filter}"
+    )))
+    .bind(table_id)
+    .bind(bound)
+    .fetch_one(&mut **tx)
+    .await?)
 }
 
 /// Replace the table's `ducklake_table_column_stats` rows with `globals`.
@@ -2619,9 +3062,103 @@ async fn store_table_column_stats(
         .bind(g.contains_nan)
         .bind(g.min_value)
         .bind(g.max_value)
-        .bind(extra.get(&g.column_id))
+        .bind(extra.get(&g.column_id).filter(|_| g.has_extra_stats))
         .execute(&mut **tx)
         .await?;
+    }
+    Ok(())
+}
+
+/// Insert the `ducklake_table_column_stats` rows of fields `added` to a table
+/// that has statistics and a known `record_count`, as official's
+/// `WriteAddedFieldStats` does (see
+/// [`crate::metadata_writer::added_field_stats`]).
+async fn write_added_field_stats(
+    tx: &mut sqlx::Transaction<'_, sqlx::MySql>,
+    table_id: i64,
+    columns: &[crate::metadata_writer::CatalogColumnDef],
+    column_ids: &[i64],
+    added: &std::collections::BTreeSet<i64>,
+) -> Result<()> {
+    if !table_stats_initialized(tx, table_id).await? {
+        // The first insert writes the statistics of every column.
+        return Ok(());
+    }
+    let record_count: Option<Option<i64>> =
+        sqlx::query_scalar("SELECT record_count FROM ducklake_table_stats WHERE table_id = ?")
+            .bind(table_id)
+            .fetch_optional(&mut **tx)
+            .await?;
+    // Older rows of unknown count leave the fields without statistics.
+    let Some(count) = record_count
+        .flatten()
+        .and_then(|count| u64::try_from(count).ok())
+    else {
+        return Ok(());
+    };
+    let mut rows = load_table_stats(tx, table_id).await?.columns;
+    rows.retain(|row| !added.contains(&row.column_id));
+    rows.extend(crate::metadata_writer::added_field_stats(
+        columns, column_ids, added, count,
+    ));
+    store_table_column_stats(tx, table_id, rows).await
+}
+
+/// Rewrite the stored bounds of a `FLOAT` column being widened to `DOUBLE`,
+/// in every file's statistics and the table's, as official's
+/// `WriteFloatWidenedStats` does: each bound becomes the text of the double
+/// its float value widens to. The bounds are cleared instead when the
+/// column's initial default does not survive the widening, or the column had
+/// another type before `FLOAT`, whose files read as `DOUBLE` without `FLOAT`
+/// rounding. Called before the column's new version is written.
+async fn widen_float_column_stats(
+    tx: &mut sqlx::Transaction<'_, sqlx::MySql>,
+    table_id: i64,
+    column_id: i64,
+    initial_default: Option<&str>,
+) -> Result<()> {
+    let types: Vec<String> = sqlx::query_scalar(
+        "SELECT column_type FROM ducklake_column WHERE table_id = ? AND column_id = ?",
+    )
+    .bind(table_id)
+    .bind(column_id)
+    .fetch_all(&mut **tx)
+    .await?;
+    let clear = !crate::stats_encode::default_survives_float_widening(initial_default)
+        || types
+            .iter()
+            .any(|ty| !crate::types::types_equal_canonical(ty, "float32"));
+    for (table, key) in [
+        ("ducklake_file_column_stats", "data_file_id"),
+        ("ducklake_table_column_stats", "column_id"),
+    ] {
+        let rows: Vec<(i64, Option<String>, Option<String>)> =
+            sqlx::query_as(AssertSqlSafe(format!(
+                "SELECT {key}, min_value, max_value FROM {table}
+                 WHERE table_id = ? AND column_id = ?"
+            )))
+            .bind(table_id)
+            .bind(column_id)
+            .fetch_all(&mut **tx)
+            .await?;
+        for (id, min_value, max_value) in rows {
+            let widen = |bound: Option<String>| {
+                bound
+                    .filter(|_| !clear)
+                    .and_then(|text| crate::stats_encode::widen_float_bound(&text))
+            };
+            sqlx::query(AssertSqlSafe(format!(
+                "UPDATE {table} SET min_value = ?, max_value = ?
+                 WHERE table_id = ? AND column_id = ? AND {key} = ?"
+            )))
+            .bind(widen(min_value))
+            .bind(widen(max_value))
+            .bind(table_id)
+            .bind(column_id)
+            .bind(id)
+            .execute(&mut **tx)
+            .await?;
+        }
     }
     Ok(())
 }
@@ -2671,11 +3208,16 @@ pub(crate) async fn merge_inlined_table_column_stats(
             .filter(|column| snapshot_id_columns.iter().any(|name| name == column.name()))
             .map(|_| datafusion::common::ScalarValue::Int64(Some(snapshot_id)))
     })?;
-    let existing = load_table_column_stats(tx, table_id).await?;
-    let merged =
-        crate::stats_encode::merge_inlined_column_stats(existing, inlined, initialized, |id| {
-            crate::metadata_writer::stat_kind_of(&fields, id)
-        });
+    let stored = crate::stats_encode::StoredTableStats {
+        initialized,
+        ..load_table_stats(tx, table_id).await?
+    };
+    let new = [crate::stats_encode::new_inlined_column_stats(&inlined)];
+    let candidates = crate::stats_encode::null_only_candidates(&stored, &new);
+    let null_only = null_only_columns(tx, table_id, candidates).await?;
+    let merged = crate::stats_encode::merge_table_column_stats(stored, &null_only, &new, |id| {
+        crate::metadata_writer::stat_kind_of(&fields, id)
+    });
     store_table_column_stats(tx, table_id, merged).await
 }
 
@@ -2813,7 +3355,14 @@ async fn finalize_table_snapshot(
             column_ids,
         );
     if is_ddl {
-        reject_new_reserved_columns(tx, table_id, &existing_catalog_columns, &proposed).await?;
+        reject_new_reserved_columns(
+            tx,
+            table_id,
+            &existing_catalog_columns,
+            &proposed,
+            column_ids,
+        )
+        .await?;
     }
     if is_ddl {
         // A DDL commit bumps the per-catalog schema_version (the insert above only
@@ -2950,6 +3499,15 @@ async fn finalize_table_snapshot(
         }
     }
 
+    let added_fields: std::collections::BTreeSet<i64> = column_ids
+        .iter()
+        .copied()
+        .filter(|id| !current_by_id.contains_key(id))
+        .collect();
+    if !current_by_id.is_empty() && !added_fields.is_empty() {
+        write_added_field_stats(tx, table_id, &proposed, column_ids, &added_fields).await?;
+    }
+
     if mode == WriteMode::Replace {
         // Abort if a concurrent writer published a newer generation since this
         // write began.
@@ -2967,6 +3525,7 @@ async fn finalize_table_snapshot(
             base_snapshot,
             snapshot_id,
             TableChanges::append(),
+            &FileChanges::default(),
         )
         .await?;
     }
@@ -3342,25 +3901,63 @@ async fn table_inlining_limit(
     crate::metadata_writer::effective_inlining_limit(&settings, schema_id, table_id)
 }
 
-/// Refuse a commit that creates `table_id` or adds a column to it named like
-/// an inlined data table's system column while its inlining limit is above
-/// `0`, as official refuses `CREATE TABLE` and `ADD COLUMN`.
+/// Refuse a `set_columns` that gives `table_id` a top-level column whose name
+/// the catalog's DuckLake format reserves and the table does not have, by the
+/// rule of [`reject_new_reserved_columns`]. It reads the live columns, so it
+/// runs before they are ended.
+async fn reject_reserved_set_columns(
+    tx: &mut sqlx::Transaction<'_, sqlx::MySql>,
+    table_id: i64,
+    proposed: &[crate::metadata_writer::CatalogColumnDef],
+) -> Result<()> {
+    let system = catalog_inlined_system_columns(&mut **tx).await?;
+    let live: Vec<String> = sqlx::query_scalar(
+        "SELECT column_name FROM ducklake_column
+         WHERE table_id = ? AND end_snapshot IS NULL AND parent_column IS NULL",
+    )
+    .bind(table_id)
+    .fetch_all(&mut **tx)
+    .await?;
+    let Some(column) = crate::metadata_writer::new_reserved_name(&live, proposed, system) else {
+        return Ok(());
+    };
+    if !system.reserves_prefix() && table_inlining_limit(tx, table_id).await? == 0 {
+        return Ok(());
+    }
+    Err(crate::metadata_writer::reserved_column_error(
+        &column,
+        system.reserves_prefix(),
+    ))
+}
+
+/// Refuse a commit that creates `table_id` with, or adds to it, a top-level
+/// column whose name the catalog's DuckLake format reserves, as official
+/// refuses `CREATE TABLE`, `ADD COLUMN` and `RENAME COLUMN`: in 1.1 any name
+/// starting with `_ducklake_`, at any inlining limit; in 1.0 an inlined data
+/// table's system column name, while the table's inlining limit is above `0`.
+/// It also refuses a new column whose type the catalog's DuckLake format
+/// does not hold.
 async fn reject_new_reserved_columns(
     tx: &mut sqlx::Transaction<'_, sqlx::MySql>,
     table_id: i64,
     existing: &[crate::metadata_writer::ExistingCatalogColumn],
     proposed: &[crate::metadata_writer::CatalogColumnDef],
+    column_ids: &[i64],
 ) -> Result<()> {
     let system = catalog_inlined_system_columns(&mut **tx).await?;
+    crate::metadata_writer::require_format_holds_new_columns(
+        existing, proposed, column_ids, system,
+    )?;
     let Some(column) = crate::metadata_writer::new_reserved_column(existing, proposed, system)
     else {
         return Ok(());
     };
-    if table_inlining_limit(tx, table_id).await? == 0 {
+    if !system.reserves_prefix() && table_inlining_limit(tx, table_id).await? == 0 {
         return Ok(());
     }
-    Err(crate::metadata_writer::reserved_inlining_column_error(
+    Err(crate::metadata_writer::reserved_column_error(
         &column,
+        system.reserves_prefix(),
     ))
 }
 
@@ -3414,13 +4011,10 @@ async fn create_eager_inlined_tables(
     Ok(created)
 }
 
-/// The inlined data table rows of `table_id` written at `snapshot_id` go to:
-/// its latest, as official's `LatestInlinedTableQuery` picks it, or, when it
-/// has none, a new one for a schema version the commit takes for it, as
-/// official's `WriteNewInlinedData` creates one. Official inserts into the
-/// latest table whatever its columns; when they are not `fields` the insert
-/// fails as official's does, unless this commit itself changed the table's
-/// columns (a schema-changing append), which gets a new table.
+/// The inlined data table rows of `table_id` written at `snapshot_id` go to,
+/// chosen and when needed created as official's `WriteNewInlinedData` does
+/// (see [`crate::metadata_writer::inlined_insert_table`]). A latest table that
+/// does not hold `fields` fails the insert, as official's insert into it fails.
 async fn inlined_insert_table(
     tx: &mut sqlx::Transaction<'_, sqlx::MySql>,
     pool: &MySqlPool,
@@ -3428,64 +4022,77 @@ async fn inlined_insert_table(
     snapshot_id: i64,
     fields: &[(String, DataType, String)],
 ) -> Result<(String, InlinedSystemColumns)> {
-    let latest: Option<String> = sqlx::query_scalar(
-        "SELECT table_name FROM ducklake_inlined_data_tables
-         WHERE table_id = ? ORDER BY schema_version DESC LIMIT 1",
-    )
-    .bind(table_id)
-    .fetch_optional(&mut **tx)
-    .await?;
-    if let Some(name) = latest {
-        // The transaction's snapshot may predate the table's DDL, so its
-        // layout is read on a connection of its own.
-        let mut connection = MySqlConnection::connect_with(&pool.connect_options()).await?;
-        let present: Vec<String> = sqlx::query_scalar(
-            "SELECT column_name FROM information_schema.columns
-             WHERE table_schema = DATABASE() AND table_name = ?
-             ORDER BY ordinal_position",
-        )
-        .bind(&name)
-        .fetch_all(&mut connection)
-        .await?;
-        let matches = present.len() == fields.len() + 3
-            && present[3..]
-                .iter()
-                .zip(fields)
-                .all(|(stored, (name, _, _))| stored == name);
-        if matches {
-            let system = inlined_table_layout(&mut connection, &name).await?.system;
-            create_declared_indexes(tx, &mut connection, table_id, &name, fields).await?;
-            return Ok((name, system));
-        }
-        let changed_now: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM ducklake_column
-                           WHERE table_id = ? AND (begin_snapshot = ? OR end_snapshot = ?))",
-        )
+    use crate::metadata_writer::{InlinedInsertState, InlinedInsertTable};
+    let latest: Option<(String, i64)> =
+        sqlx::query_as(crate::metadata_writer::SQL_LATEST_INLINED_TABLE)
+            .bind(table_id)
+            .fetch_optional(&mut **tx)
+            .await?;
+    let (creation, last_change, recorded, commit_schema_version, previous_schema_version): (
+        Option<i64>,
+        Option<i64>,
+        i64,
+        i64,
+        i64,
+    ) = sqlx::query_as(crate::metadata_writer::SQL_INLINED_INSERT_VERSIONS)
         .bind(table_id)
+        .bind(snapshot_id)
+        .bind(table_id)
+        .bind(snapshot_id)
+        .bind(snapshot_id)
         .bind(snapshot_id)
         .bind(snapshot_id)
         .fetch_one(&mut **tx)
         .await?;
-        if !changed_now {
-            return Err(crate::metadata_writer::inlined_table_shape_error(
-                &name,
-                present.len(),
-                fields.len() + 3,
-            ));
-        }
-    }
-    sqlx::query(
-        "UPDATE ducklake_snapshot SET schema_version = schema_version + 1 WHERE snapshot_id = ?",
-    )
-    .bind(snapshot_id)
-    .execute(&mut **tx)
-    .await?;
-    let schema_version: i64 =
-        sqlx::query_scalar("SELECT schema_version FROM ducklake_snapshot WHERE snapshot_id = ?")
-            .bind(snapshot_id)
-            .fetch_one(&mut **tx)
+    let target = crate::metadata_writer::inlined_insert_table(&InlinedInsertState {
+        latest,
+        creation,
+        last_change,
+        schema_changes: recorded > 0,
+        commit_schema_version,
+        previous_schema_version,
+    });
+    match target {
+        InlinedInsertTable::Latest(name) => {
+            // The transaction's snapshot may predate the table's DDL, so its
+            // layout is read on a connection of its own.
+            let mut connection = MySqlConnection::connect_with(&pool.connect_options()).await?;
+            let present: Vec<String> = sqlx::query_scalar(
+                "SELECT column_name FROM information_schema.columns
+                 WHERE table_schema = DATABASE() AND table_name = ?
+                 ORDER BY ordinal_position",
+            )
+            .bind(&name)
+            .fetch_all(&mut connection)
             .await?;
-    create_inlined_data_table(tx, pool, table_id, schema_version, fields).await
+            let matches = present.len() == fields.len() + 3
+                && present[3..]
+                    .iter()
+                    .zip(fields)
+                    .all(|(stored, (name, _, _))| stored == name);
+            if !matches {
+                return Err(crate::metadata_writer::inlined_table_shape_error(
+                    &name,
+                    present.len(),
+                    fields.len() + 3,
+                ));
+            }
+            let system = inlined_table_layout(&mut connection, &name).await?.system;
+            create_declared_indexes(tx, &mut connection, table_id, &name, fields).await?;
+            Ok((name, system))
+        },
+        InlinedInsertTable::New {
+            schema_version,
+            snapshot_schema_version,
+        } => {
+            sqlx::query("UPDATE ducklake_snapshot SET schema_version = ? WHERE snapshot_id = ?")
+                .bind(snapshot_schema_version)
+                .bind(snapshot_id)
+                .execute(&mut **tx)
+                .await?;
+            create_inlined_data_table(tx, pool, table_id, schema_version, fields).await
+        },
+    }
 }
 
 async fn mysql_inlined_index_columns(pool: &MySqlPool, table_id: i64) -> Result<Vec<String>> {
@@ -3625,9 +4232,12 @@ async fn commit_staged_inline(
                 system.end_snapshot,
                 column_list
             ));
-            let stored_row_id = match &write.inlined_row_ids {
-                Some(row_ids) => row_ids[written],
-                None => row_id,
+            let stored_row_id = match write.kept_inlined_row_id(written) {
+                Some(kept) => kept,
+                None => {
+                    row_id += 1;
+                    row_id - 1
+                },
             };
             query.push_bind(stored_row_id);
             query.push(", ").push_bind(snapshot_id);
@@ -3652,7 +4262,6 @@ async fn commit_staged_inline(
             }
             query.push(')');
             query.build().execute(&mut **tx).await?;
-            row_id += 1;
             written += 1;
         }
     }
@@ -3670,12 +4279,8 @@ async fn commit_staged_inline(
     let record_count = i64::try_from(record_count).map_err(|_| {
         crate::DuckLakeError::InvalidConfig("multi-table inline row count exceeds i64".to_string())
     })?;
-    // Preserved row ids were drawn when the rows were first written.
-    let advance = if write.inlined_row_ids.is_some() {
-        0
-    } else {
-        record_count
-    };
+    // Kept row ids were drawn when the rows were first written.
+    let advance = write.drawn_inlined_row_ids(record_count);
     sqlx::query(
         "UPDATE ducklake_table_stats
          SET next_row_id = next_row_id + ?, record_count = record_count + ?
@@ -3706,7 +4311,7 @@ async fn create_inlined_delete_table(pool: &MySqlPool, table_id: i64) -> Result<
 /// Record `deletes` in `ducklake_inlined_delete_<table_id>`, which
 /// [`create_inlined_delete_table`] created. Aborts when a target data file is
 /// no longer live; the caller has checked the table-level conflicts
-/// ([`table_conflict`]).
+/// ([`commit_conflict`]).
 async fn apply_inlined_file_deletes(
     tx: &mut sqlx::Transaction<'_, sqlx::MySql>,
     table_id: i64,
@@ -3732,19 +4337,6 @@ async fn apply_inlined_file_deletes(
                  catalog and retry the statement",
                 delete.data_file_id
             )));
-        }
-        let delete_file: Option<i64> = sqlx::query_scalar(
-            "SELECT delete_file_id FROM ducklake_delete_file
-             WHERE data_file_id = ? AND end_snapshot IS NULL",
-        )
-        .bind(delete.data_file_id)
-        .fetch_optional(&mut **tx)
-        .await?;
-        if delete_file != delete.expected_delete_file {
-            return Err(crate::metadata_writer::changed_delete_file_conflict(
-                delete.data_file_id,
-                base_snapshot,
-            ));
         }
     }
     let table = crate::metadata_provider::inlined_delete_table_name(table_id)?;
@@ -3773,7 +4365,8 @@ async fn apply_inlined_file_deletes(
 }
 
 /// End each of `files` at `snapshot_id`, leaving its live delete file as it
-/// is, as official's `DropDataFiles` does. Aborts when a file is no longer
+/// is, as official's `DropDataFiles` does; the commit lowers the table's
+/// statistics by them first (see [`apply_dropped_data_file_stats`]). Aborts when a file is no longer
 /// live or its live delete file changed.
 async fn drop_data_files(
     tx: &mut sqlx::Transaction<'_, sqlx::MySql>,
@@ -3992,7 +4585,7 @@ impl MetadataWriter for MySqlMetadataWriter {
     fn set_schema_setting(&self, schema_id: i64, key: &str, value: &str) -> Result<()> {
         // Option names are case-insensitive; official stores them lowercased.
         let key = key.to_ascii_lowercase();
-        let value = crate::metadata_writer::normalize_setting_value(&key, value)?;
+        let value = crate::metadata_writer::normalize_scoped_setting_value(&key, value)?;
         let value = value.as_str();
         self.block_on(async {
             let mut tx = self.pool.begin().await?;
@@ -4042,7 +4635,7 @@ impl MetadataWriter for MySqlMetadataWriter {
     fn set_table_setting(&self, table_id: i64, key: &str, value: &str) -> Result<()> {
         // Option names are case-insensitive; official stores them lowercased.
         let key = key.to_ascii_lowercase();
-        let value = crate::metadata_writer::normalize_setting_value(&key, value)?;
+        let value = crate::metadata_writer::normalize_scoped_setting_value(&key, value)?;
         let value = value.as_str();
         self.block_on(async {
             let mut tx = self.pool.begin().await?;
@@ -4364,6 +4957,11 @@ impl MetadataWriter for MySqlMetadataWriter {
                 });
             }
             let schema_version = bump_schema_version(&mut tx, snapshot_id).await?;
+            if crate::types::types_equal_canonical(&current_type, "float32")
+                && crate::types::types_equal_canonical(new_ducklake_type, "float64")
+            {
+                widen_float_column_stats(&mut tx, table_id, column_id, initial_default.as_deref()).await?;
+            }
             sqlx::query(
                 "UPDATE ducklake_column SET end_snapshot = ?
                  WHERE table_id = ? AND column_id = ? AND end_snapshot IS NULL",
@@ -4422,6 +5020,8 @@ impl MetadataWriter for MySqlMetadataWriter {
             // Transaction for atomicity: if column insertion fails, we don't leave
             // existing columns marked as ended.
             let mut tx = self.pool.begin().await?;
+            let catalog_columns = catalog_column_defs(columns)?;
+            reject_reserved_set_columns(&mut tx, table_id, &catalog_columns).await?;
 
             sqlx::query(
                 "UPDATE ducklake_column SET end_snapshot = ?
@@ -4434,12 +5034,18 @@ impl MetadataWriter for MySqlMetadataWriter {
 
             // Reserve a contiguous column_id block from the monotonic counter and
             // insert with explicit ids, keeping the allocator authoritative.
-            let catalog_columns = catalog_column_defs(columns)?;
             let n = catalog_columns.len() as i64;
             reserve_ids(&mut tx, "next_column_id", n).await?;
             let last_column_id = raise_column_ids_past_table(&mut tx, table_id, n).await?;
             let first_column_id = last_column_id - n + 1;
             let field_ids = (first_column_id..=last_column_id).collect::<Vec<_>>();
+            // Every column of the generation this call writes is new.
+            crate::metadata_writer::require_format_holds_new_columns(
+                &[],
+                &catalog_columns,
+                &field_ids,
+                catalog_inlined_system_columns(&mut *tx).await?,
+            )?;
             for (column, column_id) in catalog_columns.iter().zip(field_ids.iter()) {
                 let parent_id = column.parent_index.map(|index| field_ids[index]);
                 sqlx::query(
@@ -4846,8 +5452,13 @@ impl MetadataWriter for MySqlMetadataWriter {
         let system = self.block_on(catalog_inlined_system_columns(&self.pool))?;
         Ok(columns
             .iter()
-            .find(|column| system.conflicts_with(column))
+            .find(|column| system.reserves(column))
             .cloned())
+    }
+
+    fn reserves_ducklake_prefix(&self) -> Result<bool> {
+        let system = self.block_on(catalog_inlined_system_columns(&self.pool))?;
+        Ok(system.reserves_prefix())
     }
 
     fn supports_data_inlining(&self, schema: &arrow::datatypes::Schema) -> bool {
@@ -4909,13 +5520,16 @@ impl MetadataWriter for MySqlMetadataWriter {
         self.block_on(async {
             let mut tx = self.pool.begin().await?;
             let (snapshot_id, _schema_version) = insert_snapshot(&mut tx).await?;
-            // Official's table-level check: a drop, alter, compaction or insert
-            // of the table since `base_snapshot` refuses the delete.
+            // Official's check: a drop, alter or insert of the table since
+            // `base_snapshot`, or another delete or a compaction of the data
+            // file, refuses the delete.
             let ours = TableChanges {
                 deleted_from: true,
                 ..TableChanges::default()
             };
-            check_table_conflicts(&mut tx, table_id, base_snapshot, snapshot_id, ours).await?;
+            let files = FileChanges::of_delete(data_file_id, expected_prev_delete_file);
+            check_table_conflicts(&mut tx, table_id, base_snapshot, snapshot_id, ours, &files)
+                .await?;
             apply_delete_entry(
                 &mut tx,
                 table_id,
@@ -5018,10 +5632,10 @@ impl MetadataWriter for MySqlMetadataWriter {
                     ..TableChanges::default()
                 };
                 let source = deleted_files_table(&mut tx, table_id, deletes).await?;
-                check_table_conflicts(&mut tx, source, base_snapshot, snapshot_id, ours).await?;
+                let files = FileChanges::of_delete_entries(deletes);
+                check_table_conflicts(&mut tx, source, base_snapshot, snapshot_id, ours, &files)
+                    .await?;
             }
-            let sources = SourceFile::of_entries(deletes, false);
-            detect_new_inlined_deletes(&mut tx, table_id, base_snapshot, &sources).await?;
             let live_partition_id: Option<i64> = sqlx::query_scalar(
                 "SELECT partition_id FROM ducklake_partition_info
                  WHERE table_id = ? AND end_snapshot IS NULL",
@@ -5140,9 +5754,9 @@ impl MetadataWriter for MySqlMetadataWriter {
                 deleted_from: true,
                 ..TableChanges::default()
             };
-            check_table_conflicts(&mut tx, table_id, base_snapshot, snapshot_id, ours).await?;
-            let sources = SourceFile::of_entries(deletes, true);
-            detect_new_inlined_deletes(&mut tx, table_id, base_snapshot, &sources).await?;
+            let files = FileChanges::of_delete_entries(deletes);
+            check_table_conflicts(&mut tx, table_id, base_snapshot, snapshot_id, ours, &files)
+                .await?;
             for entry in deletes {
                 apply_delete_entry(&mut tx, table_id, base_snapshot, snapshot_id, entry).await?;
             }
@@ -5216,9 +5830,9 @@ impl MetadataWriter for MySqlMetadataWriter {
                 deleted_inlined: !inlined.is_empty(),
                 ..TableChanges::default()
             };
-            check_table_conflicts(&mut tx, table_id, base_snapshot, snapshot_id, ours).await?;
-            let sources = SourceFile::of_entries(positional, true);
-            detect_new_inlined_deletes(&mut tx, table_id, base_snapshot, &sources).await?;
+            let files = FileChanges::of_delete_entries(positional);
+            check_table_conflicts(&mut tx, table_id, base_snapshot, snapshot_id, ours, &files)
+                .await?;
             for entry in positional {
                 apply_delete_entry(&mut tx, table_id, base_snapshot, snapshot_id, entry).await?;
             }
@@ -5265,11 +5879,18 @@ impl MetadataWriter for MySqlMetadataWriter {
         self.block_on(async {
             let mut tx = self.pool.begin().await?;
             let (snapshot_id, _schema_version) = insert_snapshot(&mut tx).await?;
-            let source_files = sources
-                .iter()
-                .map(|source| SourceFile::any(source.data_file_id))
-                .collect::<Vec<_>>();
-            detect_new_inlined_deletes(&mut tx, table_id, base_snapshot, &source_files).await?;
+            // Official's check: a drop of the table, or another transaction's
+            // delete from, or compaction of, a source file refuses the
+            // compaction; changes to other files of the table do not.
+            check_table_conflicts(
+                &mut tx,
+                table_id,
+                base_snapshot,
+                snapshot_id,
+                TableChanges::compaction(),
+                &FileChanges::of_compaction(sources),
+            )
+            .await?;
             for source in sources {
                 let live: Option<i64> = sqlx::query_scalar(
                     "SELECT 1 FROM ducklake_data_file
@@ -5313,8 +5934,8 @@ impl MetadataWriter for MySqlMetadataWriter {
                     for query in [
                         format!(
                             "INSERT INTO ducklake_files_scheduled_for_deletion
-                                 (data_file_id, path, path_is_relative)
-                             SELECT df.data_file_id, {RESOLVED_PATH}, {REL_FLAG}
+                                 (data_file_id, path, path_is_relative, schedule_start)
+                             SELECT df.data_file_id, {RESOLVED_PATH}, {REL_FLAG}, UTC_TIMESTAMP(6)
                              FROM ducklake_data_file df
                              JOIN ducklake_table t ON t.table_id = df.table_id
                              JOIN ducklake_schema s ON s.schema_id = t.schema_id
@@ -5322,8 +5943,8 @@ impl MetadataWriter for MySqlMetadataWriter {
                         ),
                         format!(
                             "INSERT INTO ducklake_files_scheduled_for_deletion
-                                 (data_file_id, path, path_is_relative)
-                             SELECT df.delete_file_id, {RESOLVED_PATH}, {REL_FLAG}
+                                 (data_file_id, path, path_is_relative, schedule_start)
+                             SELECT df.delete_file_id, {RESOLVED_PATH}, {REL_FLAG}, UTC_TIMESTAMP(6)
                              FROM ducklake_delete_file df
                              JOIN ducklake_table t ON t.table_id = df.table_id
                              JOIN ducklake_schema s ON s.schema_id = t.schema_id
@@ -5392,8 +6013,14 @@ impl MetadataWriter for MySqlMetadataWriter {
                 .await?;
                 insert_partition_metadata(&mut tx, table_id, data_file_id, &output.file).await?;
             }
-            // `ducklake_table_stats` is left as it is, as official's compaction
-            // leaves it: `record_count` stays the gross count of rows ever inserted.
+            // `record_count` is left as it is, as official's compaction leaves
+            // it; the table's size is read back from its live files, as
+            // official's is.
+            sqlx::query(AssertSqlSafe(
+                crate::metadata_writer::refresh_table_size_sql(table_id),
+            ))
+            .execute(&mut *tx)
+            .await?;
             record_snapshot_changes(
                 &mut tx,
                 snapshot_id,
@@ -5433,8 +6060,10 @@ impl MetadataWriter for MySqlMetadataWriter {
             .bind(snapshot_id)
             .fetch_all(&mut *tx)
             .await?;
+            let files = FileChanges::of_flush(tables);
+            let other = other_file_changes(&mut tx, None, base_snapshot, &files).await?;
             if let Some(conflict) =
-                crate::metadata_writer::inlined_flush_table_conflict(tables, &changes)
+                crate::metadata_writer::inlined_flush_table_conflict(tables, &changes, &other)
             {
                 return Err(conflict);
             }
@@ -5542,7 +6171,7 @@ impl MetadataWriter for MySqlMetadataWriter {
                     .execute(&mut *tx)
                     .await?;
                     let fields = live_stat_fields(&mut tx, table.table_id).await?;
-                    merge_file_table_column_stats(
+                    merge_flushed_file_table_column_stats(
                         &mut tx,
                         table.table_id,
                         &fields,
@@ -5687,6 +6316,14 @@ impl MetadataWriter for MySqlMetadataWriter {
             if appended_rows.is_none() && appended_inlined == 0 {
                 return Ok(None);
             }
+            // The retired files leave the statistics as official's dropped
+            // files do; retired inlined rows leave them as they are.
+            if appended_rows.is_some() {
+                let (_, rows, bytes) =
+                    dropped_file_totals(&mut tx, table_id, "begin_snapshot > ?", base_snapshot)
+                        .await?;
+                apply_dropped_file_stats(&mut tx, table_id, rows, bytes).await?;
+            }
             sqlx::query(
                 "UPDATE ducklake_data_file SET end_snapshot = ?
                  WHERE table_id = ? AND end_snapshot IS NULL AND begin_snapshot > ?",
@@ -5709,8 +6346,6 @@ impl MetadataWriter for MySqlMetadataWriter {
                 .execute(&mut *tx)
                 .await?;
             }
-            // `ducklake_table_stats` is left as it is, as official's `DELETE`
-            // leaves it: `record_count` stays the gross count of rows ever inserted.
             let changes_made = match (appended_rows.is_some(), appended_inlined > 0) {
                 (true, true) => format!("deleted_from_table:{table_id},inlined_delete:{table_id}"),
                 (false, true) => format!("inlined_delete:{table_id}"),
@@ -5754,7 +6389,21 @@ impl MetadataWriter for MySqlMetadataWriter {
                 deleted_inlined: live_inlined > 0,
                 ..TableChanges::default()
             };
-            check_table_conflicts(&mut tx, table_id, base_snapshot, snapshot_id, ours).await?;
+            // Every data file the table had at `base_snapshot` is dropped.
+            let files = if has_live_data.is_some() {
+                FileChanges::truncated(
+                    sqlx::query_scalar::<_, i64>(AssertSqlSafe(FileChanges::truncated_sql(
+                        table_id,
+                        base_snapshot,
+                    )))
+                    .fetch_all(&mut *tx)
+                    .await?,
+                )
+            } else {
+                FileChanges::default()
+            };
+            check_table_conflicts(&mut tx, table_id, base_snapshot, snapshot_id, ours, &files)
+                .await?;
             let gross: Option<i64> = sqlx::query_scalar(
                 "SELECT CAST(COALESCE(SUM(record_count), 0) AS SIGNED) FROM ducklake_data_file WHERE table_id = ? AND end_snapshot IS NULL",
             )
@@ -5770,6 +6419,12 @@ impl MetadataWriter for MySqlMetadataWriter {
             .fetch_one(&mut *tx)
             .await?;
             let live_rows = (gross.unwrap_or(0) + live_inlined - deleted).max(0) as u64;
+            // The ended files leave the statistics as official's dropped files do.
+            let (files, rows, bytes) =
+                dropped_file_totals(&mut tx, table_id, "begin_snapshot >= ?", 0).await?;
+            if files > 0 {
+                apply_dropped_file_stats(&mut tx, table_id, rows, bytes).await?;
+            }
             sqlx::query(
                 "UPDATE ducklake_data_file SET end_snapshot = ?
                  WHERE table_id = ? AND end_snapshot IS NULL",
@@ -6050,15 +6705,6 @@ impl MetadataWriter for MySqlMetadataWriter {
                     }
                 }
             }
-            for write in writes {
-                detect_new_inlined_deletes(
-                    &mut tx,
-                    write.table_id,
-                    write.base_snapshot_id,
-                    &row_mutation_source_files(write),
-                )
-                .await?;
-            }
             let mut had_live_data = Vec::with_capacity(writes.len());
             for write in writes {
                 had_live_data.push(has_live_data(&mut tx, write.table_id).await?);
@@ -6111,34 +6757,35 @@ impl MetadataWriter for MySqlMetadataWriter {
                 }
             }
             for (write, (had_files, had_inlined_rows)) in writes.iter().zip(had_live_data) {
-                match &write.data {
-                    StagedTableData::Files(files) => {
-                        commit_staged_files(&mut tx, snapshot_id, write, files).await?;
-                    },
-                    StagedTableData::Inlined(batches) => {
-                        let (physical_name, system) = inline_layouts
-                            .get(&write.table_id)
-                            .cloned()
-                            .ok_or_else(|| {
-                                crate::DuckLakeError::Internal(format!(
-                                    "no inlined table was prepared for table {}",
-                                    write.table_id
-                                ))
-                            })?;
-                        commit_staged_inline(
-                            &mut tx,
-                            snapshot_id,
-                            write,
-                            batches,
-                            &physical_name,
-                            system,
-                        )
-                        .await?;
-                    },
-                    StagedTableData::None => {},
+                apply_dropped_data_file_stats(&mut tx, write.table_id, &write.dropped_files)
+                    .await?;
+                // Files commit before inlined rows, so inlined rows draw their row
+                // ids after every file's, as official's commit assigns them.
+                if let StagedTableData::Files(files) = &write.data {
+                    commit_staged_files(&mut tx, snapshot_id, write, files).await?;
                 }
                 if !write.inserted_files.is_empty() {
                     commit_staged_files(&mut tx, snapshot_id, write, &write.inserted_files).await?;
+                }
+                if let StagedTableData::Inlined(batches) = &write.data {
+                    let (physical_name, system) = inline_layouts
+                        .get(&write.table_id)
+                        .cloned()
+                        .ok_or_else(|| {
+                            crate::DuckLakeError::Internal(format!(
+                                "no inlined table was prepared for table {}",
+                                write.table_id
+                            ))
+                        })?;
+                    commit_staged_inline(
+                        &mut tx,
+                        snapshot_id,
+                        write,
+                        batches,
+                        &physical_name,
+                        system,
+                    )
+                    .await?;
                 }
                 for entry in &write.positional_deletes {
                     apply_delete_entry(
@@ -6220,7 +6867,15 @@ impl MetadataWriter for MySqlMetadataWriter {
                 deleted_inlined: true,
                 ..TableChanges::default()
             };
-            check_table_conflicts(&mut tx, table_id, base_snapshot, snapshot_id, ours).await?;
+            check_table_conflicts(
+                &mut tx,
+                table_id,
+                base_snapshot,
+                snapshot_id,
+                ours,
+                &FileChanges::default(),
+            )
+            .await?;
             let registered = inlined_tables(&mut tx, table_id)
                 .await?
                 .into_iter()
@@ -6624,12 +7279,17 @@ impl MetadataWriter for MySqlMetadataWriter {
     }
 
     fn end_table_files(&self, table_id: i64, snapshot_id: i64) -> Result<u64> {
-        // Used by WriteMode::Replace. `ducklake_table_stats` is left as it is, as
-        // official's `DELETE` leaves it: `record_count` stays the gross count of
-        // rows ever inserted, and `next_row_id` stays monotonic so historical
-        // snapshots still resolve uniquely.
+        // End-snapshotting every visible file lowers the table's statistics as
+        // official's dropped files do. `next_row_id` stays monotonic so
+        // historical snapshots still resolve uniquely.
         self.block_on(async {
             let mut tx = self.pool.begin().await?;
+
+            let (files, rows, bytes) =
+                dropped_file_totals(&mut tx, table_id, "begin_snapshot >= ?", 0).await?;
+            if files > 0 {
+                apply_dropped_file_stats(&mut tx, table_id, rows, bytes).await?;
+            }
 
             let result = sqlx::query(
                 "UPDATE ducklake_data_file SET end_snapshot = ?
@@ -6759,12 +7419,7 @@ impl MetadataWriter for MySqlMetadataWriter {
     }
 
     fn initialize_schema(&self) -> Result<()> {
-        self.block_on(async {
-            match catalog_state(&self.pool).await? {
-                CatalogState::Absent => upgrade_and_stamp(&self.pool).await,
-                state => require_writable(&state, "MySqlMetadataWriter::migrate"),
-            }
-        })
+        self.create_catalog(DuckLakeFormat::default())
     }
 
     fn begin_write_transaction(
@@ -6953,11 +7608,101 @@ async fn enforce_inline_partition_fence(
     Ok(())
 }
 
+/// Official's `MigrateRenamedFieldDefaults` in MySQL's multi-table `UPDATE`;
+/// see [`crate::metadata_writer::SQL_FORMAT_1_1_RENAMED_FIELD_DEFAULTS`].
+const SQL_FORMAT_1_1_RENAMED_FIELD_DEFAULTS: &str = "
+UPDATE ducklake_column AS renamed
+JOIN ducklake_column AS original
+  ON original.table_id = renamed.table_id AND original.column_id = renamed.column_id
+SET renamed.initial_default = original.initial_default,
+    renamed.default_value = original.default_value,
+    renamed.default_value_type = original.default_value_type,
+    renamed.default_value_dialect = original.default_value_dialect
+WHERE renamed.parent_column IS NOT NULL AND renamed.initial_default IS NULL
+AND original.initial_default IS NOT NULL AND original.begin_snapshot < renamed.begin_snapshot
+AND NOT EXISTS (
+    SELECT 1 FROM (SELECT table_id, column_id, initial_default, begin_snapshot
+                   FROM ducklake_column) later
+    WHERE later.table_id = original.table_id AND later.column_id = original.column_id
+    AND later.initial_default IS NOT NULL AND later.begin_snapshot > original.begin_snapshot
+    AND later.begin_snapshot < renamed.begin_snapshot
+)";
+
+/// Give the catalog tables the DuckLake 1.1 shape: what official's migration
+/// adds to a 1.0 catalog. Idempotent. MySQL commits each DDL statement, so an
+/// interrupted run is completed by running it again.
+async fn add_format_1_1(pool: &MySqlPool) -> Result<()> {
+    for (table, column, boolean) in crate::metadata_writer::FORMAT_1_1_COLUMNS {
+        let present: bool = sqlx::query_scalar(
+            "SELECT COUNT(*) > 0 FROM information_schema.columns
+             WHERE table_schema = DATABASE() AND table_name = ? AND column_name = ?",
+        )
+        .bind(table)
+        .bind(column)
+        .fetch_one(pool)
+        .await?;
+        if !present {
+            let column_type = if boolean {
+                "BOOLEAN"
+            } else {
+                "BIGINT"
+            };
+            sqlx::query(AssertSqlSafe(format!(
+                "ALTER TABLE {table} ADD COLUMN {column} {column_type}"
+            )))
+            .execute(pool)
+            .await?;
+        }
+    }
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS ducklake_view_column_tag (
+            view_id BIGINT,
+            column_name TEXT,
+            begin_snapshot BIGINT,
+            end_snapshot BIGINT,
+            `key` TEXT,
+            `value` TEXT
+        ) ENGINE = InnoDB",
+    )
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// The backend name migrations report under.
+const BACKEND: &str = "mysql";
+
+/// The name, within the database, of the MySQL named lock
+/// [`MySqlMetadataWriter::migrate_to_ducklake_format`] runs under. It is
+/// hashed as `name:database`, where a commit lock is `database:identity`, so
+/// no caller's commit identity can name it.
+const FORMAT_MIGRATION_LOCK: &str = "datafusion_ducklake_format_migration";
+
+/// The columns of the catalog's own tables, for reporting what a migration
+/// changed.
+async fn catalog_shape(pool: &MySqlPool) -> Result<crate::metadata_writer::CatalogShape> {
+    let columns: Vec<(String, String)> = sqlx::query_as(
+        "SELECT CAST(table_name AS CHAR), CAST(column_name AS CHAR)
+         FROM information_schema.columns WHERE table_schema = DATABASE()",
+    )
+    .fetch_all(pool)
+    .await?;
+    Ok(columns
+        .into_iter()
+        .filter(|(table, _)| crate::metadata_writer::in_catalog_shape(table))
+        .collect())
+}
+
 /// Create or upgrade every table, column and counter this writer uses, then
 /// record the layout ([`crate::catalog_version::Layout::stamp`]). Each step
 /// is idempotent, and the version is recorded last, so an interrupted run is
 /// completed by running it again.
-async fn upgrade_and_stamp(pool: &MySqlPool) -> Result<()> {
+///
+/// `create` is the format of a catalog to create in a database without one:
+/// its tables get that format's shape and it records the format. An existing
+/// catalog keeps its format, and one that records [`DUCKLAKE_FORMAT`] gets the
+/// tables and columns of that format it lacks.
+async fn upgrade_and_stamp(pool: &MySqlPool, create: Option<DuckLakeFormat>) -> Result<()> {
     // sqlx runs each query() as a single prepared statement on MySQL, so
     // create each table separately (see SQL_CREATE_TABLES).
     for ddl in SQL_CREATE_TABLES {
@@ -7164,7 +7909,29 @@ async fn upgrade_and_stamp(pool: &MySqlPool) -> Result<()> {
     )
     .execute(pool)
     .await?;
+    fill_snapshot_watermarks(pool).await?;
+    let recorded: Option<String> = sqlx::query_scalar(
+        "SELECT `value` FROM ducklake_metadata WHERE `key` = ? AND scope IS NULL",
+    )
+    .bind(DUCKLAKE_FORMAT_KEY)
+    .fetch_optional(pool)
+    .await?;
+    drop_schema_versions_unique(pool).await?;
+    if create.is_none() {
+        merge_unrecorded_inlined_stats(pool).await?;
+    }
+    let format = create.map(DuckLakeFormat::as_str).or(recorded.as_deref());
+    if format == Some(DUCKLAKE_FORMAT) {
+        add_format_1_1(pool).await?;
+    }
     let mut tx = pool.begin().await?;
+    if let Some(format) = create {
+        sqlx::query("INSERT INTO ducklake_metadata (`key`, `value`, scope) VALUES (?, ?, NULL)")
+            .bind(DUCKLAKE_FORMAT_KEY)
+            .bind(format.as_str())
+            .execute(&mut *tx)
+            .await?;
+    }
     for (key, value) in SINGLE_CATALOG.stamp() {
         sqlx::query("DELETE FROM ducklake_metadata WHERE `key` = ? AND scope IS NULL")
             .bind(key)
@@ -7177,6 +7944,173 @@ async fn upgrade_and_stamp(pool: &MySqlPool) -> Result<()> {
             .await?;
     }
     tx.commit().await?;
+    Ok(())
+}
+
+/// Give each snapshot a release before the id watermarks wrote its
+/// `next_catalog_id` and `next_file_id`, which official reads on every
+/// snapshot it time-travels to or expires; see
+/// [`crate::metadata_writer::snapshot_watermarks`]. Runs after the head's are
+/// raised, in one transaction, and sets only unset values, so running it
+/// again changes nothing.
+async fn fill_snapshot_watermarks(pool: &MySqlPool) -> Result<()> {
+    use crate::metadata_writer as shared;
+    let mut tx = pool.begin().await?;
+    let snapshots: Vec<i64> = sqlx::query_scalar(shared::SQL_SNAPSHOTS_WITHOUT_WATERMARKS)
+        .fetch_all(&mut *tx)
+        .await?;
+    if snapshots.is_empty() {
+        return Ok(());
+    }
+    let (catalog_head, file_head): (Option<i64>, Option<i64>) =
+        sqlx::query_as(shared::SQL_HEAD_WATERMARKS)
+            .fetch_one(&mut *tx)
+            .await?;
+    let catalog_ids: Vec<(i64, i64, i64)> = sqlx::query_as(shared::SQL_CATALOG_IDS_BY_SNAPSHOT)
+        .fetch_all(&mut *tx)
+        .await?;
+    let file_ids: Vec<(i64, i64, i64)> = sqlx::query_as(shared::SQL_FILE_IDS_BY_SNAPSHOT)
+        .fetch_all(&mut *tx)
+        .await?;
+    let catalog = shared::snapshot_watermarks(&snapshots, &catalog_ids, catalog_head.unwrap_or(0));
+    let file = shared::snapshot_watermarks(&snapshots, &file_ids, file_head.unwrap_or(0));
+    for update in shared::snapshot_watermark_updates(&snapshots, &catalog, &file) {
+        sqlx::query(AssertSqlSafe(update)).execute(&mut *tx).await?;
+    }
+    tx.commit().await?;
+    shared::log_migration_step(
+        BACKEND,
+        "migrate",
+        "record the id watermarks of earlier snapshots",
+        snapshots.len() as u64,
+        "snapshots",
+    );
+    Ok(())
+}
+
+/// Merge the rows of every live table's inlined data tables into the table's
+/// `ducklake_table_column_stats`, which a release before layout version 3
+/// gathered from data files alone, while official trusts them to cover the
+/// inlined rows too. Bounds only widen, so a table whose statistics already
+/// cover its inlined rows keeps them, and running it again changes nothing.
+/// See [`crate::metadata_writer::unrecorded_inlined_stats`]. One transaction
+/// per table. A table whose inlined rows cannot be read or merged does not
+/// stop the others: its column statistics are made unknown, which no reader
+/// prunes with, and a warning names it.
+async fn merge_unrecorded_inlined_stats(pool: &MySqlPool) -> Result<()> {
+    use crate::metadata_writer as shared;
+    let head: Option<i64> = sqlx::query_scalar("SELECT MAX(snapshot_id) FROM ducklake_snapshot")
+        .fetch_one(pool)
+        .await?;
+    let Some(head) = head else {
+        return Ok(());
+    };
+    let tables: Vec<i64> = sqlx::query_scalar(shared::SQL_LIVE_TABLES_WITH_INLINED_DATA)
+        .fetch_all(pool)
+        .await?;
+    let provider = crate::MySqlMetadataProvider::from_pool(pool.clone());
+    let mut merged_tables = 0u64;
+    let mut unknown_tables = 0u64;
+    for table_id in tables {
+        match merge_table_inlined_stats(pool, &provider, table_id, head).await {
+            Ok(merged) => merged_tables += u64::from(merged),
+            Err(error) => {
+                shared::log_unmerged_inlined_stats(BACKEND, table_id, &error);
+                sqlx::query(shared::SQL_FORGET_TABLE_COLUMN_STATS)
+                    .bind(table_id)
+                    .execute(pool)
+                    .await?;
+                unknown_tables += 1;
+            },
+        }
+    }
+    shared::log_migration_step(
+        BACKEND,
+        "migrate",
+        "merge inlined rows into table column statistics",
+        merged_tables,
+        "tables",
+    );
+    shared::log_migration_step(
+        BACKEND,
+        "migrate",
+        "make unknown the column statistics of tables whose inlined rows could not be merged",
+        unknown_tables,
+        "tables",
+    );
+    Ok(())
+}
+
+/// Merge the inlined rows of table `table_id` at snapshot `head` into its
+/// column statistics, in one transaction; `false` when it has none.
+async fn merge_table_inlined_stats(
+    pool: &MySqlPool,
+    provider: &crate::MySqlMetadataProvider,
+    table_id: i64,
+    head: i64,
+) -> Result<bool> {
+    use crate::metadata_provider::MetadataProvider;
+    use crate::metadata_writer as shared;
+    let inlined = provider.get_inlined_data_for_flush(table_id, head)?;
+    if inlined.is_empty() {
+        return Ok(false);
+    }
+    let mut tx = pool.begin().await?;
+    let next_row_id: Option<i64> =
+        sqlx::query_scalar("SELECT next_row_id FROM ducklake_table_stats WHERE table_id = ?")
+            .bind(table_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let whole = shared::inlined_rows_are_whole_table(
+        &load_table_stats(&mut tx, table_id).await?,
+        next_row_id,
+        &inlined,
+    );
+    for data in &inlined {
+        let stored = crate::stats_encode::StoredTableStats {
+            initialized: !whole,
+            ..load_table_stats(&mut tx, table_id).await?
+        };
+        let (fields, new) = shared::unrecorded_inlined_stats(&stored, data)?;
+        let new = [new];
+        let candidates = crate::stats_encode::null_only_candidates(&stored, &new);
+        let null_only = null_only_columns(&mut tx, table_id, candidates).await?;
+        let merged =
+            crate::stats_encode::merge_table_column_stats(stored, &null_only, &new, |id| {
+                shared::stat_kind_of(&fields, id)
+            });
+        store_table_column_stats(&mut tx, table_id, merged).await?;
+    }
+    tx.commit().await?;
+    Ok(true)
+}
+
+/// Drop the `UNIQUE (table_id, begin_snapshot)` index a release before layout
+/// version 3 declared on `ducklake_schema_versions`, which official's table
+/// does not have. Idempotent.
+async fn drop_schema_versions_unique(pool: &MySqlPool) -> Result<()> {
+    let indexes: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT CAST(index_name AS CHAR) FROM information_schema.statistics
+         WHERE table_schema = DATABASE() AND table_name = 'ducklake_schema_versions'
+           AND non_unique = 0",
+    )
+    .fetch_all(pool)
+    .await?;
+    for index in &indexes {
+        sqlx::query(AssertSqlSafe(format!(
+            "ALTER TABLE ducklake_schema_versions DROP INDEX {}",
+            quote_ident(index)
+        )))
+        .execute(pool)
+        .await?;
+    }
+    crate::metadata_writer::log_migration_step(
+        BACKEND,
+        "migrate",
+        "drop the unique constraint of ducklake_schema_versions",
+        indexes.len() as u64,
+        "tables",
+    );
     Ok(())
 }
 
@@ -7263,7 +8197,7 @@ mod tests {
         .await
         .unwrap();
         let sql = format!(
-            "SELECT row_id, begin_snapshot, value FROM {} ORDER BY row_id",
+            "SELECT _ducklake_row_id, _ducklake_begin_snapshot, value FROM {} ORDER BY _ducklake_row_id",
             quote_ident(&physical)
         );
         let rows: Vec<(i64, i64, i64)> = sqlx::query_as(AssertSqlSafe(sql))

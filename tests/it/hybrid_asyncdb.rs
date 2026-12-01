@@ -742,6 +742,12 @@ fn starts_query(sql: &str) -> bool {
         })
 }
 
+/// Whether `logical_type` is VARIANT or nests one.
+fn contains_variant(logical_type: &duckdb::core::LogicalTypeHandle) -> bool {
+    logical_type.id() == duckdb::core::LogicalTypeId::Variant
+        || (0..logical_type.num_children()).any(|i| contains_variant(&logical_type.child(i)))
+}
+
 /// Execute `sql` on DuckDB and render any result set it returns, DML row counts included.
 fn run_duckdb(conn: &Connection, sql: &str) -> Result<DBOutput<DefaultColumnType>, HybridError> {
     let mut stmt = match conn.prepare(sql) {
@@ -752,6 +758,35 @@ fn run_duckdb(conn: &Connection, sql: &str) -> Result<DBOutput<DefaultColumnType
         },
         Err(error) => return Err(error.into()),
     };
+    // The Rust client refuses to execute a statement returning a VARIANT column
+    // (`stats()` returns one). DuckDB's runner prints every value as its VARCHAR
+    // cast, so a query with such columns runs with those columns cast to VARCHAR.
+    let variant_columns: Vec<usize> = (0..stmt.column_count())
+        .filter(|&i| starts_query(sql) && contains_variant(&stmt.column_logical_type(i)))
+        .collect();
+    if !variant_columns.is_empty() {
+        drop(stmt);
+        let query = sql.trim().trim_end_matches(';');
+        // Column names are available only from an executed statement.
+        let names: Vec<String> = conn
+            .prepare(&format!("DESCRIBE {query}"))?
+            .query_map([], |row| row.get(0))?
+            .collect::<Result<_, _>>()?;
+        let casts: Vec<String> = variant_columns
+            .iter()
+            .map(|&i| {
+                let name = names[i].replace('"', "\"\"");
+                format!("CAST(\"{name}\" AS VARCHAR) AS \"{name}\"")
+            })
+            .collect();
+        return run_duckdb(
+            conn,
+            &format!(
+                "SELECT * REPLACE ({}) FROM ({query}) AS variant_as_varchar",
+                casts.join(", ")
+            ),
+        );
+    }
     let mut rows = stmt.query([])?;
     let mut output = Vec::new();
     let mut column_count = 0;
@@ -1839,6 +1874,35 @@ mod tests {
                 .any(|reason| reason.starts_with("virtual columns")),
             "DataFusion's own snapshot_id was answered, not replaced by NULL: {:?}",
             db.stats().duckdb_reads
+        );
+    }
+
+    /// A VARIANT column, alone or nested, renders as its VARCHAR cast; the other
+    /// columns keep their values and kinds.
+    #[test]
+    fn variant_columns_render_as_varchar() {
+        let conn = Connection::open_in_memory().unwrap();
+        let output = run_duckdb(
+            &conn,
+            "SELECT 7 AS n, stats(1) AS \"s\"\"x\", [stats(2)] AS l;",
+        )
+        .unwrap();
+        let DBOutput::Rows {
+            rows,
+            ..
+        } = output
+        else {
+            panic!("expected rows");
+        };
+        assert_eq!(
+            rows,
+            [[
+                format!("{NUMERIC_TAG}7"),
+                "{'approx_unique': 1, 'has_no_null': true, 'has_null': false, 'max': 1, 'min': 1}"
+                    .to_string(),
+                "[{'approx_unique': 1, 'has_no_null': true, 'has_null': false, 'max': 2, 'min': 2}]"
+                    .to_string(),
+            ]]
         );
     }
 

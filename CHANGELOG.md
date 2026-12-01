@@ -9,6 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `MetadataProvider::newest_snapshot_id`: the newest snapshot of the store; defaults to the
+  current snapshot. Wrappers should forward it.
+- `migrate_to_ducklake_format` on each single-catalog writer converts a catalog to DuckLake 1.1
+  with the steps of official's own migration. It is opt-in, and the only way to convert a
+  catalog an earlier release created: official's `AUTOMATIC_MIGRATION` leaves those as they are.
+- `new_with_init_format` on each single-catalog writer creates a catalog in DuckLake `1.0` or
+  `1.1` (`DuckLakeFormat`); `new_with_init` creates `1.1`.
+- `migrate` and `migrate_to_ducklake_format` report what they changed through `tracing`.
+- Reads what official stores in a DuckLake 1.1 catalog: a schema nested in another (`b` in `a` is
+  the schema `a.b`), `NULL`-typed columns, and files merged across schema versions.
 - Scans use leaf column statistics to prune files for predicates on struct fields. (#434)
 - `ColumnWriteOptions::bloom_filter` / `with_bloom_filter`: give a column a bloom filter, or none,
   whatever its dictionary, so a column of mostly distinct values can prune point lookups.
@@ -147,6 +157,55 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **BREAKING**: DuckDB `1.5.5` → `2.0.1` (`duckdb` crate `1.20001.0`), following the DuckLake
+  extension it ships. An older DuckDB cannot open a catalog file DuckDB 2.0.1 created.
+- **BREAKING**: single-catalog layout version 3, minimum version 3: snapshot and deletion times
+  are declared as official declares them, inlined `timestamptz` columns of a DuckDB-file catalog
+  are `TIMESTAMPTZ`, `ducklake_schema_versions` loses its unique constraint, table statistics
+  cover inlined rows, and every snapshot records its id watermarks, so official can time travel
+  to it. Stop every older release, then run the writer's `migrate` once; there is no rollback,
+  and release 0.9 does not check the version, so it must not open the catalog again.
+- **BREAKING**: the PostgreSQL multicatalog layout has the DuckLake 1.1 shape (multicatalog layout
+  version 3, minimum 3). Stop every reader and writer, then run `migrate_multicatalog_schema`
+  once; there is no rollback, and release 0.9 does not check the version.
+- **BREAKING**: a multicatalog read provider refuses a store that needs migrating with
+  `MigrationRequired`.
+- **BREAKING**: a new single-catalog catalog has the DuckLake 1.1 shape and records
+  `version = 1.1`, as one official creates, so DuckDB 1.5 cannot attach it; create a `1.0` one
+  with `new_with_init_format`. Existing catalogs stay `1.0` and writable.
+- **BREAKING** (behaviour): a `1.0` catalog refuses a new `TIMESTAMPTZ_NS` column, as official
+  does. Convert the catalog with `migrate_to_ducklake_format` to create one.
+- **BREAKING** (behaviour): writers commit nothing to a catalog that holds a nested schema.
+- **BREAKING** (behaviour): time travel to a timestamp later than the current time is refused
+  (`with_snapshot_at`, the change feeds), as official refuses it.
+- **BREAKING** (behaviour): the change feeds refuse an integer bound that names no snapshot
+  (past the head, expired or negative) with official's `No snapshot found at version N`; a window
+  that ends before it starts is empty when both exist. A catalog this crate created has no
+  snapshot 0. Multicatalog stores refuse only a negative id or one past the newest snapshot.
+- **BREAKING** (behaviour): in a DuckLake 1.1 catalog a new top-level column whose name starts
+  with `_ducklake_` is refused with inlining on or off, as official refuses it; a 1.0 catalog
+  keeps the earlier rule. `set_columns` applies the rule too.
+- **BREAKING** (behaviour): deletions conflict per data file, as official's do: a `DELETE` or
+  `UPDATE` conflicts with any other transaction's deletion from, or compaction of, a data file
+  it deletes from, whichever rows each deletes; changes to the table's other files do not.
+- **BREAKING** (behaviour): a delete of every row of a file that has no deletions ends the file.
+- **BREAKING** (behaviour): `set_option` reads option values as DuckDB 2.0.1 does, and
+  `rewrite_delete_threshold` refuses `NaN`.
+- **BREAKING** (behaviour): a partitioned insert writes its files, and draws their row ids, in
+  the order of their partition values, a NULL last, as official does; it was first-seen order.
+- **BREAKING** (behaviour): interval option values (`expire_older_than`, `delete_older_than`)
+  parse as DuckDB 2.0.1 parses them; fractions, mixed signs and overflow differ from before.
+- Expiring snapshots deletes the inlined rows no surviving snapshot can read and keeps the
+  expired snapshots' `ducklake_snapshot_changes` rows, as official does.
+- `list_snapshots`, `list_snapshot_changes` and `ExpiredSnapshot::snapshot_time` give UTC
+  `YYYY-MM-DD HH:MM:SS.ffffff` on every backend.
+- Inlined struct text that names a field twice fails to read, as DuckDB 2.0.1's cast fails.
+- **BREAKING**: in `stats_encode`, `ColumnStats::from_global` takes `has_rows`,
+  `GlobalColumnStat` gains `has_extra_stats`, `ColumnStats` gains `bounds_unknown`,
+  `InlinedColumnStat` gains `contains_nan`, and the three `merge_*_column_stats` functions take
+  the stored statistics.
+- **BREAKING** for `MetadataWriter` implementors and wrappers: forward the new
+  `reserves_ducklake_prefix`.
 - `ducklake_table_insertions` and the rows `ducklake_table_changes` reports skip the data files
   and row groups a filter rules out, with unchanged answers; official prunes no feed's files.
 - The change feeds read a window's inlined rows in pages of the session's `batch_size`; a plan
@@ -257,8 +316,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   of its rows was deleted, before its last row.
 - **BREAKING** for rollback to 0.9: 0.9 refuses `UPDATE` and `rowid` scans on a table holding
   inlined rows, which writers now produce by default. Flush inlined data before rolling back.
-- **BREAKING**: `DeleteFileInfo` gains a private field; build it with `DeleteFileInfo::new`,
-  and `with_deleted_positions` to commit it beside concurrent inlined deletions of other rows.
+- **BREAKING**: `DeleteFileInfo` gains a private field; build it with `DeleteFileInfo::new`.
 - **BREAKING**: `DuckLakeError` gains `CommitOutcomeUnknown` (`metadata-postgres`,
   `metadata-mysql`): a failed `COMMIT` that may have applied. Add an arm to exhaustive matches.
 - A rolling or partitioned session uploads each data file once it is finished, not all at
@@ -294,18 +352,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   records each deletion's snapshot, as official DuckLake does.
 - A `DELETE` or `UPDATE` that rewrites a delete file commits after concurrent commits to other
   tables or files instead of failing, its deletions dated to its own snapshot.
-- `DELETE` and `UPDATE` fail with a conflict when the table was inserted into, altered,
-  compacted or dropped since they read it, as official DuckLake's conflict check does.
-- A `DELETE` writing a delete file commits beside a concurrent inlined deletion of other rows
-  of the data file, as official DuckLake does; one of the same rows still aborts it.
-- A `DELETE` or `UPDATE` recording inlined deletions commits beside a delete file the data file
-  got since it read the table, as official DuckLake does; one of the same rows aborts it.
+- `DELETE` and `UPDATE` fail with a conflict when the table was inserted into, altered or
+  dropped since they read it, as official DuckLake's conflict check does.
 - **BREAKING**: appends, inlined inserts and `set_delete_file` fail on the concurrent changes
   official's conflict check refuses since an `Append`'s `base_snapshot`; concurrent appends
   still commit. Pass `WriteSetupResult::base_snapshot_id`.
 - A SQL `INSERT` checks for conflicts from the snapshot it was planned at.
-- `ducklake_table_stats.record_count` counts every row ever inserted, as official's does, and
-  `DuckLakeTable::statistics()` reports the table-wide row count and bounds as inexact.
+- `ducklake_table_stats.record_count` and `file_size_bytes` follow official's: they count every
+  row inserted and go down when files are dropped. `DuckLakeTable::statistics()` reports the
+  table-wide row count and bounds as inexact.
 - SQLite catalogs store inlined floats as text and declare inlined `UBIGINT` columns `VARCHAR`,
   as official does.
 - File statistics spell `BOOLEAN` bounds `0`/`1`, blob in hex and `TIME` as text, and cover a
@@ -339,6 +394,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `purge_orphaned_metadata_postgres` no longer deletes the change records of expired snapshots.
+- Multicatalog: a `DELETE` or `UPDATE` planned before a merge or flush of its table and run after
+  it conflicts, as on the other layouts.
+- Multicatalog expiry and cleanup by time no longer depend on the session time zone.
+- The SQLite provider lists snapshots of a catalog official wrote a snapshot time into.
+- MySQL `expire_snapshots` no longer needs a second pool connection inside its transaction.
+- A filter no longer skips a file whose column statistics record zero values and zero NULLs;
+  official reads those counts as unknown.
+- A `TIMESTAMPTZ` bound recorded without a UTC offset, from before the column had a zone, no
+  longer prunes files; official leaves it unknown.
+- `x = NaN` on a float column lists only the files that may hold NaN, as official does.
 - A data file's column statistics read from its Parquet footer no longer take a bound or count
   from the other row groups when one row group lacks it, as official records them: a row group
   with values but no min or max leaves the file without that bound, and a row group with no null
@@ -449,10 +515,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `0.0` no longer records a `-0.0` minimum.
 - A commit whose first file holds only NULLs of a column keeps the table-wide bounds of the
   files after it, as upstream main does, instead of storing a row DuckDB reads as all NULL.
-- A commit of a float file without bounds (NaN only) no longer stores a table-wide row with
-  neither bound, which DuckDB reads as holding no value and narrows; the column gets no row.
-- A `TIMESTAMPTZ` column's `year` partition records a year before 1 as DuckDB does (44 BC is
-  `44`, counting the era), not `-43`.
+- A commit of a float file without bounds (NaN only) no longer makes DuckDB read the column as
+  holding no value: the table-wide row it stores marks its bounds unknown.
 - SQLite catalogs never reuse a data or delete file id: a file written after expiry removed the
   highest-numbered one could take its id and lose rows to a deletion still recorded against it.
 - A merge or rewrite of a partitioned table writes its output to the Hive directory official

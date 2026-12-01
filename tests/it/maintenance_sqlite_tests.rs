@@ -225,6 +225,99 @@ fn three_generations(writer: &SqliteMetadataWriter) -> (i64, i64, i64, i64) {
     (s1.table_id, s1.snapshot_id, s2.snapshot_id, s3.snapshot_id)
 }
 
+/// The snapshot ids of `table`, in order.
+async fn snapshot_ids(pool: &SqlitePool, table: &str) -> Vec<i64> {
+    sqlx::query_scalar(AssertSqlSafe(format!(
+        "SELECT snapshot_id FROM {table} ORDER BY snapshot_id"
+    )))
+    .fetch_all(pool)
+    .await
+    .unwrap()
+}
+
+/// Expiry deletes the expired snapshots and keeps their
+/// `ducklake_snapshot_changes` rows, which a transaction that started before
+/// an expired snapshot still has to conflict with. Nothing removes them
+/// later: not the file cleanup, and not an expiry down to the head.
+#[tokio::test(flavor = "multi_thread")]
+async fn expire_keeps_the_change_rows_of_expired_snapshots() {
+    let h = setup().await;
+    let (_tid, s1, s2, s3) = three_generations(&h.writer);
+    let p = pool(&h).await;
+    let committed = snapshot_ids(&p, "ducklake_snapshot_changes").await;
+    for snapshot in [s1, s2, s3] {
+        assert!(
+            committed.contains(&snapshot),
+            "{snapshot} recorded no change"
+        );
+    }
+
+    h.writer
+        .expire_snapshots(ExpireCriteria::Versions(vec![s1, s2]))
+        .unwrap();
+    let live = snapshot_ids(&p, "ducklake_snapshot").await;
+    assert!(!live.contains(&s1) && !live.contains(&s2), "{live:?}");
+    assert_eq!(
+        snapshot_ids(&p, "ducklake_snapshot_changes").await,
+        committed,
+        "an expired snapshot lost its change row"
+    );
+
+    let store: Arc<dyn ObjectStore> = Arc::new(LocalFileSystem::new());
+    cleanup_old_files_sqlite(&h.writer, store, CleanupCriteria::All, false)
+        .await
+        .unwrap();
+    h.writer
+        .expire_snapshots(ExpireCriteria::OlderThan(
+            chrono::Utc::now() + chrono::Duration::days(1),
+        ))
+        .unwrap();
+    assert_eq!(snapshot_ids(&p, "ducklake_snapshot").await, vec![s3]);
+    assert_eq!(
+        snapshot_ids(&p, "ducklake_snapshot_changes").await,
+        committed
+    );
+}
+
+/// Official DuckDB, on a SQLite catalog of its own with the same history,
+/// leaves the same thing behind: every commit's change row, and only the
+/// surviving snapshots.
+#[cfg(feature = "metadata-duckdb")]
+#[tokio::test(flavor = "multi_thread")]
+async fn official_expire_keeps_the_change_rows_of_expired_snapshots() {
+    let temp = TempDir::new().unwrap();
+    let database = temp.path().join("official.db");
+    let data_path = temp.path().join("data");
+    std::fs::create_dir_all(&data_path).unwrap();
+    {
+        let conn = duckdb::Connection::open_in_memory().unwrap();
+        crate::common::ensure_ducklake_installed();
+        conn.execute_batch("INSTALL sqlite; LOAD sqlite; LOAD ducklake;")
+            .unwrap();
+        conn.execute_batch(&format!(
+            "ATTACH 'ducklake:sqlite:{}' AS lake (DATA_PATH '{}', DATA_INLINING_ROW_LIMIT 0);
+             CREATE TABLE lake.t (id BIGINT, name VARCHAR);
+             INSERT INTO lake.t VALUES (1, 'a');
+             INSERT INTO lake.t VALUES (2, 'b');
+             INSERT INTO lake.t VALUES (3, 'c');
+             CALL ducklake_expire_snapshots('lake', versions => [1, 2, 3]);
+             CALL ducklake_cleanup_old_files('lake', cleanup_all => true);
+             CALL ducklake_expire_snapshots('lake', older_than => now());",
+            database.display(),
+            data_path.display()
+        ))
+        .unwrap();
+    }
+    let p = SqlitePool::connect(&format!("sqlite:{}", database.display()))
+        .await
+        .unwrap();
+    assert_eq!(snapshot_ids(&p, "ducklake_snapshot").await, vec![4]);
+    assert_eq!(
+        snapshot_ids(&p, "ducklake_snapshot_changes").await,
+        vec![0, 1, 2, 3, 4]
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn expire_by_version_schedules_orphaned_file() {
     let h = setup().await;

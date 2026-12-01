@@ -359,10 +359,10 @@ pub(crate) async fn restores_appends(make: MakeLake) {
     assert_eq!(again, RestoreResult::default());
     assert_eq!(lake.head(), head);
 
-    // A file added since the mark with at most the limit's live rows stays
-    // live, its rows deleted inlined, as official's `DELETE` deletes them;
-    // so does one with a deletion inlined already, and one whose rows are
-    // all deleted is left alone.
+    // A file added since the mark with no deletion ends whole, as official's
+    // `DELETE` of all its rows ends it. One with a deletion already stays
+    // live and its other rows are deleted, and one a `DELETE` ended is left
+    // alone.
     let mark = lake.head();
     let deletes = lake.inlined_deletes("t");
     lake.append_parquet("t", &batch(30..=32, "s")).await;
@@ -376,9 +376,9 @@ pub(crate) async fn restores_appends(make: MakeLake) {
         .unwrap();
     let files = lake.data_files("t");
     let result = restore_and_check(&lake, "t", mark).await;
-    assert_eq!(counts(&result), (3 + 9, 0, 0));
-    assert_eq!(lake.data_files("t"), files, "no file ended");
-    assert_eq!(lake.inlined_deletes("t"), deletes + 1 + 3 + 3);
+    assert_eq!(counts(&result), (3 + 9, 0, 1));
+    assert_eq!(lake.data_files("t"), files - 1, "the file with no deletion");
+    assert_eq!(lake.inlined_deletes("t"), deletes + 1);
     assert_eq!(lake.delete_files("t"), 1, "the file with 9 live rows");
 }
 

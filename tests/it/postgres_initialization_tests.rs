@@ -146,7 +146,7 @@ async fn reset(pool: &PgPool) {
 /// Forget the layout version under `key`, as an earlier release left none. The
 /// test may have dropped `ducklake_metadata` itself.
 async fn forget_layout_version(pool: &PgPool, key: &str) {
-    let _ = sqlx::query("DELETE FROM ducklake_metadata WHERE key = $1")
+    let _ = sqlx::query("DELETE FROM ducklake_metadata WHERE key = $1 OR ($1 = 'datafusion_ducklake_version' AND key = 'version')")
         .bind(key)
         .execute(pool)
         .await;
@@ -321,8 +321,13 @@ async fn single_catalog_migration_restores_every_relation() {
     initialize_single(&pool).await.unwrap();
     let created = relations(&pool).await;
 
+    // Migration brings a catalog an earlier release created to this layout
+    // and keeps its DuckLake format, so it creates no table only 1.1 has.
+    const FORMAT_1_1_ONLY: &str = "ducklake_view_column_tag";
+    assert!(created.contains(&(FORMAT_1_1_ONLY.to_string(), false)));
+
     let mut missing = Vec::new();
-    for (name, index) in &created {
+    for (name, index) in created.iter().filter(|(name, _)| name != FORMAT_1_1_ONLY) {
         let kind = if *index {
             "INDEX"
         } else {
@@ -496,7 +501,10 @@ async fn single_catalog_migration_restores_added_columns() {
 }
 
 /// A store an earlier release left, with no layout version, is refused by
-/// every writer of either layout until it is migrated, once.
+/// every writer of either layout until it is migrated, once. A multicatalog
+/// store is refused by its read provider too: its migration is several
+/// transactions, and a store without the layout version may be partly
+/// converted.
 #[tokio::test(flavor = "multi_thread")]
 #[cfg_attr(all(feature = "skip-tests-with-docker", target_os = "macos"), ignore)]
 async fn an_earlier_release_store_is_refused_until_migrated() {
@@ -562,7 +570,10 @@ async fn an_earlier_release_store_is_refused_until_migrated() {
         matches!(managed, Err(DuckLakeError::MigrationRequired(_))),
         "{managed:?}"
     );
-    assert!(read.is_ok(), "{read:?}");
+    assert!(
+        matches!(read, Err(DuckLakeError::MigrationRequired(_))),
+        "{read:?}"
+    );
     assert!(
         matches!(initialized, Err(DuckLakeError::MigrationRequired(_))),
         "{initialized:?}"
@@ -954,9 +965,16 @@ async fn a_layout_version_1_store_is_migrated_to_the_stats_column_index() {
         .unwrap();
 
         assert!(indexed, "{layout}");
+        use datafusion_ducklake::catalog_version::{
+            LAYOUT_VERSION, MIN_VERSION, MULTICATALOG_LAYOUT_VERSION, MULTICATALOG_MIN_VERSION,
+        };
+        let (min, current) = match layout {
+            "multicatalog" => (MULTICATALOG_MIN_VERSION, MULTICATALOG_LAYOUT_VERSION),
+            _ => (MIN_VERSION, LAYOUT_VERSION),
+        };
         assert_eq!(
             versions,
-            [(min_key, "1".to_string()), (key.to_string(), "2".to_string())],
+            [(min_key, min.to_string()), (key.to_string(), current.to_string())],
             "{layout}"
         );
     }

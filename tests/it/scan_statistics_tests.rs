@@ -729,8 +729,8 @@ async fn duckdb_written_catalog_is_read_correctly() {
     };
     let version = String::from_utf8_lossy(&version.stdout).to_string();
     assert!(
-        version.contains("v1.5.5"),
-        "fixture must be built by the pinned DuckDB CLI (CI installs v1.5.5), found: {version}"
+        version.contains("v2.0.1"),
+        "fixture must be built by the pinned DuckDB CLI (CI installs v2.0.1), found: {version}"
     );
 
     let temp = TempDir::new().unwrap();
@@ -778,9 +778,9 @@ async fn duckdb_written_catalog_is_read_correctly() {
     let extension = String::from_utf8_lossy(&extension.stdout)
         .trim()
         .to_string();
-    assert_eq!(
-        extension, "d8a1881e",
-        "fixture must be written by the oracle ducklake extension"
+    assert!(
+        extension.starts_with("08089b16"),
+        "fixture must be written by the oracle ducklake extension, found: {extension}"
     );
 
     // The bound DuckDB stored must be a truncated prefix — otherwise this

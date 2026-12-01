@@ -51,7 +51,7 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 tempfile = { version = "3.14", optional = true }
 
 # Metadata providers (optional)
-duckdb = { version = "1.10505.0", optional = true }
+duckdb = { version = "1.20001.0", optional = true }
 sqlx = { version = "0.9", features = ["runtime-tokio"], optional = true }
 
 [dev-dependencies]
@@ -176,5 +176,9 @@ path = "tests/it/main.rs"
 # Scope note: `[profile]` is honoured only from the workspace root, so this
 # applies to builds of this workspace — CI and contributors — and is ignored by
 # downstream consumers, who pick their own profile.
+# `debug = false` keeps the engine a release build: libduckdb-sys defines DuckDB's
+# `DEBUG` whenever Cargo's `DEBUG` is on, and a debug engine aborts on allocator
+# accounting as soon as it loads a release-built extension such as `ducklake`.
 [profile.dev.package.libduckdb-sys]
 opt-level = 3
+debug = false

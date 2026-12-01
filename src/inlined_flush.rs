@@ -859,7 +859,7 @@ async fn write_inlined_table(
 
     let data_column_ids = field_ids(&data.columns);
     // Official's flush takes `hive_file_pattern` like an insert does (DuckDB
-    // 1.5.6, ducklake 664400c5); an encrypted catalog is refused before this,
+    // 2.0.1, ducklake 664400c5); an encrypted catalog is refused before this,
     // so the setting alone decides.
     let hive = table.write_options().hive_file_pattern.unwrap_or(true);
     let mut files = Vec::new();

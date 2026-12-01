@@ -30,9 +30,9 @@ concurrency:
 env:
   RUST_BACKTRACE: 1
   CARGO_TERM_COLOR: always
-  DUCKDB_CLI_VERSION: "1.5.5"
-  DUCKDB_CLI_MACOS_SHA256: "cbd6e7d472c33083db32e1e78d71ab9eefb32da872c349423294de370b8f4ca9"
-  DUCKDB_CLI_LINUX_SHA256: "c61f21485e6e41d3a0c28ce9904ea18346309cf427b4cf9479bc3564348dc885"
+  DUCKDB_CLI_VERSION: "2.0.1"
+  DUCKDB_CLI_MACOS_SHA256: "9d6ea079e8c3b5698f559fc64e7e5e43dd21a51e8a618b29b18de4716299ca40"
+  DUCKDB_CLI_LINUX_SHA256: "b676268be4d39e4e41a904442c9796c9914e645cc085c7505f048f2c992b5eca"
   RUSTC_WRAPPER: "sccache"
   # Incremental artifacts are useless on a fresh CI runner and inflate the target
   # directory that the cache below has to carry, so keep them out of it. (This is
@@ -242,11 +242,11 @@ jobs:
         if: steps.changes.outputs.code == 'true' && runner.os == 'macOS'
         shell: bash
         run: |
-          duckdb_archive="$RUNNER_TEMP/duckdb.gz"
+          duckdb_archive="$RUNNER_TEMP/duckdb.tar.gz"
           curl --fail --location --retry 3 --output "$duckdb_archive" \
-            "https://github.com/duckdb/duckdb/releases/download/v${DUCKDB_CLI_VERSION}/duckdb_cli-osx-universal.gz"
+            "https://github.com/duckdb/duckdb/releases/download/v${DUCKDB_CLI_VERSION}/duckdb-cli-osx-universal.tar.gz"
           printf '%s  %s\n' "$DUCKDB_CLI_MACOS_SHA256" "$duckdb_archive" | shasum -a 256 -c -
-          gzip --decompress --stdout "$duckdb_archive" > "$RUNNER_TEMP/duckdb"
+          tar -xzf "$duckdb_archive" -C "$RUNNER_TEMP" duckdb
           chmod +x "$RUNNER_TEMP/duckdb"
           echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
           "$RUNNER_TEMP/duckdb" --version
@@ -638,11 +638,11 @@ jobs:
       - name: Install DuckDB CLI
         shell: bash
         run: |
-          duckdb_archive="$RUNNER_TEMP/duckdb.gz"
+          duckdb_archive="$RUNNER_TEMP/duckdb.tar.gz"
           curl --fail --location --retry 3 --output "$duckdb_archive" \
-            "https://github.com/duckdb/duckdb/releases/download/v${DUCKDB_CLI_VERSION}/duckdb_cli-linux-amd64.gz"
+            "https://github.com/duckdb/duckdb/releases/download/v${DUCKDB_CLI_VERSION}/duckdb-cli-linux-amd64.tar.gz"
           printf '%s  %s\n' "$DUCKDB_CLI_LINUX_SHA256" "$duckdb_archive" | shasum -a 256 -c -
-          gzip --decompress --stdout "$duckdb_archive" > "$RUNNER_TEMP/duckdb"
+          tar -xzf "$duckdb_archive" -C "$RUNNER_TEMP" duckdb
           chmod +x "$RUNNER_TEMP/duckdb"
           echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
           "$RUNNER_TEMP/duckdb" --version

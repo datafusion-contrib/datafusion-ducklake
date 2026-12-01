@@ -169,7 +169,7 @@ async fn version_timestamp_and_same_second_cdc_select_snapshots() {
         .await
         .unwrap_err()
         .to_string();
-    assert!(invalid_version.contains("Snapshot 999999 does not exist"));
+    assert!(invalid_version.contains("No snapshot found at version 999999"));
     let invalid_timestamp = function_context
         .sql(
             "SELECT * FROM ducklake_table_at(\

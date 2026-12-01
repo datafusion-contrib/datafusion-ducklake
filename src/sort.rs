@@ -846,7 +846,7 @@ mod tests {
         let key = |name: &str| {
             SortField::column(0, name, SortDirection::Asc, NullOrder::NullsLast).expression
         };
-        // As the DuckDB 1.5.5 CLI stores `SET SORTED BY (...)`.
+        // As the DuckDB 2.0.1 CLI stores `SET SORTED BY (...)`.
         assert_eq!(key("id"), "id");
         assert_eq!(key("ID"), "ID");
         assert_eq!(key("x1"), "x1");

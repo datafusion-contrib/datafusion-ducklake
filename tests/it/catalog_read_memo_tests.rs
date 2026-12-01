@@ -111,6 +111,11 @@ impl MetadataProvider for CountingProvider {
         self.count("list_snapshots");
         self.inner.list_snapshots()
     }
+    fn snapshot_ids_between(&self, from_snapshot: i64, through_snapshot: i64) -> Result<Vec<i64>> {
+        self.count("snapshot_ids_between");
+        self.inner
+            .snapshot_ids_between(from_snapshot, through_snapshot)
+    }
     fn list_snapshot_changes(&self) -> Result<Vec<SnapshotChangeMetadata>> {
         self.count("list_snapshot_changes");
         self.inner.list_snapshot_changes()
@@ -2210,12 +2215,19 @@ const INLINED_DELETIONS: &[&str] = &[
     "DELETE FROM lake.t WHERE id IN (3, 7)",
 ];
 
-/// The change feeds over every snapshot of `t`, each as the deletions it shows.
-const DELETION_FEEDS: &[&str] = &[
-    "SELECT id, change_type FROM ducklake_table_deletions('main.t', 0, 1000) ORDER BY id",
-    "SELECT id, change_type FROM ducklake_table_changes('main.t', 0, 1000) \
-     WHERE change_type = 'delete' ORDER BY id",
-];
+/// The change feeds over every snapshot of `t` through `head`, each as the
+/// deletions it shows.
+fn deletion_feeds(head: i64) -> [String; 2] {
+    [
+        format!(
+            "SELECT id, change_type FROM ducklake_table_deletions('main.t', 0, {head}) ORDER BY id"
+        ),
+        format!(
+            "SELECT id, change_type FROM ducklake_table_changes('main.t', 0, {head}) \
+             WHERE change_type = 'delete' ORDER BY id"
+        ),
+    ]
+}
 
 /// A flush that moves only inlined deletions commits between a change feed's
 /// read of the delete files and its read of the inlined deletions. It writes a
@@ -2224,9 +2236,12 @@ const DELETION_FEEDS: &[&str] = &[
 /// in neither place. Read in one, the feed shows each deletion once.
 async fn flush_between_a_change_feeds_reads(backend: &Backend) -> anyhow::Result<()> {
     let mut wrong = Vec::new();
-    for feed in DELETION_FEEDS {
+    for feed in 0..2 {
         let lake = backend.lake(10, INLINED_DELETIONS).await?;
         let counting = lake.provider().await?;
+        // The catalog's head before the flush: the feeds end there.
+        let (_, head) = table_at_head(&counting)?;
+        let feed = &deletion_feeds(head)[feed];
         let ctx = SessionContext::new();
         datafusion_ducklake::register_ducklake_functions(&ctx, Arc::new(counting.clone()));
         let expected = query(&ctx, feed).await?;

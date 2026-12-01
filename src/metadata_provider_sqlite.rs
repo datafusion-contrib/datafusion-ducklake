@@ -30,7 +30,7 @@ use crate::metadata_provider::{SQL_FILE_SCHEMA_VERSION, SQL_NEXT_FILE_ID};
 use crate::partition::PartitionSpec;
 use crate::sort::SortSpec;
 use crate::stats_encode::{is_canonical_date, is_canonical_timestamp, is_canonical_timestamptz};
-use crate::stats_filter::{StatsFilter, StatsLiteral, StatsSqlDialect};
+use crate::stats_filter::{StatKind, StatsFilter, StatsLiteral, StatsSqlDialect, known_count_sql};
 use arrow::array::{
     ArrayRef, BinaryArray, BinaryViewArray, BooleanArray, Float32Array, Float64Array, Int8Array,
     Int16Array, Int32Array, Int64Array, LargeBinaryArray, RecordBatch, StringViewArray, UInt8Array,
@@ -41,7 +41,6 @@ use datafusion::scalar::ScalarValue;
 use sqlx::AssertSqlSafe;
 use sqlx::Row;
 use sqlx::sqlite::{Sqlite, SqliteConnection, SqlitePool, SqlitePoolOptions, SqliteRow};
-use sqlx::types::chrono::NaiveDateTime;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 
@@ -105,6 +104,25 @@ fn decode_table_file(row: &SqliteRow, snapshot_id: i64) -> Result<DuckLakeTableF
         // pre-partition behaviour. Per-key values are filled in by the caller.
         partition_id: row.try_get(18).unwrap_or(None),
         partition_values: Vec::new(),
+    })
+}
+
+/// A `ducklake_schema` row, with the parent a DuckLake 1.1 catalog records
+/// for a nested schema.
+fn schema_row(row: &sqlx::sqlite::SqliteRow) -> Result<crate::metadata_provider::SchemaRow> {
+    let parent_schema_id = match row.try_get::<Option<i64>, _>("parent_schema_id") {
+        Ok(parent) => parent,
+        Err(sqlx::Error::ColumnNotFound(_)) => None,
+        Err(error) => return Err(error.into()),
+    };
+    Ok(crate::metadata_provider::SchemaRow {
+        schema: SchemaMetadata {
+            schema_id: row.try_get("schema_id")?,
+            schema_name: row.try_get("schema_name")?,
+            path: row.try_get("path")?,
+            path_is_relative: row.try_get("path_is_relative")?,
+        },
+        parent_schema_id,
     })
 }
 
@@ -1713,7 +1731,7 @@ impl MetadataProvider for SqliteMetadataProvider {
     fn list_snapshots(&self) -> Result<Vec<SnapshotMetadata>> {
         block_on(async {
             let rows = sqlx::query(
-                "SELECT s.snapshot_id, s.snapshot_time, s.schema_version
+                "SELECT s.snapshot_id, CAST(s.snapshot_time AS TEXT), s.schema_version
                  FROM ducklake_snapshot s
                  ORDER BY s.snapshot_id",
             )
@@ -1723,9 +1741,11 @@ impl MetadataProvider for SqliteMetadataProvider {
             rows.into_iter()
                 .map(|row| {
                     let snapshot_id: i64 = row.try_get(0)?;
-                    let timestamp: Option<NaiveDateTime> = row.try_get(1)?;
-                    let timestamp_str = timestamp
-                        .map(|ts: NaiveDateTime| ts.format("%Y-%m-%d %H:%M:%S%.6f").to_string());
+                    // The stored text carries the UTC offset of the session
+                    // that wrote it, or none in a catalog before layout
+                    // version 3; either is listed as its UTC time.
+                    let stored: Option<String> = row.try_get(1)?;
+                    let timestamp_str = stored.map(crate::metadata_provider::listed_snapshot_time);
 
                     Ok(SnapshotMetadata {
                         snapshot_id,
@@ -1797,7 +1817,9 @@ impl MetadataProvider for SqliteMetadataProvider {
                 .map(|row| {
                     Ok(SnapshotChangeMetadata {
                         snapshot_id: row.try_get("snapshot_id")?,
-                        timestamp: row.try_get("snapshot_time")?,
+                        timestamp: row
+                            .try_get::<Option<String>, _>("snapshot_time")?
+                            .map(crate::metadata_provider::listed_snapshot_time),
                         changes_made: row.try_get("changes_made")?,
                         author: row.try_get("author")?,
                         commit_message: row.try_get("commit_message")?,
@@ -1835,24 +1857,15 @@ impl MetadataProvider for SqliteMetadataProvider {
     fn list_schemas(&self, snapshot_id: i64) -> Result<Vec<SchemaMetadata>> {
         block_on(async {
             let rows = sqlx::query(
-                "SELECT schema_id, schema_name, path, path_is_relative FROM ducklake_schema
+                "SELECT * FROM ducklake_schema
                  WHERE ? >= begin_snapshot AND (? < end_snapshot OR end_snapshot IS NULL)",
             )
             .bind(snapshot_id)
             .bind(snapshot_id)
             .fetch_all(&mut *self.connection().await?)
             .await?;
-
-            rows.into_iter()
-                .map(|row| {
-                    Ok(SchemaMetadata {
-                        schema_id: row.try_get(0)?,
-                        schema_name: row.try_get(1)?,
-                        path: row.try_get(2)?,
-                        path_is_relative: row.try_get(3)?,
-                    })
-                })
-                .collect()
+            let rows = rows.iter().map(schema_row).collect::<Result<Vec<_>>>()?;
+            Ok(crate::metadata_provider::schemas_by_path(rows))
         })
     }
 
@@ -2367,9 +2380,11 @@ impl MetadataProvider for SqliteMetadataProvider {
                 })
             };
 
+            let value_count = known_count_sql("stats.", StatKind::ValueCount);
+            let null_count = known_count_sql("stats.", StatKind::NullCount);
             let statistics = match sqlx::query(AssertSqlSafe(format!(
                 "SELECT stats.data_file_id, stats.column_id,
-                        stats.column_size_bytes, stats.value_count, stats.null_count,
+                        stats.column_size_bytes, {value_count}, {null_count},
                         stats.min_value, stats.max_value, stats.contains_nan
                  FROM ducklake_file_column_stats AS stats
                  INNER JOIN ducklake_data_file AS data
@@ -3129,8 +3144,9 @@ impl MetadataProvider for SqliteMetadataProvider {
 
     fn get_schema_by_name(&self, name: &str, snapshot_id: i64) -> Result<Option<SchemaMetadata>> {
         block_on(async {
-            let row = sqlx::query(
-                "SELECT schema_id, schema_name, path, path_is_relative FROM ducklake_schema
+            let mut connection = self.connection().await?;
+            let rows = sqlx::query(
+                "SELECT * FROM ducklake_schema
                  WHERE schema_name = ?
                    AND ? >= begin_snapshot
                    AND (? < end_snapshot OR end_snapshot IS NULL)",
@@ -3138,18 +3154,25 @@ impl MetadataProvider for SqliteMetadataProvider {
             .bind(name)
             .bind(snapshot_id)
             .bind(snapshot_id)
-            .fetch_optional(&mut *self.connection().await?)
+            .fetch_all(&mut *connection)
             .await?;
-
-            match row {
-                Some(r) => Ok(Some(SchemaMetadata {
-                    schema_id: r.try_get(0)?,
-                    schema_name: r.try_get(1)?,
-                    path: r.try_get(2)?,
-                    path_is_relative: r.try_get(3)?,
-                })),
-                None => Ok(None),
+            let rows = rows.iter().map(schema_row).collect::<Result<Vec<_>>>()?;
+            if let Some(schema) = crate::metadata_provider::top_level_schema(rows) {
+                return Ok(Some(schema));
             }
+            if !name.contains('.') {
+                return Ok(None);
+            }
+            let rows = sqlx::query(
+                "SELECT * FROM ducklake_schema
+                 WHERE ? >= begin_snapshot AND (? < end_snapshot OR end_snapshot IS NULL)",
+            )
+            .bind(snapshot_id)
+            .bind(snapshot_id)
+            .fetch_all(&mut *connection)
+            .await?;
+            let rows = rows.iter().map(schema_row).collect::<Result<Vec<_>>>()?;
+            Ok(crate::metadata_provider::nested_schema_at(rows, name))
         })
     }
 
@@ -3917,7 +3940,10 @@ mod tests {
         );
         // The raw stats, which the fail-open `IS NULL` disjuncts read, then one
         // column per conversion the condition needs.
-        assert!(sql.cte.contains("min_value, max_value, value_count"));
+        assert!(sql.cte.contains(
+            "min_value, max_value, CASE WHEN value_count = 0 AND null_count = 0 THEN NULL \
+             ELSE value_count END AS value_count"
+        ));
         assert!(sql.cte.contains("WHERE column_id = 7 AND table_id = 42)"));
         assert!(
             sql.joins
@@ -3958,7 +3984,10 @@ mod tests {
         let filter = lower_predicate(&predicate, &schema, &columns).expect("lowered");
         let sql = stats_filter_sql(Some(&filter), 1, true).expect("rendered");
         println!("CONDITIONS:{}", sql.conditions);
-        assert!(sql.cte.contains("min_value, value_count, contains_nan"));
+        assert!(sql.cte.contains(
+            "min_value, CASE WHEN value_count = 0 AND null_count = 0 THEN NULL \
+             ELSE value_count END AS value_count, contains_nan"
+        ));
         assert!(
             sql.conditions
                 .contains("(col_2_stats.contains_nan IS NULL OR col_2_stats.contains_nan <> 0)")

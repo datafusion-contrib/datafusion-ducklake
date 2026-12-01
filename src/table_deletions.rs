@@ -185,8 +185,7 @@ pub(crate) fn change_type_literal(change_type: &str) -> Arc<dyn PhysicalExpr> {
 }
 
 /// The delete records a change feed over a window reads, selected as official
-/// DuckLake's `GetTableDeletions` selects them (upstream main after the
-/// extension this crate pins).
+/// DuckLake's `GetTableDeletions` selects them.
 #[derive(Debug, Default)]
 pub(crate) struct WindowDeletions {
     /// Every delete file with `begin_snapshot <= end`, and every data file

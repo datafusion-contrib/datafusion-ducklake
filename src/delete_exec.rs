@@ -7,13 +7,15 @@
 //!
 //! - **Filtered delete** (a `WHERE` clause): for each live data file, resolve
 //!   the physical row positions matching the predicate and record them as
-//!   official DuckLake's `DuckLakeDelete::FlushDelete` does: within the scoped
-//!   `data_inlining_row_limit` they go to `ducklake_inlined_delete_<table_id>`;
-//!   above it, a file they empty is dropped and any other gets a new delete
-//!   file. Matching inlined rows are ended. Everything commits in one snapshot.
+//!   official DuckLake's `DuckLakeDelete::FlushDelete` does: a file without a
+//!   delete file is dropped when they are all of its rows; otherwise, within
+//!   the scoped `data_inlining_row_limit` they go to
+//!   `ducklake_inlined_delete_<table_id>`; above it, a file they empty is
+//!   dropped and any other gets a new delete file. Matching inlined rows are
+//!   ended. Everything commits in one snapshot.
 //! - **Delete-all** (no `WHERE`): every live row is recorded the same way (a
-//!   file without inlined deletions over the limit is dropped without reading
-//!   its delete file) and every inlined row is ended, in one snapshot. On a
+//!   file that is dropped is dropped without reading its delete file) and
+//!   every inlined row is ended, in one snapshot. On a
 //!   writer without staged row mutations it is a metadata-only truncate that
 //!   ends every live data file.
 //!
@@ -425,7 +427,6 @@ async fn run_delete(
     if capable && (!inlined_rows.is_empty() || deletions.needs_staged_commit()) {
         commit_row_deletes(
             &table,
-            state,
             &table_writer,
             schema_name,
             table_name,
@@ -550,14 +551,15 @@ impl FileDeletions {
     /// deleted already) from `target`, as official DuckLake's
     /// `DuckLakeDelete::FlushDelete` does (`ducklake_delete.cpp`):
     ///
-    /// - at most the scoped `inline_limit` (when positive) go to
+    /// - a file without a live delete file is dropped when the positions are
+    ///   all of its rows, however few they are;
+    /// - otherwise at most the scoped `inline_limit` (when positive) go to
     ///   `ducklake_inlined_delete_<table_id>`;
     /// - otherwise, when the file has a live delete file, a new one carries its
     ///   positions with their snapshots and the new ones at the snapshot the
     ///   commit is expected to take, replacing it; when that would delete
     ///   every row of the file, the file is dropped instead;
-    /// - otherwise a new delete file holds the positions, or the file is
-    ///   dropped when they are all of its rows.
+    /// - otherwise a new delete file holds the positions.
     ///
     /// Deletions a file has in `ducklake_inlined_delete_<table_id>` are not
     /// counted towards dropping it, as official does not count them.
@@ -576,6 +578,18 @@ impl FileDeletions {
         if positions.is_empty() {
             return Ok(());
         }
+        let deletes_every_row = |count: usize| {
+            target
+                .record_count
+                .is_some_and(|rows| usize::try_from(rows).is_ok_and(|rows| rows == count))
+        };
+        if target.delete_file.is_none() && deletes_every_row(positions.len()) {
+            self.dropped.push(DroppedDataFile {
+                data_file_id: target.data_file_id,
+                expected_delete_file: None,
+            });
+            return Ok(());
+        }
         if inline_limit > 0 && positions.len() <= inline_limit {
             self.inlined.push(InlinedFileDelete {
                 data_file_id: target.data_file_id,
@@ -584,19 +598,7 @@ impl FileDeletions {
             });
             return Ok(());
         }
-        let deletes_every_row = |count: usize| {
-            target
-                .record_count
-                .is_some_and(|rows| usize::try_from(rows).is_ok_and(|rows| rows == count))
-        };
         let Some((delete_file_id, existing)) = target.delete_file else {
-            if deletes_every_row(positions.len()) {
-                self.dropped.push(DroppedDataFile {
-                    data_file_id: target.data_file_id,
-                    expected_delete_file: None,
-                });
-                return Ok(());
-            }
             let delete = table_writer
                 .write_delete_file(schema_name, table_name, target.data_file_path, &positions)
                 .await
@@ -670,53 +672,12 @@ impl FileDeletions {
     }
 }
 
-/// Reads the live delete file of one of `table`'s data files at the
-/// catalog's latest snapshot, for a commit whose inlined deletions met a
-/// delete file their statement did not read.
-pub(crate) struct LatestDeleteFiles<'a> {
-    pub(crate) table: &'a DuckLakeTable,
-    pub(crate) state: &'a dyn Session,
-}
-
-impl crate::table_writer::DeleteFilePositions for LatestDeleteFiles<'_> {
-    fn live_delete_file<'a>(
-        &'a self,
-        table_id: i64,
-        data_file_id: i64,
-    ) -> futures::future::BoxFuture<'a, crate::Result<Option<crate::table_writer::LiveDeleteFile>>>
-    {
-        Box::pin(async move {
-            let provider = self.table.provider();
-            let snapshot = provider.get_current_snapshot()?;
-            let file = provider
-                .get_table_files_for_select(table_id, snapshot)?
-                .into_iter()
-                .find(|file| file.data_file_id == data_file_id);
-            let Some(file) = file else {
-                return Ok(None);
-            };
-            let (Some(delete_file_id), Some(delete_file)) = (file.delete_file_id, file.delete_file)
-            else {
-                return Ok(None);
-            };
-            let positions = self
-                .table
-                .read_delete_file_entries(self.state, &delete_file)
-                .await?
-                .into_keys()
-                .collect();
-            Ok(Some((delete_file_id, positions)))
-        })
-    }
-}
-
 /// Commit a `DELETE` that ends inlined rows, records inlined file deletions,
 /// rewrites delete files or drops data files, as one staged write in one
 /// snapshot.
 #[allow(clippy::too_many_arguments)]
 async fn commit_row_deletes(
     table: &DuckLakeTable,
-    state: &dyn Session,
     table_writer: &DuckLakeTableWriter,
     schema_name: &str,
     table_name: &str,
@@ -724,12 +685,7 @@ async fn commit_row_deletes(
     deletions: FileDeletions,
     inlined_rows: Vec<InlinedRowRef>,
 ) -> DataFusionResult<()> {
-    let latest = LatestDeleteFiles {
-        table,
-        state,
-    };
     let mut transaction = table_writer.transaction();
-    transaction.set_delete_file_positions(&latest);
     transaction
         .stage_row_mutation(
             schema_name,
@@ -758,10 +714,11 @@ async fn commit_row_deletes(
 
 /// `DELETE` without `WHERE` on a writer that stages row mutations, as official
 /// DuckLake deletes every row: each data file's live rows are recorded through
-/// [`FileDeletions::record`] — inlined when they number at most
-/// `inline_limit`, else the file is dropped when no deletion of it is inlined,
-/// or gets a delete file when one is — and every live inlined row is ended, all
-/// in one snapshot.
+/// [`FileDeletions::record`] — a file with neither a delete file nor an
+/// inlined deletion is dropped; otherwise they are inlined when they number at
+/// most `inline_limit`, else the file is dropped when no deletion of it is
+/// inlined, or gets a delete file when one is — and every live inlined row is
+/// ended, all in one snapshot.
 #[allow(clippy::too_many_arguments)]
 async fn delete_all(
     table: &DuckLakeTable,
@@ -817,7 +774,7 @@ async fn delete_all(
         total += live as u64;
         // `live` is positive here; one that does not fit `usize` exceeds any limit.
         let over_limit = usize::try_from(live).map_or(true, |live| live > inline_limit);
-        if inlined.is_none() && (inline_limit == 0 || over_limit) {
+        if inlined.is_none() && (tf.delete_file_id.is_none() || inline_limit == 0 || over_limit) {
             // Every remaining row is deleted, so the file is dropped; its
             // positions need not be read.
             deletions.dropped.push(DroppedDataFile {
@@ -856,7 +813,6 @@ async fn delete_all(
     }
     commit_row_deletes(
         table,
-        state,
         table_writer,
         schema_name,
         table_name,

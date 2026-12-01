@@ -2128,10 +2128,10 @@ impl InlinedChanges {
 
 /// The snapshots of the inclusive window that rewrote data files of
 /// `table_id` (`rewrite_delete:<table_id>` in the snapshot change ledger), as
-/// official DuckLake's `GetTableRewriteSnapshots` reads them (upstream main
-/// after the extension this crate pins). A rewrite changes no row, so the
-/// change feeds report nothing for it: not the data files it ends, not the
-/// files it writes, and not the rows of its outputs a merge later carries.
+/// official DuckLake's `GetTableRewriteSnapshots` reads them. A rewrite
+/// changes no row, so the change feeds report nothing for it: not the data
+/// files it ends, not the files it writes, and not the rows of its outputs a
+/// merge later carries.
 /// A provider without a change ledger records no rewrite.
 pub(crate) fn rewrite_snapshots(
     provider: &dyn MetadataProvider,
@@ -2191,10 +2191,9 @@ impl InlinedFileDeletesOfFile {
 /// the window holds for it, and reads an inlined-only file on its own. A data
 /// file retired in the window takes its inlined deletions with its retirement
 /// alone, which reports them at their own snapshots and every other row of the
-/// file at the retirement's (official's `GetTableDeletions`, upstream main
-/// after the extension this crate pins). The same file reached by several
-/// delete records and not retired takes its inlined deletions once, with the
-/// first.
+/// file at the retirement's (official's `GetTableDeletions`). The same file
+/// reached by several delete records and not retired takes its inlined
+/// deletions once, with the first.
 ///
 /// Grouped by sorting the window's deletions in place, so each file's
 /// positions are allocated once at their exact size and charged to the plan's

@@ -866,8 +866,8 @@ async fn mysql_writer_completion_matches_sqlite_contracts() {
     .fetch_one(&pool)
     .await
     .unwrap();
-    // Retiring leaves the gross count of rows ever inserted.
-    assert_eq!(restore_state, (Some(restore_snapshot), 5, 5));
+    // The retired file's three rows leave the count; row ids are kept.
+    assert_eq!(restore_state, (Some(restore_snapshot), 2, 5));
 
     let promote = writer
         .begin_write_transaction("main", "promote", &columns, WriteMode::Append)
@@ -961,15 +961,15 @@ async fn mysql_truncate_ends_inline_only_table() {
     let state: (i64, i64, i64, i64) = sqlx::query_as(AssertSqlSafe(format!(
         "SELECT
             (SELECT MAX(snapshot_id) FROM ducklake_snapshot),
-            (SELECT COUNT(*) FROM `{physical}` WHERE end_snapshot IS NULL),
-            (SELECT COUNT(*) FROM `{physical}` WHERE end_snapshot = {truncate_snapshot}),
+            (SELECT COUNT(*) FROM `{physical}` WHERE _ducklake_end_snapshot IS NULL),
+            (SELECT COUNT(*) FROM `{physical}` WHERE _ducklake_end_snapshot = {truncate_snapshot}),
             (SELECT record_count FROM ducklake_table_stats WHERE table_id = {})",
         setup.table_id
     )))
     .fetch_one(&pool)
     .await
     .unwrap();
-    // A truncate leaves the gross count of rows ever inserted.
+    // Ended inlined rows stay in the count: no file was dropped.
     assert_eq!(state, (truncate_snapshot, 0, 2, 2));
     // Official records the inlined rows it ended, and no Parquet deletion.
     assert_eq!(
@@ -983,6 +983,61 @@ async fn mysql_truncate_ends_inline_only_table() {
             .unwrap(),
         0
     );
+}
+
+/// Snapshot expiry runs on a writer whose pool holds one connection: every
+/// read of its transaction, the inlined data registry's existence included,
+/// is on the transaction's own connection. It deletes the inlined rows no
+/// surviving snapshot reads.
+#[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(all(feature = "skip-tests-with-docker", target_os = "macos"), ignore)]
+async fn mysql_expire_snapshots_runs_on_a_one_connection_pool() {
+    let container = Mysql::default().start().await.unwrap();
+    let port = container.get_host_port_ipv4(3306).await.unwrap();
+    let conn_str = format!("mysql://root@127.0.0.1:{port}/test");
+    MySqlMetadataWriter::new_with_init(&conn_str)
+        .await
+        .unwrap()
+        .set_data_path("file:///tmp/ducklake_data/")
+        .unwrap();
+    let writer = MySqlMetadataWriter::with_max_connections(&conn_str, 1)
+        .await
+        .unwrap();
+    let (setup, commit) = append_inlined(&writer, &[1, 2]);
+    let removed = writer
+        .commit_truncate(setup.table_id, "main", "t", commit.snapshot_id)
+        .unwrap();
+    assert_eq!(removed, 2);
+
+    let expired = tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        tokio::task::spawn_blocking(move || {
+            let expired =
+                writer.expire_snapshots(ExpireCriteria::Versions(vec![commit.snapshot_id]));
+            (writer, expired)
+        }),
+    )
+    .await
+    .expect("expiry waited for a second pool connection")
+    .unwrap();
+    let (_writer, expired) = expired;
+    let expired = expired.unwrap();
+    assert_eq!(
+        expired
+            .iter()
+            .map(|snapshot| snapshot.snapshot_id)
+            .collect::<Vec<_>>(),
+        vec![commit.snapshot_id]
+    );
+
+    let pool = sqlx::MySqlPool::connect(&conn_str).await.unwrap();
+    let physical = inlined_table(&pool, setup.table_id).await;
+    // The rows lived in `[commit, truncate)`, which holds no snapshot now.
+    let rows: i64 = sqlx::query_scalar(AssertSqlSafe(format!("SELECT COUNT(*) FROM `{physical}`")))
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(rows, 0);
 }
 
 /// TRUNCATE of a mixed table retires the parquet files AND ends the inlined
@@ -1002,16 +1057,17 @@ async fn mysql_truncate_retires_files_and_ends_inline_rows() {
     let state: (Option<i64>, i64, i64, i64) = sqlx::query_as(AssertSqlSafe(format!(
         "SELECT
             (SELECT end_snapshot FROM ducklake_data_file WHERE path = 'base.parquet'),
-            (SELECT COUNT(*) FROM `{physical}` WHERE end_snapshot IS NULL),
-            (SELECT COUNT(*) FROM `{physical}` WHERE end_snapshot = {truncate_snapshot}),
+            (SELECT COUNT(*) FROM `{physical}` WHERE _ducklake_end_snapshot IS NULL),
+            (SELECT COUNT(*) FROM `{physical}` WHERE _ducklake_end_snapshot = {truncate_snapshot}),
             (SELECT record_count FROM ducklake_table_stats WHERE table_id = {})",
         setup.table_id
     )))
     .fetch_one(&pool)
     .await
     .unwrap();
-    // A truncate leaves the gross count of rows ever inserted.
-    assert_eq!(state, (Some(truncate_snapshot), 0, 2, 5));
+    // The dropped file's three rows leave the count; the two ended inlined
+    // rows stay in it.
+    assert_eq!(state, (Some(truncate_snapshot), 0, 2, 2));
     assert_eq!(
         changes_made(&pool, truncate_snapshot).await,
         Some(format!(
@@ -1053,8 +1109,8 @@ async fn mysql_commit_deletes_mixes_positional_and_inlined_in_one_snapshot() {
     let state: (i64, Option<i64>, Option<i64>, i64) = sqlx::query_as(AssertSqlSafe(format!(
         "SELECT
             (SELECT begin_snapshot FROM ducklake_delete_file WHERE path = 'delete-1.parquet'),
-            (SELECT end_snapshot FROM `{physical}` WHERE row_id = 3),
-            (SELECT end_snapshot FROM `{physical}` WHERE row_id = 4),
+            (SELECT _ducklake_end_snapshot FROM `{physical}` WHERE _ducklake_row_id = 3),
+            (SELECT _ducklake_end_snapshot FROM `{physical}` WHERE _ducklake_row_id = 4),
             (SELECT record_count FROM ducklake_table_stats WHERE table_id = {})",
         setup.table_id
     )))
@@ -1065,7 +1121,7 @@ async fn mysql_commit_deletes_mixes_positional_and_inlined_in_one_snapshot() {
         state,
         (commit.snapshot_id, Some(commit.snapshot_id), None, 5),
         "delete file begins at the commit, inline row 3 ends there, row 4 stays \
-         live, and the gross count is left as it was"
+         live, and the count is left as it was: no file was dropped"
     );
     assert_eq!(
         changes_made(&pool, commit.snapshot_id).await,
@@ -1454,10 +1510,12 @@ async fn mysql_migrate_fixes_directory_paths_once() {
         .await
         .unwrap();
     // An earlier release recorded no layout version.
-    sqlx::query("DELETE FROM ducklake_metadata WHERE `key` = 'datafusion_ducklake_version'")
-        .execute(&pool)
-        .await
-        .unwrap();
+    sqlx::query(
+        "DELETE FROM ducklake_metadata WHERE `key` IN ('datafusion_ducklake_version', 'version')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
 
     for _ in 0..2 {
         MySqlMetadataWriter::migrate(&conn_str).await.unwrap();
@@ -1501,10 +1559,12 @@ async fn mysql_refuses_a_catalog_until_migrated() {
         mysql_stamped(&pool, LAYOUT_VERSION_KEY).await,
         mysql_stamped(&pool, MIN_VERSION_KEY).await,
     );
-    sqlx::query("DELETE FROM ducklake_metadata WHERE `key` = 'datafusion_ducklake_version'")
-        .execute(&pool)
-        .await
-        .unwrap();
+    sqlx::query(
+        "DELETE FROM ducklake_metadata WHERE `key` IN ('datafusion_ducklake_version', 'version')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
 
     let refused = MySqlMetadataWriter::new(&conn_str).await;
     MySqlMetadataWriter::migrate(&conn_str).await.unwrap();
@@ -1566,7 +1626,7 @@ async fn mysql_refuses_a_catalog_until_migrated() {
 async fn mysql_stamp(pool: &MySqlPool, version: u64, min_version: u64) {
     use datafusion_ducklake::catalog_version::{LAYOUT_VERSION_KEY, MIN_VERSION_KEY};
     for (key, value) in [(LAYOUT_VERSION_KEY, version), (MIN_VERSION_KEY, min_version)] {
-        sqlx::query("DELETE FROM ducklake_metadata WHERE `key` = ?")
+        sqlx::query("DELETE FROM ducklake_metadata WHERE `key` IN (?, 'version')")
             .bind(key)
             .execute(pool)
             .await

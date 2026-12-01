@@ -1,5 +1,5 @@
 //! `UPDATE` and `DELETE` under data inlining, differential against official
-//! DuckLake (DuckDB 1.5.5).
+//! DuckLake (DuckDB 2.0.1).
 //!
 //! Each scenario builds the same table twice — with DuckDB in an official
 //! catalog and with this crate in its own — then applies one statement history
@@ -55,6 +55,19 @@ impl Metadata {
         }
     }
 
+    /// The `ATTACH` options official DuckLake needs to find this catalog.
+    /// DuckDB 2.0.1 looks for a MySQL catalog in a schema named `main` unless
+    /// `METADATA_SCHEMA` names the database.
+    pub(crate) fn ducklake_attach_options(&self) -> String {
+        match self {
+            Self::Mysql {
+                database,
+                ..
+            } => format!(", METADATA_SCHEMA '{database}'"),
+            _ => String::new(),
+        }
+    }
+
     /// Attach the metadata database itself as `m` in a DuckDB connection.
     pub(crate) fn attach_raw(&self, connection: &duckdb::Connection) {
         let sql = match self {
@@ -97,9 +110,10 @@ pub(crate) fn attach_lake(
 ) {
     connection
         .execute_batch(&format!(
-            "ATTACH '{}' AS lake (DATA_PATH '{}/'{})",
+            "ATTACH '{}' AS lake (DATA_PATH '{}/'{}{})",
             metadata.ducklake_uri(),
             data.display(),
+            metadata.ducklake_attach_options(),
             if read_only {
                 ", READ_ONLY"
             } else {
@@ -211,8 +225,8 @@ fn raw_dump_with(query: impl Fn(&str) -> Vec<String>) -> RawDump {
         ..RawDump::default()
     };
     for line in query(
-        "SELECT snapshot_id, coalesce(changes_made, '') FROM m.ducklake_snapshot_changes \
-         ORDER BY snapshot_id",
+        "SELECT snapshot_id, coalesce(CAST(changes_made AS VARCHAR), '') \
+         FROM m.ducklake_snapshot_changes ORDER BY snapshot_id",
     ) {
         let (id, changes) = line.split_once(',').unwrap();
         dump.changes.push((int(id), changes.to_string()));
@@ -1589,9 +1603,8 @@ mod conflicts {
 /// A `DELETE` that rewrites a delete file dates its deletions to the snapshot
 /// after the one it read. When other snapshots commit first, it re-dates them
 /// to its actual commit snapshot and retries; a concurrent rewrite of the same
-/// delete file still conflicts. Official DuckLake (1.5.5) instead commits the
-/// deletions dated to the snapshot after its read, and lets two concurrent
-/// rewrites of one delete file both commit, leaving two live delete files.
+/// delete file still conflicts. Official DuckLake dates the deletions to its
+/// commit snapshot too.
 pub(crate) mod redate {
     use super::*;
     use datafusion::physical_plan::{ExecutionPlan, collect};
@@ -1725,9 +1738,9 @@ pub(crate) mod redate {
     }
 
     /// Official's conflict check (`CheckForConflicts`): a `DELETE` or `UPDATE`
-    /// of a table another transaction inserted into, altered or compacted
-    /// since the statement read it aborts, without retrying or committing;
-    /// one official lets through commits.
+    /// of a table another transaction inserted into or altered, or whose data
+    /// file it rewrote, since the statement read it aborts, without retrying
+    /// or committing; one official lets through commits.
     pub(crate) async fn conflicting_change_to_the_same_table(
         side: &CrateSide,
         statement: &str,
@@ -1756,7 +1769,10 @@ pub(crate) mod redate {
             assert_eq!(side.provider.get_current_snapshot().unwrap(), head + 1);
             return;
         }
-        let error = result.unwrap_err().to_string();
+        let error = match result {
+            Ok(_) => panic!("{statement} after {change:?} from {setup_kind:?} committed"),
+            Err(error) => error.to_string(),
+        };
         assert!(
             error.to_lowercase().contains("conflict"),
             "{statement} after {change:?}: {error}"
@@ -1885,7 +1901,8 @@ pub(crate) mod redate {
     /// moves an inlined deletion of a Parquet row into a delete file, which
     /// deletes from the table as official's flush does (`AddDeletes`), so a
     /// change official's `delete from table` check refuses aborts it, worded as
-    /// `conflict` (`None` when it commits). Otherwise it moves inlined rows.
+    /// `conflict` (`None` when it commits, as beside a merge of the table's
+    /// other data files). Otherwise it moves inlined rows.
     pub(crate) async fn flush_after_concurrent_change(
         side: &CrateSide,
         file_deletion: bool,
@@ -1971,7 +1988,12 @@ pub(crate) mod redate {
         match conflict {
             None => {
                 result.unwrap_or_else(|e| panic!("flush after {change:?}: {e}"));
-                assert!(changes.contains("inline_flush:"), "{changes}");
+                let recorded = if file_deletion {
+                    "deleted_from_table:"
+                } else {
+                    "inline_flush:"
+                };
+                assert!(changes.contains(recorded), "{changes}");
             },
             Some(described) => {
                 let error = result.unwrap_err().to_string();
@@ -1986,8 +2008,9 @@ pub(crate) mod redate {
     }
 
     /// [`flush_after_concurrent_change`]'s cases: official's `delete from
-    /// table` check refuses a concurrent insert, alter or merge; its flush
-    /// check refuses none of the inserts.
+    /// table` check refuses a concurrent insert or alter, and a merge of other
+    /// data files of the table refuses nothing; its flush check refuses none
+    /// of the inserts.
     pub(crate) const FLUSH_CASES: [(bool, SameTableChange, Option<&str>); 6] = [
         (
             true,
@@ -2000,14 +2023,15 @@ pub(crate) mod redate {
             Some("inserted into it"),
         ),
         (true, SameTableChange::Alter, Some("altered it")),
-        (true, SameTableChange::Merge, Some("compacted it")),
+        (true, SameTableChange::Merge, None),
         (false, SameTableChange::InlinedInsert, None),
         (false, SameTableChange::ParquetInsert, None),
     ];
 
     /// Statements and same-table changes, and whether official's check
     /// conflicts on them: deleting Parquet rows (here, rewriting a delete file)
-    /// conflicts with all four; deleting inlined rows with all but compaction.
+    /// conflicts with all four, the compaction being of its data file;
+    /// deleting inlined rows with all but compaction.
     pub(crate) const SAME_TABLE_CASES: [(&str, SameTableChange, bool); 10] = [
         (
             "DELETE FROM lake.main.t WHERE id BETWEEN 20 AND 26",
@@ -2140,8 +2164,9 @@ pub(crate) mod redate {
 
     /// Two `DELETE`s of different Parquet files of one table, both reading
     /// the same snapshot: official's conflict check applies its insert rules
-    /// only to a transaction that inserts, so both commit. With
-    /// `delete_files`, each file has a delete file the statement rewrites.
+    /// only to a transaction that inserts and compares deletions per data
+    /// file, so both commit. With `delete_files`, each file has a delete file
+    /// the statement rewrites.
     pub(crate) async fn concurrent_deletes_of_different_files(
         side: &CrateSide,
         delete_files: bool,
@@ -2194,218 +2219,12 @@ pub(crate) mod redate {
         arrow_lines(&batches)
     }
 
-    /// A `DELETE` writing a delete file for a Parquet file another transaction
-    /// recorded an inlined deletion of since the statement read it. Official
-    /// DuckLake's conflict check never compares the two, and both commit; so
-    /// does this crate, deletions combining at every snapshot and in the
-    /// change feeds. When the inlined deletion deleted a row the delete file
-    /// deletes too (`overlap`), the `DELETE` aborts instead: official commits
-    /// both, after which it reads back deleted rows of the file. With
-    /// `delete_file`, the statement rewrites the file's live delete file.
-    pub(crate) async fn delete_beside_concurrent_inlined_deletion(
-        side: &CrateSide,
-        delete_file: bool,
-        overlap: bool,
-    ) {
-        let setup_kind = if delete_file {
-            ConflictSetup::WithDeleteFile(LIMIT)
-        } else {
-            ConflictSetup::Plain(LIMIT)
-        };
-        conflict_setup(side, setup_kind).await;
-        let base = side.provider.get_current_snapshot().unwrap();
-        let (ctx, plan) = plan(side, DELETE_RANGE).await;
-        let concurrent = if overlap {
-            [22, 40]
-        } else {
-            [28, 40]
-        };
-        run_crate_sql(
-            side,
-            &format!(
-                "DELETE FROM lake.main.t WHERE id IN ({}, {})",
-                concurrent[0], concurrent[1]
-            ),
-        )
-        .await;
-        let between = side.provider.get_current_snapshot().unwrap();
-        let snapshots = side.provider.list_snapshots().unwrap().len();
-        let mut kept: Vec<i64> = (10..50).collect();
-        if delete_file {
-            kept.retain(|id| !(10..=16).contains(id));
-        }
-        let result = collect(plan, ctx.task_ctx()).await;
-        let head = side.provider.get_current_snapshot().unwrap();
-        let at_between = {
-            let mut ids = kept.clone();
-            ids.retain(|id| !concurrent.contains(id));
-            ids
-        };
-        if overlap {
-            let error = result.unwrap_err().to_string();
-            assert!(error.contains("gained an inlined delete"), "{error}");
-            assert_eq!(head, between, "the DELETE committed nothing");
-            let values = crate_values(&side.provider, &[base, head]).await;
-            assert_eq!(ids(&values[0]), kept);
-            assert_eq!(ids(&values[1]), at_between);
-            return;
-        }
-        assert_eq!(result.unwrap().len(), 1);
-        assert_eq!(
-            side.provider.list_snapshots().unwrap().len(),
-            snapshots + 1,
-            "both statements committed"
-        );
-        let at_head = {
-            let mut ids = at_between.clone();
-            ids.retain(|id| !(20..=26).contains(id));
-            ids
-        };
-        let values = crate_values(&side.provider, &[base, between, head]).await;
-        assert_eq!(ids(&values[0]), kept, "before either");
-        assert_eq!(ids(&values[1]), at_between, "after the inlined deletion");
-        assert_eq!(ids(&values[2]), at_head, "after both");
-
-        // `count(*)` at the head comes from catalog counts.
-        let ctx = SessionContext::new();
-        let catalog =
-            DuckLakeCatalog::with_writer(Arc::clone(&side.provider), Arc::clone(&side.writer))
-                .unwrap();
-        DuckLakeCatalog::register(&ctx, "lake", catalog);
-        let counted = ctx
-            .sql("SELECT count(*) FROM lake.main.t")
-            .await
-            .unwrap()
-            .collect()
-            .await
-            .unwrap();
-        assert_eq!(arrow_lines(&counted), [at_head.len().to_string()]);
-
-        let sorted = |mut lines: Vec<String>| {
-            lines.sort();
-            lines
-        };
-        let range: Vec<String> = (20..=26).map(|id| format!("{head}:{id}")).collect();
-        let inlined: Vec<String> = concurrent
-            .iter()
-            .map(|id| format!("{between}:{id}"))
-            .collect();
-        let both = [inlined.clone(), range.clone()].concat();
-        assert_eq!(
-            feed(side, "ducklake_table_deletions", between, between).await,
-            sorted(inlined)
-        );
-        assert_eq!(
-            feed(side, "ducklake_table_deletions", head, head).await,
-            sorted(range)
-        );
-        assert_eq!(
-            feed(side, "ducklake_table_deletions", between, head).await,
-            sorted(both.clone())
-        );
-        assert_eq!(
-            feed(side, "ducklake_table_changes", between, head).await,
-            sorted(both.iter().map(|line| format!("delete:{line}")).collect())
-        );
-    }
-
-    /// A `DELETE` recording an inlined deletion of a Parquet row after another
-    /// transaction committed a delete file for the same data file since the
-    /// statement read it. Official commits both; so does this crate when the
-    /// delete file deletes none of the statement's rows, deletions combining at
-    /// every snapshot, in `count(*)` and in the change feed. When it deletes one
-    /// of them (`overlap`) the statement aborts: official commits both, after
-    /// which it reads deleted rows of the file back and miscounts `count(*)`.
-    pub(crate) async fn inlined_deletion_after_concurrent_delete_file(
-        side: &CrateSide,
-        overlap: bool,
-    ) {
-        conflict_setup(side, ConflictSetup::Plain(LIMIT)).await;
-        let base = side.provider.get_current_snapshot().unwrap();
-        let deleted = if overlap {
-            [22, 40]
-        } else {
-            [28, 40]
-        };
-        let statement = format!(
-            "DELETE FROM lake.main.t WHERE id IN ({}, {})",
-            deleted[0], deleted[1]
-        );
-        let (ctx, plan) = plan(side, &statement).await;
-        run_crate_sql(side, DELETE_RANGE).await;
-        let between = side.provider.get_current_snapshot().unwrap();
-        let snapshots = side.provider.list_snapshots().unwrap().len();
-        let result = collect(plan, ctx.task_ctx()).await;
-        let all: Vec<i64> = (10..50).collect();
-        let at_between: Vec<i64> = (10..50).filter(|id| !(20..=26).contains(id)).collect();
-        let at_head = if overlap {
-            let error = result.unwrap_err().to_string();
-            assert!(
-                error.contains("got a delete file since snapshot"),
-                "{error}"
-            );
-            assert_eq!(side.provider.get_current_snapshot().unwrap(), between);
-            at_between.clone()
-        } else {
-            result.unwrap();
-            // On PostgreSQL the refused attempt draws a snapshot id too.
-            assert!(side.provider.get_current_snapshot().unwrap() > between);
-            assert_eq!(side.provider.list_snapshots().unwrap().len(), snapshots + 1);
-            let mut ids = at_between.clone();
-            ids.retain(|id| !deleted.contains(id));
-            ids
-        };
-        let head = side.provider.get_current_snapshot().unwrap();
-        let values = crate_values(&side.provider, &[base, between, head]).await;
-        assert_eq!(ids(&values[0]), all, "before either");
-        assert_eq!(ids(&values[1]), at_between, "after the delete file");
-        assert_eq!(ids(&values[2]), at_head, "at the head");
-        let ctx = SessionContext::new();
-        let catalog =
-            DuckLakeCatalog::with_writer(Arc::clone(&side.provider), Arc::clone(&side.writer))
-                .unwrap();
-        DuckLakeCatalog::register(&ctx, "lake", catalog);
-        let counted = ctx
-            .sql("SELECT count(*) FROM lake.main.t")
-            .await
-            .unwrap()
-            .collect()
-            .await
-            .unwrap();
-        assert_eq!(arrow_lines(&counted), [at_head.len().to_string()]);
-        if !overlap {
-            let mut inlined: Vec<String> =
-                deleted.iter().map(|id| format!("{head}:{id}")).collect();
-            inlined.sort();
-            assert_eq!(
-                feed(side, "ducklake_table_deletions", head, head).await,
-                inlined
-            );
-        }
-    }
-
-    /// A `DELETE` emptying a Parquet file another transaction recorded an
-    /// inlined deletion of since the statement read it, which it would drop,
-    /// conflicts: official commits both, after which its change feeds lose
-    /// the drop's deletions in a window starting at the inlined deletion.
-    pub(crate) async fn drop_after_concurrent_inlined_deletion(side: &CrateSide) {
-        conflict_setup(side, ConflictSetup::Plain(LIMIT)).await;
-        let (ctx, plan) = plan(side, "DELETE FROM lake.main.t WHERE id < 30").await;
-        run_crate_sql(side, "DELETE FROM lake.main.t WHERE id IN (28, 40)").await;
-        let between = side.provider.get_current_snapshot().unwrap();
-        let error = collect(plan, ctx.task_ctx()).await.unwrap_err().to_string();
-        assert!(error.contains("gained an inlined delete"), "{error}");
-        assert_eq!(side.provider.get_current_snapshot().unwrap(), between);
-        let values = crate_values(&side.provider, &[between]).await;
-        let kept: Vec<i64> = (10..50).filter(|id| *id != 28 && *id != 40).collect();
-        assert_eq!(ids(&values[0]), kept);
-    }
-
     /// `MetadataWriter::commit_deletes` with a delete file
-    /// `DuckLakeTableWriter::write_delete_file` wrote: it commits beside a
-    /// concurrent inlined deletion of other rows of the file, and conflicts
-    /// with one of a row the file deletes (`overlap`) or when the file does
-    /// not record its positions (`positions` false).
+    /// `DuckLakeTableWriter::write_delete_file` wrote for a data file another
+    /// transaction recorded an inlined deletion of since `base`: it conflicts
+    /// on that data file, as official's commit does, whether the inlined
+    /// deletion is of a row the delete file deletes too (`overlap`) and
+    /// whether the delete file records its positions (`positions`).
     pub(crate) async fn direct_delete_beside_concurrent_inlined_deletion(
         side: &CrateSide,
         overlap: bool,
@@ -2457,42 +2276,57 @@ pub(crate) mod redate {
                 written.delete_count,
             )
         };
-        let result = side.writer.commit_deletes(
-            table.table_id,
-            "main",
-            "t",
-            base,
-            &[datafusion_ducklake::DeleteFileEntry {
-                data_file_id: file.data_file_id,
-                expected_prev_delete_file: None,
-                delete,
-            }],
-            &[],
+        let error = side
+            .writer
+            .commit_deletes(
+                table.table_id,
+                "main",
+                "t",
+                base,
+                &[datafusion_ducklake::DeleteFileEntry {
+                    data_file_id: file.data_file_id,
+                    expected_prev_delete_file: None,
+                    delete,
+                }],
+                &[],
+            )
+            .unwrap_err();
+        assert!(
+            matches!(error, datafusion_ducklake::DuckLakeError::Conflict(_)),
+            "{error:?}"
         );
-        let head = side.provider.get_current_snapshot().unwrap();
-        if overlap || !positions {
-            let error = result.unwrap_err().to_string();
-            assert!(error.contains("gained an inlined delete"), "{error}");
-            assert_eq!(head, between);
-            // The caller owns the object of a delete file its commit refused.
-            let mut pending = vec![PathBuf::from(side.writer.get_data_path().unwrap())];
-            while let Some(dir) = pending.pop() {
-                for entry in std::fs::read_dir(dir).unwrap() {
-                    let path = entry.unwrap().path();
-                    if path.is_dir() {
-                        pending.push(path);
-                    } else if path.file_name().is_some_and(|file| file == name.as_str()) {
-                        std::fs::remove_file(path).unwrap();
-                    }
+        assert!(
+            error.to_string().contains(&format!(
+                "Transaction conflict - attempting to delete from file with index \"{}\" - but \
+                 another transaction has deleted from it",
+                file.data_file_id
+            )),
+            "{error}"
+        );
+        assert_eq!(side.provider.get_current_snapshot().unwrap(), between);
+        // The caller owns the object of a delete file its commit refused.
+        let mut pending = vec![PathBuf::from(side.writer.get_data_path().unwrap())];
+        while let Some(dir) = pending.pop() {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    pending.push(path);
+                } else if path.file_name().is_some_and(|file| file == name.as_str()) {
+                    std::fs::remove_file(path).unwrap();
                 }
             }
-            return;
         }
-        result.unwrap();
-        assert!(head > between);
-        let values = crate_values(&side.provider, &[head]).await;
+        let values = crate_values(&side.provider, &[between]).await;
         let kept: Vec<i64> = (10..50)
-            .filter(|id| *id != 28 && *id != 40 && !(20..=26).contains(id))
+            .filter(|id| {
+                *id != 40
+                    && *id
+                        != if overlap {
+                            22
+                        } else {
+                            28
+                        }
+            })
             .collect();
         assert_eq!(ids(&values[0]), kept);
     }
@@ -2517,6 +2351,489 @@ pub(crate) mod redate {
         assert_eq!(crate_values(&side.provider, &[head]).await, before);
     }
 
+    /// One side of a race on `main.t`: a statement, or a maintenance call.
+    #[derive(Clone, Copy, Debug)]
+    pub(crate) enum Racer {
+        Sql(&'static str),
+        /// `ducklake_merge_adjacent_files`.
+        Merge,
+        /// `ducklake_rewrite_data_files` of every file with deletions.
+        Rewrite,
+        /// `ducklake_flush_inlined_data`.
+        Flush,
+    }
+
+    impl Racer {
+        /// What official DuckLake runs for it.
+        fn official(self) -> String {
+            match self {
+                Self::Sql(sql) => sql.to_string(),
+                Self::Merge => "CALL ducklake_merge_adjacent_files('lake')".to_string(),
+                Self::Rewrite => {
+                    "CALL ducklake_rewrite_data_files('lake', 't', delete_threshold => 0)"
+                        .to_string()
+                },
+                Self::Flush => "CALL ducklake_flush_inlined_data('lake')".to_string(),
+            }
+        }
+
+        /// Whether it reads no object before it commits, so that nothing
+        /// marks the moment it has read the catalog.
+        fn reads_no_object(self) -> bool {
+            matches!(self, Self::Sql(sql) if !sql.contains("WHERE"))
+        }
+    }
+
+    /// What builds a race's table beyond its two Parquet files.
+    #[derive(Clone, Copy, Debug)]
+    pub(crate) enum RaceSetup {
+        /// Ids `.0..<.1` inserted in one statement, `v` being `x<id>`.
+        Rows(i32, i32),
+        Sql(&'static str),
+    }
+
+    /// Two transactions on `main.t`, a table of two Parquet files (ids 10..29
+    /// and 30..49) under the inlining limit `limit`, then `setup`: `first`
+    /// reads, `second` reads and commits, then `first` commits.
+    #[derive(Clone, Copy, Debug)]
+    pub(crate) struct Race {
+        pub(crate) limit: usize,
+        pub(crate) setup: &'static [RaceSetup],
+        pub(crate) first: Racer,
+        pub(crate) second: Racer,
+    }
+
+    /// How the transaction that commits last ended.
+    #[derive(Debug, PartialEq, Eq)]
+    enum RaceOutcome {
+        Committed,
+        /// Official's `Transaction conflict - attempting to <action> with
+        /// index "<id>" - but another transaction has <other>`. `file` is
+        /// the position of a data file's id among the ids of the table's data
+        /// files when the race began (each implementation numbers files from
+        /// its own counter), or `None` when the id is the table's.
+        Conflict {
+            action: String,
+            file: Option<usize>,
+            other: String,
+        },
+    }
+
+    impl RaceOutcome {
+        /// The conflict `error` reports, given the table's data file ids when
+        /// the race began, or `None` when it reports another error.
+        fn conflict(error: &str, files: &[i64]) -> Option<Self> {
+            let (_, rest) = error.split_once("Transaction conflict - attempting to ")?;
+            let (action, rest) = rest.split_once(" with index \"")?;
+            let (index, rest) = rest.split_once("\" - but another transaction has ")?;
+            let index: i64 = index.parse().ok()?;
+            let file = if action.ends_with("file") {
+                Some(files.iter().position(|file| *file == index)?)
+            } else {
+                None
+            };
+            Some(Self::Conflict {
+                action: action.to_string(),
+                file,
+                other: rest.lines().next()?.trim().to_string(),
+            })
+        }
+    }
+
+    /// Run `race` with official DuckLake, as two connections to one catalog
+    /// under `dir`: how `first` ended, and the table's rows afterwards.
+    fn official_race(race: &Race, dir: &Path) -> (RaceOutcome, Vec<String>) {
+        let metadata = Metadata::Duckdb(dir.join("official.duckdb"));
+        let data = dir.join("official_data");
+        std::fs::create_dir_all(&data).unwrap();
+        let first = duckdb_connection();
+        attach_lake(&first, &metadata, &data, false);
+        let run = |connection: &duckdb::Connection, sql: &str| {
+            connection
+                .execute_batch(sql)
+                .unwrap_or_else(|e| panic!("official `{sql}` in {race:?}: {e}"));
+        };
+        let rows = |from: i32, to: i32| {
+            format!("INSERT INTO lake.main.t SELECT i, 'x' || i FROM range({from}, {to}) r(i)")
+        };
+        run(
+            &first,
+            &format!(
+                "CALL lake.set_option('data_inlining_row_limit', {})",
+                race.limit
+            ),
+        );
+        run(&first, "CREATE TABLE lake.main.t (id INTEGER, v VARCHAR)");
+        run(&first, &rows(10, 30));
+        run(&first, &rows(30, 50));
+        for step in race.setup {
+            match step {
+                RaceSetup::Rows(from, to) => run(&first, &rows(*from, *to)),
+                RaceSetup::Sql(sql) => run(&first, sql),
+            }
+        }
+        let files: Vec<i64> = query_lines(
+            &first,
+            "SELECT data_file_id FROM __ducklake_metadata_lake.ducklake_data_file ORDER BY 1",
+        )
+        .iter()
+        .map(|id| id.parse().unwrap())
+        .collect();
+        let second = first.try_clone().unwrap();
+        run(&first, "BEGIN");
+        run(&first, &race.first.official());
+        run(&second, &race.second.official());
+        let outcome = match first.execute_batch("COMMIT") {
+            Ok(()) => RaceOutcome::Committed,
+            Err(error) => {
+                let error = error.to_string();
+                // A failed commit may leave the transaction to roll back.
+                let _ = first.execute_batch("ROLLBACK");
+                RaceOutcome::conflict(&error, &files)
+                    .unwrap_or_else(|| panic!("official {race:?}: {error}"))
+            },
+        };
+        let rows = query_lines(&first, "SELECT id, v FROM lake.main.t ORDER BY id");
+        (outcome, rows)
+    }
+
+    /// Every Parquet object under `dir`.
+    fn parquet_objects(dir: &Path) -> Vec<PathBuf> {
+        let mut objects = Vec::new();
+        let mut pending = vec![dir.to_path_buf()];
+        while let Some(dir) = pending.pop() {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    pending.push(path);
+                } else if path.extension().is_some_and(|ext| ext == "parquet") {
+                    objects.push(path);
+                }
+            }
+        }
+        objects
+    }
+
+    /// This crate's `main.t` as a [`datafusion_ducklake::DuckLakeTable`] of `ctx`.
+    async fn lake_table(ctx: &SessionContext) -> datafusion_ducklake::DuckLakeTable {
+        let provider = ctx
+            .catalog("lake")
+            .unwrap()
+            .schema("main")
+            .unwrap()
+            .table("t")
+            .await
+            .unwrap()
+            .unwrap();
+        (provider.as_ref() as &dyn std::any::Any)
+            .downcast_ref::<datafusion_ducklake::DuckLakeTable>()
+            .unwrap()
+            .clone()
+    }
+
+    /// Commit `racer` to `main.t` with this crate, as another transaction.
+    async fn run_racer(side: &CrateSide, racer: Racer) {
+        match racer {
+            Racer::Sql(sql) => run_crate_sql(side, sql).await,
+            Racer::Flush => run_crate_sql(side, &racer.official()).await,
+            Racer::Merge => apply_change(side, SameTableChange::Merge).await,
+            Racer::Rewrite => apply_change(side, SameTableChange::Compaction).await,
+        }
+    }
+
+    /// `race` through this crate against the same race through official
+    /// DuckLake 2.0.1: the transaction that commits last ends the same way —
+    /// committed, or the same conflict naming the same data file — and the
+    /// table holds the same rows afterwards.
+    ///
+    /// On this crate's side `second` commits when `first` reads its first
+    /// object, which is after `first` listed the table's files; a statement
+    /// that reads none (a `DELETE` of every row) is planned, then `second`
+    /// commits, then it runs.
+    pub(crate) async fn race(side: &CrateSide, race: Race) {
+        let official_dir = tempfile::TempDir::new().unwrap();
+        let (expected, expected_rows) = official_race(&race, official_dir.path());
+
+        let rows =
+            |from: i32, to: i32| CrateStep::Append(id_value(from..to, |id| format!("x{id}")));
+        let mut steps = vec![rows(10, 30), rows(30, 50)];
+        for step in race.setup {
+            steps.push(match step {
+                RaceSetup::Rows(from, to) => rows(*from, *to),
+                RaceSetup::Sql(sql) => CrateStep::Sql((*sql).to_string()),
+            });
+        }
+        crate_setup(side, &steps, race.limit).await;
+        let base = side.provider.get_current_snapshot().unwrap();
+        let schema = side
+            .provider
+            .get_schema_by_name("main", base)
+            .unwrap()
+            .unwrap();
+        let table = side
+            .provider
+            .get_table_by_name(schema.schema_id, "t", base)
+            .unwrap()
+            .unwrap();
+        let mut files: Vec<i64> = side
+            .provider
+            .get_table_files_for_select(table.table_id, base)
+            .unwrap()
+            .iter()
+            .map(|file| file.data_file_id)
+            .collect();
+        files.sort_unstable();
+
+        let other = CrateSide {
+            writer: Arc::clone(&side.writer),
+            provider: Arc::clone(&side.provider),
+        };
+        let second = race.second;
+        let data_path = PathBuf::from(side.writer.get_data_path().unwrap());
+        let objects_after_second = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let hook: futures::future::BoxFuture<'static, ()> = {
+            let data_path = data_path.clone();
+            let objects = Arc::clone(&objects_after_second);
+            Box::pin(async move {
+                run_racer(&other, second).await;
+                *objects.lock().unwrap() = parquet_objects(&data_path);
+            })
+        };
+        let store = Arc::new(HookStore {
+            inner: LocalFileSystem::new(),
+            hook: tokio::sync::Mutex::new(None),
+            on_read: true,
+        });
+        let ctx = SessionContext::new();
+        ctx.register_object_store(
+            &url::Url::parse("file:///").unwrap(),
+            Arc::clone(&store) as _,
+        );
+        let catalog =
+            DuckLakeCatalog::with_writer(Arc::clone(&side.provider), Arc::clone(&side.writer))
+                .unwrap();
+        DuckLakeCatalog::register(&ctx, "lake", catalog);
+        let result: Result<(), String> = match race.first {
+            Racer::Sql(sql) => {
+                let plan = ctx
+                    .sql(sql)
+                    .await
+                    .unwrap()
+                    .create_physical_plan()
+                    .await
+                    .unwrap();
+                if race.first.reads_no_object() {
+                    hook.await;
+                } else {
+                    *store.hook.lock().await = Some(hook);
+                }
+                collect(plan, ctx.task_ctx())
+                    .await
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
+            },
+            Racer::Merge => {
+                *store.hook.lock().await = Some(hook);
+                lake_table(&ctx)
+                    .await
+                    .merge_adjacent_files(
+                        &ctx.state(),
+                        datafusion_ducklake::MergeOptions::default(),
+                    )
+                    .await
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
+            },
+            Racer::Rewrite => {
+                *store.hook.lock().await = Some(hook);
+                lake_table(&ctx)
+                    .await
+                    .rewrite_data_files(
+                        &ctx.state(),
+                        datafusion_ducklake::RewriteOptions {
+                            delete_threshold: 0.0,
+                            data_file_ids: None,
+                        },
+                    )
+                    .await
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
+            },
+            Racer::Flush => {
+                *store.hook.lock().await = Some(hook);
+                let handle = DuckLakeCatalog::with_writer(
+                    Arc::clone(&side.provider),
+                    Arc::clone(&side.writer),
+                )
+                .unwrap();
+                match execute_ducklake_sql(&ctx, &handle, &race.first.official()).await {
+                    Ok(frame) => frame.collect().await.map(|_| ()),
+                    Err(error) => Err(error),
+                }
+                .map_err(|e| e.to_string())
+            },
+        };
+        assert!(
+            store.hook.lock().await.is_none(),
+            "{race:?}: the second transaction never ran"
+        );
+        let outcome = match result {
+            Ok(()) => RaceOutcome::Committed,
+            Err(error) => {
+                RaceOutcome::conflict(&error, &files).unwrap_or_else(|| panic!("{race:?}: {error}"))
+            },
+        };
+        assert_eq!(outcome, expected, "{race:?}");
+        if outcome != RaceOutcome::Committed && matches!(race.first, Racer::Merge | Racer::Rewrite)
+        {
+            // A refused compaction leaves its outputs to the orphan sweep.
+            let kept = objects_after_second.lock().unwrap().clone();
+            for object in parquet_objects(&data_path) {
+                if !kept.contains(&object) {
+                    std::fs::remove_file(object).unwrap();
+                }
+            }
+        }
+
+        let read = SessionContext::new();
+        let catalog =
+            DuckLakeCatalog::with_writer(Arc::clone(&side.provider), Arc::clone(&side.writer))
+                .unwrap();
+        DuckLakeCatalog::register(&read, "lake", catalog);
+        let rows = read
+            .sql("SELECT id, v FROM lake.main.t ORDER BY id")
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        assert_eq!(arrow_lines(&rows), expected_rows, "{race:?}");
+    }
+
+    const INLINED_20: Racer = Racer::Sql("DELETE FROM lake.main.t WHERE id = 20");
+    const INLINED_28: Racer = Racer::Sql("DELETE FROM lake.main.t WHERE id = 28");
+    const INLINED_40: Racer = Racer::Sql("DELETE FROM lake.main.t WHERE id = 40");
+    const FILE_20_26: Racer = Racer::Sql(DELETE_RANGE);
+    const FILE_22_28: Racer = Racer::Sql("DELETE FROM lake.main.t WHERE id BETWEEN 22 AND 28");
+    const FILE_40_46: Racer = Racer::Sql("DELETE FROM lake.main.t WHERE id BETWEEN 40 AND 46");
+    const DROP_FIRST: Racer = Racer::Sql("DELETE FROM lake.main.t WHERE id < 30");
+    const TRUNCATE: Racer = Racer::Sql("DELETE FROM lake.main.t");
+    const UPDATE_20: Racer = Racer::Sql("UPDATE lake.main.t SET v = 'u' WHERE id = 20");
+    const UPDATE_40: Racer = Racer::Sql("UPDATE lake.main.t SET v = 'u' WHERE id = 40");
+    const UPDATE_20_26: Racer = Racer::Sql(UPDATE_RANGE);
+
+    /// Ids 10..16 of the first file deleted through a delete file.
+    const WITH_DELETE_FILE: &[RaceSetup] =
+        &[RaceSetup::Sql("DELETE FROM lake.main.t WHERE id BETWEEN 10 AND 16")];
+    /// Id 11 of the first file deleted inline.
+    const WITH_INLINED_DELETION: &[RaceSetup] =
+        &[RaceSetup::Sql("DELETE FROM lake.main.t WHERE id = 11")];
+    /// A third Parquet file, and id 11 of the first deleted inline.
+    const THREE_FILES_WITH_INLINED_DELETION: &[RaceSetup] =
+        &[RaceSetup::Rows(50, 70), RaceSetup::Sql("DELETE FROM lake.main.t WHERE id = 11")];
+
+    const fn race_of(
+        limit: usize,
+        setup: &'static [RaceSetup],
+        first: Racer,
+        second: Racer,
+    ) -> Race {
+        Race {
+            limit,
+            setup,
+            first,
+            second,
+        }
+    }
+
+    /// Official 2.0.1's per-file conflict rule (`CheckFileConflicts`), one
+    /// race per pair: deletes of one data file conflict whether written to a
+    /// delete file or inlined and whichever rows they delete; deletes of
+    /// different data files do not; a compaction conflicts with a delete of a
+    /// file it rewrites, in both orders; a flush's delete file conflicts with
+    /// another delete file but not with an inlined deletion recorded since;
+    /// and an `UPDATE`, which also inserts, conflicts with any deletion from
+    /// its table.
+    pub(crate) const RACES: [Race; 51] = [
+        // Deletes of one data file: inlined against a delete file, of the
+        // same row and of different rows, in both orders.
+        race_of(LIMIT, &[], INLINED_20, FILE_20_26),
+        race_of(LIMIT, &[], FILE_20_26, INLINED_20),
+        race_of(LIMIT, &[], INLINED_28, FILE_20_26),
+        race_of(LIMIT, &[], FILE_20_26, INLINED_28),
+        // Two inlined deletions, two delete files, two rewrites of one delete
+        // file.
+        race_of(LIMIT, &[], INLINED_20, INLINED_28),
+        race_of(LIMIT, &[], INLINED_20, INLINED_20),
+        race_of(0, &[], INLINED_20, INLINED_28),
+        race_of(LIMIT, &[], FILE_20_26, FILE_22_28),
+        race_of(LIMIT, WITH_DELETE_FILE, FILE_20_26, INLINED_28),
+        race_of(LIMIT, WITH_DELETE_FILE, INLINED_28, FILE_20_26),
+        // Deletes of different data files.
+        race_of(LIMIT, &[], INLINED_20, INLINED_40),
+        race_of(0, &[], INLINED_20, INLINED_40),
+        race_of(LIMIT, &[], INLINED_20, FILE_40_46),
+        race_of(LIMIT, &[], FILE_20_26, INLINED_40),
+        race_of(LIMIT, &[], FILE_20_26, FILE_40_46),
+        // A dropped data file.
+        race_of(LIMIT, &[], DROP_FIRST, INLINED_20),
+        race_of(LIMIT, &[], INLINED_20, DROP_FIRST),
+        race_of(LIMIT, &[], DROP_FIRST, INLINED_40),
+        race_of(0, &[], TRUNCATE, INLINED_20),
+        race_of(0, &[], INLINED_20, TRUNCATE),
+        // A delete against a merge.
+        race_of(LIMIT, &[], INLINED_20, Racer::Merge),
+        race_of(0, &[], INLINED_20, Racer::Merge),
+        race_of(LIMIT, &[], Racer::Merge, INLINED_20),
+        race_of(0, &[], Racer::Merge, INLINED_20),
+        // A merge of the table's other data files.
+        race_of(
+            LIMIT,
+            THREE_FILES_WITH_INLINED_DELETION,
+            INLINED_20,
+            Racer::Merge,
+        ),
+        race_of(
+            LIMIT,
+            THREE_FILES_WITH_INLINED_DELETION,
+            FILE_20_26,
+            Racer::Merge,
+        ),
+        // A delete against a rewrite of the first file.
+        race_of(LIMIT, WITH_DELETE_FILE, INLINED_28, Racer::Rewrite),
+        race_of(LIMIT, WITH_DELETE_FILE, FILE_20_26, Racer::Rewrite),
+        race_of(LIMIT, WITH_DELETE_FILE, INLINED_40, Racer::Rewrite),
+        race_of(LIMIT, WITH_DELETE_FILE, FILE_40_46, Racer::Rewrite),
+        race_of(LIMIT, WITH_DELETE_FILE, Racer::Rewrite, INLINED_28),
+        race_of(LIMIT, WITH_DELETE_FILE, Racer::Rewrite, FILE_20_26),
+        race_of(LIMIT, WITH_DELETE_FILE, Racer::Rewrite, INLINED_40),
+        race_of(LIMIT, WITH_DELETE_FILE, Racer::Rewrite, FILE_40_46),
+        // A delete against a flush of the first file's inlined deletion.
+        race_of(LIMIT, WITH_INLINED_DELETION, INLINED_20, Racer::Flush),
+        race_of(LIMIT, WITH_INLINED_DELETION, FILE_20_26, Racer::Flush),
+        race_of(LIMIT, WITH_INLINED_DELETION, INLINED_40, Racer::Flush),
+        race_of(LIMIT, WITH_INLINED_DELETION, FILE_40_46, Racer::Flush),
+        race_of(LIMIT, WITH_INLINED_DELETION, Racer::Flush, INLINED_20),
+        race_of(LIMIT, WITH_INLINED_DELETION, Racer::Flush, FILE_20_26),
+        race_of(LIMIT, WITH_INLINED_DELETION, Racer::Flush, INLINED_40),
+        race_of(LIMIT, WITH_INLINED_DELETION, Racer::Flush, FILE_40_46),
+        race_of(LIMIT, WITH_INLINED_DELETION, Racer::Flush, Racer::Flush),
+        // An `UPDATE` against each.
+        race_of(LIMIT, &[], UPDATE_20, INLINED_40),
+        race_of(LIMIT, &[], INLINED_40, UPDATE_20),
+        race_of(LIMIT, &[], UPDATE_20_26, UPDATE_40),
+        race_of(LIMIT, &[], UPDATE_20, Racer::Merge),
+        race_of(LIMIT, &[], Racer::Merge, UPDATE_20),
+        race_of(LIMIT, WITH_DELETE_FILE, UPDATE_40, Racer::Rewrite),
+        race_of(LIMIT, WITH_DELETE_FILE, Racer::Rewrite, UPDATE_20),
+        race_of(
+            LIMIT,
+            THREE_FILES_WITH_INLINED_DELETION,
+            Racer::Flush,
+            UPDATE_40,
+        ),
+    ];
+
     const DELETE_RANGE: &str = "DELETE FROM lake.main.t WHERE id BETWEEN 20 AND 26";
     const UPDATE_RANGE: &str = "UPDATE lake.main.t SET v = 'u' WHERE id BETWEEN 20 AND 26";
 
@@ -2524,7 +2841,9 @@ pub(crate) mod redate {
     pub(crate) type RedateScenario =
         Box<dyn for<'a> Fn(&'a CrateSide) -> futures::future::BoxFuture<'a, ()> + Send + Sync>;
 
-    /// Every scenario of this module.
+    /// Every scenario of this module. Every layout records each snapshot's
+    /// `next_file_id`, by which a statement planned before a merge and run
+    /// after it is told from one planned after it.
     pub(crate) fn scenarios() -> Vec<RedateScenario> {
         let mut scenarios: Vec<RedateScenario> = vec![
             Box::new(|side| Box::pin(interleaved_commit_to_another_table(side))),
@@ -2532,27 +2851,16 @@ pub(crate) mod redate {
             Box::new(|side| Box::pin(concurrent_deletes_of_different_files(side, false))),
             Box::new(|side| Box::pin(concurrent_deletes_of_different_files(side, true))),
             Box::new(|side| Box::pin(update_after_concurrent_inlined_deletion(side))),
-            Box::new(|side| Box::pin(drop_after_concurrent_inlined_deletion(side))),
-            Box::new(|side| Box::pin(inlined_deletion_after_concurrent_delete_file(side, false))),
-            Box::new(|side| Box::pin(inlined_deletion_after_concurrent_delete_file(side, true))),
         ];
+        for case in RACES {
+            scenarios.push(Box::new(move |side| Box::pin(race(side, case))));
+        }
         for (overlap, positions) in [(false, true), (true, true), (false, false)] {
             scenarios.push(Box::new(move |side| {
                 Box::pin(direct_delete_beside_concurrent_inlined_deletion(
                     side, overlap, positions,
                 ))
             }));
-        }
-        for delete_file in [false, true] {
-            for overlap in [false, true] {
-                scenarios.push(Box::new(move |side| {
-                    Box::pin(delete_beside_concurrent_inlined_deletion(
-                        side,
-                        delete_file,
-                        overlap,
-                    ))
-                }));
-            }
         }
         for (statement, change, conflicts) in SAME_TABLE_CASES {
             scenarios.push(Box::new(move |side| {
@@ -2754,10 +3062,25 @@ pub(crate) mod redate {
 
     /// A local store that, at the first object written through it, runs
     /// `hook` before the write: a statement whose write is held there has read
-    /// the catalog and not yet committed.
+    /// the catalog and not yet committed. With `on_read`, the first object
+    /// read through it runs the hook too: a statement reading a data file has
+    /// listed its table's files.
     struct HookStore {
         inner: object_store::local::LocalFileSystem,
         hook: tokio::sync::Mutex<Option<futures::future::BoxFuture<'static, ()>>>,
+        on_read: bool,
+    }
+
+    impl HookStore {
+        async fn before_read(&self) {
+            if !self.on_read {
+                return;
+            }
+            let hook = self.hook.lock().await.take();
+            if let Some(hook) = hook {
+                hook.await;
+            }
+        }
     }
 
     impl std::fmt::Debug for HookStore {
@@ -2804,6 +3127,7 @@ pub(crate) mod redate {
             location: &object_store::path::Path,
             options: object_store::GetOptions,
         ) -> object_store::Result<object_store::GetResult> {
+            self.before_read().await;
             self.inner.get_opts(location, options).await
         }
 
@@ -2812,6 +3136,7 @@ pub(crate) mod redate {
             location: &object_store::path::Path,
             ranges: &[std::ops::Range<u64>],
         ) -> object_store::Result<Vec<bytes::Bytes>> {
+            self.before_read().await;
             self.inner.get_ranges(location, ranges).await
         }
 
@@ -2866,6 +3191,7 @@ pub(crate) mod redate {
             hook: tokio::sync::Mutex::new(Some(Box::pin(async move {
                 run_crate_sql(&first, "DELETE FROM lake.main.t WHERE id BETWEEN 20 AND 26").await;
             }))),
+            on_read: false,
         });
         let ctx = SessionContext::new();
         ctx.register_object_store(&url::Url::parse("file:///").unwrap(), store);
@@ -2967,41 +3293,15 @@ pub(crate) mod redate {
         }
 
         #[tokio::test(flavor = "multi_thread")]
-        async fn delete_beside_concurrent_inlined_deletion() {
-            for delete_file in [false, true] {
-                for overlap in [false, true] {
-                    run(move |side| {
-                        Box::pin(super::delete_beside_concurrent_inlined_deletion(
-                            side,
-                            delete_file,
-                            overlap,
-                        ))
-                    })
-                    .await;
-                }
+        async fn races_match_official() {
+            for case in super::RACES {
+                run(move |side| Box::pin(super::race(side, case))).await;
             }
         }
 
         #[tokio::test(flavor = "multi_thread")]
         async fn update_after_concurrent_inlined_deletion() {
             run(|side| Box::pin(super::update_after_concurrent_inlined_deletion(side))).await;
-        }
-
-        #[tokio::test(flavor = "multi_thread")]
-        async fn inlined_deletion_after_concurrent_delete_file() {
-            for overlap in [false, true] {
-                run(move |side| {
-                    Box::pin(super::inlined_deletion_after_concurrent_delete_file(
-                        side, overlap,
-                    ))
-                })
-                .await;
-            }
-        }
-
-        #[tokio::test(flavor = "multi_thread")]
-        async fn drop_after_concurrent_inlined_deletion() {
-            run(|side| Box::pin(super::drop_after_concurrent_inlined_deletion(side))).await;
         }
 
         #[tokio::test(flavor = "multi_thread")]
@@ -3165,41 +3465,15 @@ pub(crate) mod redate {
         }
 
         #[tokio::test(flavor = "multi_thread")]
-        async fn delete_beside_concurrent_inlined_deletion() {
-            for delete_file in [false, true] {
-                for overlap in [false, true] {
-                    run(move |side| {
-                        Box::pin(super::delete_beside_concurrent_inlined_deletion(
-                            side,
-                            delete_file,
-                            overlap,
-                        ))
-                    })
-                    .await;
-                }
+        async fn races_match_official() {
+            for case in super::RACES {
+                run(move |side| Box::pin(super::race(side, case))).await;
             }
         }
 
         #[tokio::test(flavor = "multi_thread")]
         async fn update_after_concurrent_inlined_deletion() {
             run(|side| Box::pin(super::update_after_concurrent_inlined_deletion(side))).await;
-        }
-
-        #[tokio::test(flavor = "multi_thread")]
-        async fn inlined_deletion_after_concurrent_delete_file() {
-            for overlap in [false, true] {
-                run(move |side| {
-                    Box::pin(super::inlined_deletion_after_concurrent_delete_file(
-                        side, overlap,
-                    ))
-                })
-                .await;
-            }
-        }
-
-        #[tokio::test(flavor = "multi_thread")]
-        async fn drop_after_concurrent_inlined_deletion() {
-            run(|side| Box::pin(super::drop_after_concurrent_inlined_deletion(side))).await;
         }
 
         #[tokio::test(flavor = "multi_thread")]
@@ -3357,6 +3631,155 @@ pub(crate) mod redate {
                     &data,
                 );
             }
+        }
+
+        /// Two catalogs of one store, `lake` with [`ConflictSetup::Plain`]
+        /// under the limit 0 and `other`, each with a writer and a provider.
+        async fn two_catalogs(
+            pool: &sqlx::PgPool,
+            data: &std::path::Path,
+        ) -> (CrateSide, CrateSide) {
+            datafusion_ducklake::initialize_multicatalog_schema(pool)
+                .await
+                .unwrap();
+            let manager = MulticatalogManager::new(pool.clone());
+            let other_catalog = manager.create_catalog("other").await.unwrap();
+            let catalog = manager.create_catalog("lake").await.unwrap();
+            let side_for = async |catalog, name| {
+                let writer = PostgresMetadataWriter::with_pool(pool.clone(), catalog)
+                    .await
+                    .unwrap();
+                writer.set_data_path(data.to_str().unwrap()).unwrap();
+                CrateSide {
+                    writer: Arc::new(writer),
+                    provider: Arc::new(
+                        MulticatalogProvider::with_pool(pool.clone(), name)
+                            .await
+                            .unwrap(),
+                    ),
+                }
+            };
+            let side = side_for(catalog, "lake").await;
+            let other = side_for(other_catalog, "other").await;
+            super::conflict_setup(&side, ConflictSetup::Plain(0)).await;
+            (side, other)
+        }
+
+        /// Write `files` Parquet files to `main.u` of `other`, each taking a
+        /// data file id from the sequence the store's catalogs share.
+        async fn write_files(other: &CrateSide, files: i32) {
+            for id in 0..files {
+                DuckLakeTableWriter::new(
+                    Arc::clone(&other.writer),
+                    Arc::new(LocalFileSystem::new()),
+                )
+                .unwrap()
+                .with_options(&DuckLakeWriteOptions::default().with_data_inlining_row_limit(0))
+                .append_table("main", "u", &[id_value([id], |_| "u".to_string())])
+                .await
+                .unwrap();
+            }
+        }
+
+        /// The `next_file_id` the store records for `snapshot`.
+        async fn watermark(pool: &sqlx::PgPool, snapshot: i64) -> Option<i64> {
+            sqlx::query_scalar("SELECT next_file_id FROM ducklake_snapshot WHERE snapshot_id = $1")
+                .bind(snapshot)
+                .fetch_one(pool)
+                .await
+                .unwrap()
+        }
+
+        /// A `DELETE` planned before a merge of its table and run after it
+        /// conflicts, where another catalog of the store writes data files
+        /// between the statement's base snapshot and the merge, and again
+        /// after it. The base snapshot's watermark is the position of the
+        /// data file id sequence the catalogs share, read when the snapshot
+        /// committed: it is above every file `lake` held then and at or below
+        /// the merged file, whatever ids `other` took on either side.
+        #[cfg_attr(all(feature = "skip-tests-with-docker", target_os = "macos"), ignore)]
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_delete_planned_before_a_merge_conflicts_beside_another_catalogs_files() {
+            let container = Postgres::default().start().await.unwrap();
+            let port = container.get_host_port_ipv4(5432).await.unwrap();
+            let url = format!("postgresql://postgres:postgres@127.0.0.1:{port}/postgres");
+            let temp = tempfile::TempDir::new().unwrap();
+            let data = temp.path().join("data");
+            std::fs::create_dir_all(&data).unwrap();
+            let pool = sqlx::PgPool::connect(&url).await.unwrap();
+            let (side, other) = two_catalogs(&pool, &data).await;
+            let base = side.provider.get_current_snapshot().unwrap();
+            let held: i64 = sqlx::query_scalar("SELECT MAX(data_file_id) FROM ducklake_data_file")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            assert_eq!(watermark(&pool, base).await, Some(held + 1));
+
+            let (ctx, plan) = super::plan(&side, DELETE_RANGE).await;
+            write_files(&other, 3).await;
+            super::apply_change(&side, SameTableChange::Merge).await;
+            write_files(&other, 2).await;
+            // The other catalog's commits leave the base snapshot's watermark.
+            assert_eq!(watermark(&pool, base).await, Some(held + 1));
+            let merged: Vec<i64> = sqlx::query_scalar(
+                "SELECT f.data_file_id FROM ducklake_data_file f
+                 JOIN ducklake_table t ON t.table_id = f.table_id
+                 WHERE t.table_name = 't' AND f.end_snapshot IS NULL",
+            )
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+            assert_eq!(merged.len(), 1, "{merged:?}");
+            assert!(
+                merged[0] > held + 3,
+                "{merged:?} after the other catalog's files"
+            );
+            let head = side.provider.get_current_snapshot().unwrap();
+            let before = crate_values(&side.provider, &[head]).await;
+
+            let error = collect(plan, ctx.task_ctx()).await.unwrap_err().to_string();
+
+            assert!(
+                error.contains("Transaction conflict - attempting to delete from file")
+                    && error.contains("but another transaction has compacted it"),
+                "{error}"
+            );
+            assert_eq!(side.provider.get_current_snapshot().unwrap(), head);
+            assert_eq!(crate_values(&side.provider, &[head]).await, before);
+        }
+
+        /// A `DELETE` planned after a merge commits, though another catalog
+        /// of the store wrote data files on both sides of the merge and after
+        /// the statement's base snapshot: that snapshot's watermark is above
+        /// the merged file. So does a later `DELETE` whose table nothing
+        /// changed since it was planned: the other catalog's files are at or
+        /// above its watermark, and are not files of its table.
+        #[cfg_attr(all(feature = "skip-tests-with-docker", target_os = "macos"), ignore)]
+        #[tokio::test(flavor = "multi_thread")]
+        async fn another_catalogs_files_are_not_a_conflict() {
+            let container = Postgres::default().start().await.unwrap();
+            let port = container.get_host_port_ipv4(5432).await.unwrap();
+            let url = format!("postgresql://postgres:postgres@127.0.0.1:{port}/postgres");
+            let temp = tempfile::TempDir::new().unwrap();
+            let data = temp.path().join("data");
+            std::fs::create_dir_all(&data).unwrap();
+            let pool = sqlx::PgPool::connect(&url).await.unwrap();
+            let (side, other) = two_catalogs(&pool, &data).await;
+
+            write_files(&other, 1).await;
+            super::apply_change(&side, SameTableChange::Merge).await;
+            write_files(&other, 1).await;
+            let (ctx, plan) = super::plan(&side, "DELETE FROM lake.main.t WHERE id = 30").await;
+            write_files(&other, 1).await;
+            collect(plan, ctx.task_ctx()).await.unwrap();
+            let head = side.provider.get_current_snapshot().unwrap();
+            assert!(!ids(&crate_values(&side.provider, &[head]).await[0]).contains(&30));
+
+            let (ctx, plan) = super::plan(&side, DELETE_RANGE).await;
+            write_files(&other, 3).await;
+            collect(plan, ctx.task_ctx()).await.unwrap();
+            let head = side.provider.get_current_snapshot().unwrap();
+            assert!(!ids(&crate_values(&side.provider, &[head]).await[0]).contains(&20));
         }
 
         /// Another catalog of the store commits while a `DELETE` rewriting a

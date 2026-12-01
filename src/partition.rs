@@ -541,16 +541,12 @@ fn calendar_parts(
         },
         _ => return None,
     };
-    // DuckDB takes a `TIMESTAMPTZ`'s parts through ICU, whose year counts
-    // eras: 44 BC is `44`, where the other types' year is `-43`.
-    let zoned = matches!(array.data_type(), DataType::Timestamp(_, Some(_)));
     let parts = instants
         .into_iter()
         .map(|instant| {
             instant.map(|(days, hour)| {
                 let (year, month, day) = crate::stats_encode::civil_from_days(days);
                 match transform {
-                    PartitionTransform::Year if zoned && year <= 0 => 1 - year,
                     PartitionTransform::Year => year,
                     PartitionTransform::Month => i64::from(month),
                     PartitionTransform::Day => i64::from(day),
@@ -567,7 +563,8 @@ fn calendar_parts(
 /// partition values — one group per distinct key. Returns `(values, batches)` per
 /// group, where `values[i]` is the encoded value for partition key `i` (`None` for
 /// SQL NULL). Rows sharing a key land in the same group regardless of which input
-/// batch they came from, and keep their relative order.
+/// batch they came from, and keep their relative order. The groups are in the
+/// order of their partition values, a NULL last, as official writes them.
 ///
 /// Each group holds ONE OUTPUT BATCH PER INPUT BATCH that contributed rows to it,
 /// rather than a single concatenated batch. This matters because the writer evaluates
@@ -591,10 +588,12 @@ pub(crate) fn split_batches_by_partition(
     use arrow::compute::take;
     use std::collections::HashMap;
 
-    // Group index by partition values, so groups keep first-seen order across
-    // batches and every batch appends into the same group.
+    // Group index by partition values, so every batch appends into the same
+    // group. `sort_keys` holds each group's values as typed scalars, which
+    // order the groups once every row is placed.
     let mut order: Vec<Vec<Option<String>>> = Vec::new();
     let mut groups: HashMap<Vec<Option<String>>, Vec<RecordBatch>> = HashMap::new();
+    let mut sort_keys: HashMap<Vec<Option<String>>, Vec<ScalarValue>> = HashMap::new();
 
     for batch in batches {
         let num_rows = batch.num_rows();
@@ -616,6 +615,7 @@ pub(crate) fn split_batches_by_partition(
         let mut per_batch_order: Vec<Vec<Option<String>>> = Vec::new();
         for row in 0..num_rows {
             let mut values: Vec<Option<String>> = Vec::with_capacity(spec.keys.len());
+            let mut scalars: Vec<ScalarValue> = Vec::with_capacity(spec.keys.len());
             for array in &transformed {
                 let scalar = ScalarValue::try_from_array(array, row)?;
                 // `encode_scalar` returns `None` for BOTH a genuine SQL NULL and a
@@ -648,9 +648,11 @@ pub(crate) fn split_batches_by_partition(
                     }
                 };
                 values.push(encoded);
+                scalars.push(scalar);
             }
             if !per_batch.contains_key(&values) {
                 per_batch_order.push(values.clone());
+                sort_keys.entry(values.clone()).or_insert(scalars);
             }
             per_batch.entry(values).or_default().push(row as u32);
         }
@@ -688,6 +690,22 @@ pub(crate) fn split_batches_by_partition(
         }
     }
 
+    // Official writes a partitioned insert's files in the order of their
+    // partition values, key by key, a NULL after every value. A stable sort
+    // keeps the first-seen order of values that do not compare.
+    order.sort_by(|left, right| {
+        let (left, right) = (&sort_keys[left], &sort_keys[right]);
+        left.iter()
+            .zip(right)
+            .map(|(left, right)| match (left.is_null(), right.is_null()) {
+                (true, true) => std::cmp::Ordering::Equal,
+                (true, false) => std::cmp::Ordering::Greater,
+                (false, true) => std::cmp::Ordering::Less,
+                (false, false) => left.partial_cmp(right).unwrap_or(std::cmp::Ordering::Equal),
+            })
+            .find(|ordering| ordering.is_ne())
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
     Ok(order
         .into_iter()
         .filter_map(|values| groups.remove(&values).map(|batches| (values, batches)))
@@ -905,9 +923,9 @@ mod tests {
         };
         assert_eq!(ns(&nulls[0]), vec![5]);
         assert_eq!(ns(&group(Some("eu"))[0]), vec![3]);
-        // Groups keep the order their partitions were first seen.
+        // Groups are in the order of their partition values, NULL last.
         let order: Vec<Option<&str>> = groups.iter().map(|(v, _)| v[0].as_deref()).collect();
-        assert_eq!(order, vec![Some("us"), Some("eu"), None]);
+        assert_eq!(order, vec![Some("eu"), Some("us"), None]);
     }
 
     #[test]

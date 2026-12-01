@@ -3528,8 +3528,8 @@ async fn replace_preserves_next_row_id_monotonic() {
     assert_eq!(next1, 5);
 
     // Second Replace: publish_snapshot retires the first generation's files,
-    // leaving ducklake_table_stats as official's DELETE does (record_count is the
-    // gross count of rows ever inserted) and preserving next_row_id.
+    // lowering ducklake_table_stats as official's dropped files do, and
+    // preserving next_row_id.
     let s2 = w
         .begin_write_transaction("public", "users", &cols(), WriteMode::Replace)
         .unwrap();
@@ -3546,9 +3546,12 @@ async fn replace_preserves_next_row_id_monotonic() {
         )
         .unwrap();
     let (rc2, next2, bytes2) = read_table_stats(&pool, s2.table_id).await;
-    assert_eq!(rc2, 5, "record_count stays the gross count on Replace");
+    assert_eq!(
+        rc2, 0,
+        "the retired files' rows leave record_count on Replace"
+    );
     assert_eq!(next2, 5, "next_row_id must NOT reset on Replace");
-    assert!(bytes2 > 0, "file_size_bytes left as it was");
+    assert_eq!(bytes2, 0, "a table without rows has no size");
 
     // The first file of the new generation picks up at 5. The generation was
     // already published above, so this registration is additive (Append), on
@@ -6694,9 +6697,8 @@ async fn register_existing_data_files_persists_column_stats_and_the_rollup() {
 
     // The roll-up, merged from those rows on the same commit. `id` widens
     // numerically (12 > 3); `name` widens lexically and one file had a NULL;
-    // `score` gets no row: f2 recorded no bounds for its NaN, so the merged
-    // bounds are unknown, which a row with neither bound would misstate as
-    // no value (official stores that row).
+    // `score` has neither bound: f2 recorded none for its NaN, so the merged
+    // bounds are unknown, as official stores them.
     let rollup = table_column_stats(&pool, out.table_id).await;
     assert_eq!(
         rollup,
@@ -6709,16 +6711,17 @@ async fn register_existing_data_files_persists_column_stats_and_the_rollup() {
                 Some(true),
                 None
             ),
+            (300, None, None, Some(false), Some(true)),
         ],
         "the roll-up must be computed from the promoted rows, with the column \
          types resolved through the adopted ids"
     );
 
     // A Replace through the singular entry point — the degenerate batch —
-    // retires f1 and f2. The roll-up only widens, as official DuckLake's does,
-    // since a read of an earlier snapshot still holds f1's and f2's rows: `id`
-    // keeps f1's lower bound, and the columns f3 recorded nothing for lose
-    // their rows, which is how a roll-up says it does not know them.
+    // retires f1 and f2, which leaves the table without a row: the roll-up is
+    // reset, as official resets it once a commit dropped the last files, and
+    // takes f3's bounds with unknown NULL and NaN flags. The columns f3
+    // recorded nothing for stay reset: nothing is known of them.
     let f3 = DataFileInfo::new("/src/f3.parquet", 512, 2)
         .with_absolute_path()
         .with_owner_catalog(source)
@@ -6727,8 +6730,12 @@ async fn register_existing_data_files_persists_column_stats_and_the_rollup() {
         .unwrap();
     assert_eq!(
         table_column_stats(&pool, out.table_id).await,
-        vec![(100, Some("1".into()), Some("60".into()), Some(false), None)],
-        "a Replace widens the roll-up by the live generation"
+        vec![
+            (100, Some("50".into()), Some("60".into()), None, None),
+            (200, None, None, None, None),
+            (300, None, None, None, None),
+        ],
+        "a Replace resets the roll-up to the live generation"
     );
 }
 
@@ -7514,11 +7521,12 @@ async fn expire_reclaims_per_file_metadata_and_spares_live_files() {
     );
 }
 
-/// `ducklake_snapshot_changes` is written once per commit, so leaving it behind
-/// orphans at commit rate. Official deletes it in the same loop as the snapshot.
+/// Expiry keeps the expired snapshot's `ducklake_snapshot_changes` row, as
+/// official does: a transaction that started before the snapshot still has
+/// to conflict with what it changed.
 #[tokio::test(flavor = "multi_thread")]
 #[cfg_attr(all(feature = "skip-tests-with-docker", target_os = "macos"), ignore)]
-async fn expire_reclaims_snapshot_changes() {
+async fn expire_keeps_snapshot_changes() {
     use datafusion_ducklake::maintenance::ExpireCriteria;
     use datafusion_ducklake::metadata_writer::DataFileInfo;
 
@@ -7555,7 +7563,7 @@ async fn expire_reclaims_snapshot_changes() {
             .unwrap()
             .try_get(0)
             .unwrap();
-    assert_eq!(before, 1, "setup did not record a change row to reclaim");
+    assert_eq!(before, 1, "setup did not record a change row");
 
     assert!(
         mgr.drop_table_in_catalog("pg_prod", "public", "t")
@@ -7574,7 +7582,16 @@ async fn expire_reclaims_snapshot_changes() {
             .unwrap()
             .try_get(0)
             .unwrap();
-    assert_eq!(after, 0, "expired snapshot left its change record behind");
+    assert_eq!(after, 1, "the expired snapshot lost its change record");
+    let snapshots: i64 =
+        sqlx::query("SELECT COUNT(*) FROM ducklake_snapshot WHERE snapshot_id = $1")
+            .bind(snap)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+            .try_get(0)
+            .unwrap();
+    assert_eq!(snapshots, 0, "the snapshot was not expired");
 }
 
 /// The repair. Catalogs written before expire reclaimed per-file rows carry
@@ -7617,7 +7634,8 @@ async fn purge_removes_orphans_and_leaves_live_rows_alone() {
         .unwrap();
     assert!(live_before > 0, "setup produced no live stats rows");
 
-    // Orphans: no ducklake_data_file row has id 987654, and no snapshot has id 987654.
+    // Orphans: no ducklake_data_file row has id 987654. No snapshot has id
+    // 987654 either, which leaves its change row as expiry leaves one.
     sqlx::query(
         "INSERT INTO ducklake_file_column_stats
              (data_file_id, table_id, column_id, column_size_bytes, value_count, null_count)
@@ -7651,7 +7669,9 @@ async fn purge_removes_orphans_and_leaves_live_rows_alone() {
     .unwrap();
     assert_eq!(orphans, 0, "the purge left orphaned stats rows behind");
 
-    let stranded: i64 =
+    // A change row without its snapshot is what expiry leaves, as official
+    // does; the conflict check still reads it, so the purge keeps it.
+    let kept: i64 =
         sqlx::query("SELECT COUNT(*) FROM ducklake_snapshot_changes WHERE snapshot_id = 987654")
             .fetch_one(&pool)
             .await
@@ -7659,8 +7679,8 @@ async fn purge_removes_orphans_and_leaves_live_rows_alone() {
             .try_get(0)
             .unwrap();
     assert_eq!(
-        stranded, 0,
-        "the purge left an orphaned change record behind"
+        kept, 1,
+        "the purge deleted the change record of a snapshot that no longer exists"
     );
 
     let live_after: i64 = sqlx::query("SELECT COUNT(*) FROM ducklake_file_column_stats")
@@ -7675,6 +7695,104 @@ async fn purge_removes_orphans_and_leaves_live_rows_alone() {
     );
 
     let _ = cat;
+}
+
+/// A sweep of expire then purge keeps the expired snapshots' change rows, so
+/// a commit whose base predates them still conflicts with what they changed,
+/// as official's would.
+#[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(all(feature = "skip-tests-with-docker", target_os = "macos"), ignore)]
+async fn expire_then_purge_keeps_the_changes_a_stale_commit_conflicts_with() {
+    use datafusion_ducklake::DeleteFileInfo;
+    use datafusion_ducklake::maintenance::ExpireCriteria;
+    use datafusion_ducklake::metadata_writer::{DataFileInfo, DeleteFileEntry};
+
+    let (pool, _c) = spin_up_postgres().await.unwrap();
+    let mgr = MulticatalogManager::new(pool.clone());
+    let cat = mgr.create_catalog("pg_prod").await.unwrap();
+    let w = PostgresMetadataWriter::with_pool(pool.clone(), cat)
+        .await
+        .unwrap();
+    w.set_data_path("/data").unwrap();
+    let write = |table: &str, file: &str, mode: WriteMode| {
+        let s = w
+            .begin_write_transaction("public", table, &cols(), mode)
+            .unwrap();
+        let snapshot = w
+            .register_data_file(
+                s.table_id,
+                "public",
+                table,
+                s.snapshot_id,
+                &DataFileInfo::new(file, 100, 5),
+                mode,
+                s.base_snapshot_id,
+                &cols(),
+                &s.column_ids,
+            )
+            .unwrap()
+            .snapshot_id;
+        (s.table_id, snapshot)
+    };
+
+    let (table_id, base) = write("t", "f1.parquet", WriteMode::Replace);
+    let data_file_id: i64 = sqlx::query_scalar(
+        "SELECT data_file_id FROM ducklake_data_file WHERE table_id = $1 AND end_snapshot IS NULL",
+    )
+    .bind(table_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    // A delete based on `base` is staged, and an insert into the same table
+    // commits after it.
+    let (_, inserted) = write("t", "f2.parquet", WriteMode::Append);
+    assert_eq!(
+        snapshot_changes(&pool, inserted).await,
+        Some(format!("inserted_into_table:{table_id}")),
+    );
+    // Another table's commit, so the insert's snapshot is not the head.
+    write("u", "u1.parquet", WriteMode::Replace);
+
+    mgr.expire_snapshots_in_catalog("pg_prod", ExpireCriteria::Versions(vec![inserted]))
+        .await
+        .unwrap();
+    datafusion_ducklake::maintenance::purge_orphaned_metadata_postgres(&pool)
+        .await
+        .unwrap();
+
+    let snapshots: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM ducklake_snapshot WHERE snapshot_id = $1")
+            .bind(inserted)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(snapshots, 0, "the insert's snapshot was not expired");
+    assert_eq!(
+        snapshot_changes(&pool, inserted).await,
+        Some(format!("inserted_into_table:{table_id}")),
+        "expire and purge lost the expired snapshot's change record",
+    );
+
+    let stale = w.commit_positional_deletes(
+        table_id,
+        "public",
+        "t",
+        base,
+        &[DeleteFileEntry {
+            data_file_id,
+            expected_prev_delete_file: None,
+            delete: DeleteFileInfo::new("d1.parquet", 100, 1),
+        }],
+    );
+    match stale {
+        Err(datafusion_ducklake::DuckLakeError::Conflict(message)) => assert!(
+            message.contains("inserted into it"),
+            "unexpected conflict: {message}"
+        ),
+        other => {
+            panic!("a delete based before an expired insert must conflict with it, got {other:?}")
+        },
+    }
 }
 
 /// #248 site 2. Dropping a catalog deletes its data files and snapshots; without
@@ -8547,6 +8665,7 @@ async fn initialize_multicatalog_schema_keeps_ownership_off_the_file_tables() {
                 "encryption_key",
                 "mapping_id",
                 "partial_max",
+                "row_group_count",
             ],
         ),
         (
@@ -8565,6 +8684,7 @@ async fn initialize_multicatalog_schema_keeps_ownership_off_the_file_tables() {
                 "footer_size",
                 "encryption_key",
                 "partial_max",
+                "row_group_count",
             ],
         ),
     ];
@@ -10512,6 +10632,13 @@ async fn an_empty_registered_inlined_table_answers_like_an_empty_registry() {
 /// Enabling inlining catalog-wide over a table with a column named like an
 /// inlined table's system column fails, as at table scope and on the other
 /// backends; another catalog's tables do not count.
+///
+/// A store has the DuckLake 1.1 shape, which refuses a new column with the
+/// `_ducklake_` prefix at any inlining limit, so only a table an earlier
+/// release created can have one. The column is given its name in
+/// `ducklake_column`, as such a table has it. The DuckLake 1.0 rule, which
+/// reserves `row_id`, is covered on a single-catalog PostgreSQL 1.0 catalog by
+/// `inlining_reserved_names_tests::postgres_single_catalog_refuses_reserved_columns`.
 #[tokio::test(flavor = "multi_thread")]
 #[cfg_attr(all(feature = "skip-tests-with-docker", target_os = "macos"), ignore)]
 async fn enabling_inlining_catalog_wide_refuses_reserved_column_names() {
@@ -10531,7 +10658,7 @@ async fn enabling_inlining_catalog_wide_refuses_reserved_column_names() {
     let batch = arrow::record_batch::RecordBatch::try_new(
         std::sync::Arc::new(arrow::datatypes::Schema::new(vec![
             arrow::datatypes::Field::new("id", arrow::datatypes::DataType::Int32, true),
-            arrow::datatypes::Field::new("row_id", arrow::datatypes::DataType::Int32, true),
+            arrow::datatypes::Field::new("legacy", arrow::datatypes::DataType::Int32, true),
         ])),
         vec![
             std::sync::Arc::new(arrow::array::Int32Array::from(vec![1])),
@@ -10550,6 +10677,14 @@ async fn enabling_inlining_catalog_wide_refuses_reserved_column_names() {
     .append_table("main", "t", &[batch])
     .await
     .unwrap();
+    let renamed = sqlx::query(
+        "UPDATE ducklake_column SET column_name = '_ducklake_row_id' WHERE column_name = 'legacy'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap()
+    .rows_affected();
+    assert_eq!(renamed, 1);
     let error = writer
         .set_global_setting("data_inlining_row_limit", "10")
         .unwrap_err()
@@ -10694,4 +10829,172 @@ async fn expire_and_drop_catalog_complete_on_a_single_connection_pool() {
         .expect("drop_catalog waited for a second connection")
         .unwrap();
     assert!(dropped);
+}
+
+/// A change feed on a multi-catalog store accepts a version inside the
+/// store's id sequence that is another catalog's snapshot, and refuses a
+/// negative one or one past the store's newest snapshot with official's
+/// messages.
+#[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(all(feature = "skip-tests-with-docker", target_os = "macos"), ignore)]
+async fn change_feeds_refuse_versions_outside_the_store_sequence() {
+    use datafusion::prelude::SessionContext;
+
+    let (pool, _c) = spin_up_postgres().await.unwrap();
+    let mgr = MulticatalogManager::new(pool.clone());
+    let commit = |catalog: i64, file: &'static str| {
+        let pool = pool.clone();
+        async move {
+            let w = PostgresMetadataWriter::with_pool(pool, catalog)
+                .await
+                .unwrap();
+            w.set_data_path("/data").unwrap();
+            let s = w
+                .begin_write_transaction("public", "t", &cols(), WriteMode::Replace)
+                .unwrap();
+            w.register_data_file(
+                s.table_id,
+                "public",
+                "t",
+                s.snapshot_id,
+                &DataFileInfo::new(file, 100, 5),
+                WriteMode::Replace,
+                s.base_snapshot_id,
+                &cols(),
+                &s.column_ids,
+            )
+            .unwrap()
+            .snapshot_id
+        }
+    };
+    let a = mgr.create_catalog("a").await.unwrap();
+    let b = mgr.create_catalog("b").await.unwrap();
+    let created = commit(a, "a1.parquet").await;
+    let head = commit(a, "a2.parquet").await;
+    // `b`'s snapshot is newer than `a`'s head, and the newest of the store.
+    let newest = commit(b, "b1.parquet").await;
+    assert!(newest > head);
+
+    let provider: Arc<dyn MetadataProvider> = Arc::new(
+        MulticatalogProvider::with_pool(pool.clone(), "a")
+            .await
+            .unwrap(),
+    );
+    let ctx = SessionContext::new();
+    datafusion_ducklake::register_ducklake_functions(&ctx, provider);
+    let plan = |start: i64, end: i64, feed: &str| {
+        let sql = format!("SELECT * FROM {feed}('public.t', {start}, {end})");
+        let ctx = ctx.clone();
+        async move { ctx.sql(&sql).await.map(|_| ()).map_err(|e| e.to_string()) }
+    };
+    let negative = "Failed to cast value: Type INT64 with value -1 can't be cast because the \
+                    value is out of range for the destination type UINT64";
+    let past = format!("No snapshot found at version {}", newest + 1);
+    for feed in ["ducklake_table_changes", "ducklake_table_insertions", "ducklake_table_deletions"]
+    {
+        plan(created, head, feed).await.unwrap();
+        // Another catalog's snapshot inside the store's sequence bounds a window.
+        plan(created, newest, feed).await.unwrap();
+        let error = plan(-1, head, feed).await.unwrap_err();
+        assert!(error.contains(negative), "{feed}: {error}");
+        let error = plan(created, -1, feed).await.unwrap_err();
+        assert!(error.contains(negative), "{feed}: {error}");
+        let error = plan(created, newest + 1, feed).await.unwrap_err();
+        assert!(error.contains(&past), "{feed}: {error}");
+        let error = plan(newest + 1, newest + 1, feed).await.unwrap_err();
+        assert!(error.contains(&past), "{feed}: {error}");
+    }
+}
+
+/// `list_snapshots`, `list_snapshot_changes` and the snapshots expiry returns
+/// give a snapshot time as its UTC time `YYYY-MM-DD HH:MM:SS.ffffff`, as the
+/// single-catalog backends do, a zero fraction included.
+#[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(all(feature = "skip-tests-with-docker", target_os = "macos"), ignore)]
+async fn snapshot_times_are_listed_and_expired_as_utc_text() {
+    use datafusion_ducklake::maintenance::ExpireCriteria;
+
+    const OLDER: &str = "2026-01-02 03:04:05.000000";
+    const HEAD: &str = "2026-01-02 03:04:06.500000";
+    let (pool, _c) = spin_up_postgres().await.unwrap();
+    let mgr = MulticatalogManager::new(pool.clone());
+    let cat = mgr.create_catalog("lake").await.unwrap();
+    let w = PostgresMetadataWriter::with_pool(pool.clone(), cat)
+        .await
+        .unwrap();
+    w.set_data_path("/data").unwrap();
+    let mut head = 0;
+    for file in ["f1.parquet", "f2.parquet", "f3.parquet"] {
+        let s = w
+            .begin_write_transaction("public", "t", &cols(), WriteMode::Replace)
+            .unwrap();
+        head = w
+            .register_data_file(
+                s.table_id,
+                "public",
+                "t",
+                s.snapshot_id,
+                &DataFileInfo::new(file, 100, 5),
+                WriteMode::Replace,
+                s.base_snapshot_id,
+                &cols(),
+                &s.column_ids,
+            )
+            .unwrap()
+            .snapshot_id;
+    }
+    sqlx::query("UPDATE ducklake_snapshot SET snapshot_time = '2026-01-02 08:34:05+05:30'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE ducklake_snapshot SET snapshot_time = '2026-01-02 08:34:06.5+05:30'
+         WHERE snapshot_id = $1",
+    )
+    .bind(head)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let expected = |snapshot: i64| {
+        if snapshot == head {
+            HEAD
+        } else {
+            OLDER
+        }
+    };
+
+    let provider = MulticatalogProvider::with_pool(pool.clone(), "lake")
+        .await
+        .unwrap();
+    let listed = provider.list_snapshots().unwrap();
+    assert!(listed.len() >= 3, "{listed:?}");
+    for snapshot in &listed {
+        assert_eq!(
+            snapshot.timestamp.as_deref(),
+            Some(expected(snapshot.snapshot_id)),
+            "list_snapshots"
+        );
+    }
+    let changes = provider.list_snapshot_changes().unwrap();
+    assert_eq!(changes.len(), listed.len());
+    for change in &changes {
+        assert_eq!(
+            change.timestamp.as_deref(),
+            Some(expected(change.snapshot_id)),
+            "list_snapshot_changes"
+        );
+    }
+
+    let expired = mgr
+        .expire_snapshots_in_catalog(
+            "lake",
+            ExpireCriteria::OlderThan("2026-01-02T03:04:06Z".parse().unwrap()),
+        )
+        .await
+        .unwrap();
+    assert!(expired.len() >= 2, "{expired:?}");
+    for snapshot in &expired {
+        assert_ne!(snapshot.snapshot_id, head);
+        assert_eq!(snapshot.snapshot_time, OLDER, "expire_snapshots_in_catalog");
+    }
 }

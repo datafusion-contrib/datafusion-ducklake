@@ -1,5 +1,5 @@
 //! NaN, infinities and negative zero through every write path, on every
-//! backend, against official DuckLake (DuckDB 1.5.5).
+//! backend, against official DuckLake (DuckDB 2.0.1).
 //!
 //! One matrix: each write path (inlined insert, Parquet insert, flush,
 //! `merge_adjacent_files`, `UPDATE` of inlined rows, `UPDATE` of Parquet rows)
@@ -11,10 +11,7 @@
 //! - the table-wide and per-file statistics of `d` and `f` (`contains_nan`
 //!   and the bounds)
 //!
-//! must equal official's, except where a path commits a Parquet file holding
-//! only NaN (see `WritePath::nan_only_file`): official narrows the column's
-//! table-wide bounds after it and this crate stores no row, so the crate's
-//! table-wide statistics must then be empty. One kind of cell is known to differ, from the
+//! must equal official's. One kind of cell is known to differ, from the
 //! Parquet footer statistics arrow-rs writes, which are out of scope here:
 //! DuckDB over a Parquet file this crate wrote may prune its NaN rows, as the
 //! footer leaves NaN out of min/max ([`KNOWN`] lists those queries). The run
@@ -134,12 +131,6 @@ struct WritePath {
     parquet: bool,
     limit: usize,
     steps: Vec<Step>,
-    /// Whether a write commits a Parquet file holding only NaN to a column
-    /// with table-wide bounds. The file's statistics have no bounds; official
-    /// stores a table-wide row with neither and narrows it to the next write's
-    /// bounds, while this crate leaves the column with no row (see
-    /// COMPATIBILITY.md). The crate's table-wide statistics are then empty.
-    nan_only_file: bool,
 }
 
 fn paths() -> Vec<WritePath> {
@@ -149,42 +140,36 @@ fn paths() -> Vec<WritePath> {
             name: "inlined",
             parquet: false,
             limit: 10,
-            nan_only_file: false,
             steps: vec![Step::Sql(insert(1..=6))],
         },
         WritePath {
             name: "parquet",
             parquet: true,
             limit: 0,
-            nan_only_file: false,
             steps: vec![Step::Sql(insert(1..=6))],
         },
         WritePath {
             name: "parquet, no infinity",
             parquet: true,
             limit: 0,
-            nan_only_file: false,
             steps: vec![Step::Sql(insert_only(&[1, 4, 5, 6]))],
         },
         WritePath {
             name: "flush",
             parquet: true,
             limit: 10,
-            nan_only_file: false,
             steps: vec![Step::Sql(insert(1..=6)), flush],
         },
         WritePath {
             name: "merge",
             parquet: true,
             limit: 0,
-            nan_only_file: false,
             steps: vec![Step::Sql(insert(1..=3)), Step::Sql(insert(4..=6)), Step::Merge],
         },
         WritePath {
             name: "update inlined",
             parquet: false,
             limit: 10,
-            nan_only_file: false,
             steps: std::iter::once(Step::Sql(zeros()))
                 .chain(updates())
                 .collect(),
@@ -193,7 +178,6 @@ fn paths() -> Vec<WritePath> {
             name: "update parquet",
             parquet: true,
             limit: 0,
-            nan_only_file: true,
             steps: std::iter::once(Step::Sql(zeros()))
                 .chain(updates())
                 .collect(),
@@ -271,14 +255,59 @@ async fn crate_merge(side: &Side) -> Result<(), String> {
     Ok(())
 }
 
+/// The type of the `id` columns.
+///
+/// Official DuckDB cannot read an inlined `INTEGER` column back from a MySQL
+/// catalog, its own included ("Failed to read inlined data ... expected
+/// INTEGER for column 1 but read BIGINT"), so the MySQL catalog takes
+/// `BIGINT` ids and every other backend `INTEGER` ones.
+#[derive(Clone, Copy)]
+enum IdType {
+    Integer,
+    Bigint,
+}
+
+impl IdType {
+    fn of(metadata: &Metadata) -> Self {
+        match metadata {
+            Metadata::Mysql {
+                ..
+            } => Self::Bigint,
+            _ => Self::Integer,
+        }
+    }
+
+    fn create_table(self) -> &'static str {
+        match self {
+            Self::Integer => "CREATE TABLE lake.main.t (id INTEGER, d DOUBLE, f FLOAT)",
+            Self::Bigint => "CREATE TABLE lake.main.t (id BIGINT, d DOUBLE, f FLOAT)",
+        }
+    }
+}
+
 async fn apply_crate(side: &Side, path: &WritePath) -> Result<(), String> {
+    apply_crate_with(side, path, IdType::Integer).await
+}
+
+async fn apply_crate_with(side: &Side, path: &WritePath, id: IdType) -> Result<(), String> {
+    use arrow::datatypes::DataType;
     // `CREATE TABLE` needs the schema; a first write to another table creates
     // it as each backend lays schemas out.
+    let (data_type, zero): (DataType, arrow::array::ArrayRef) = match id {
+        IdType::Integer => (
+            DataType::Int32,
+            Arc::new(arrow::array::Int32Array::from(vec![0])),
+        ),
+        IdType::Bigint => (
+            DataType::Int64,
+            Arc::new(arrow::array::Int64Array::from(vec![0])),
+        ),
+    };
     let seed = arrow::record_batch::RecordBatch::try_new(
         Arc::new(arrow::datatypes::Schema::new(vec![
-            arrow::datatypes::Field::new("id", arrow::datatypes::DataType::Int32, true),
+            arrow::datatypes::Field::new("id", data_type, true),
         ])),
-        vec![Arc::new(arrow::array::Int32Array::from(vec![0]))],
+        vec![zero],
     )
     .unwrap();
     datafusion_ducklake::DuckLakeTableWriter::new(
@@ -289,11 +318,7 @@ async fn apply_crate(side: &Side, path: &WritePath) -> Result<(), String> {
     .append_table("main", "seed", &[seed])
     .await
     .map_err(|e| format!("seed: {e}"))?;
-    crate_sql(
-        side,
-        "CREATE TABLE lake.main.t (id INTEGER, d DOUBLE, f FLOAT)",
-    )
-    .await?;
+    crate_sql(side, id.create_table()).await?;
     side.writer
         .set_table_setting(
             table_id(side),
@@ -310,9 +335,9 @@ async fn apply_crate(side: &Side, path: &WritePath) -> Result<(), String> {
     Ok(())
 }
 
-fn official_statements(path: &WritePath) -> Vec<String> {
+fn official_statements(path: &WritePath, id: IdType) -> Vec<String> {
     let mut out = vec![
-        "CREATE TABLE lake.main.t (id INTEGER, d DOUBLE, f FLOAT)".to_string(),
+        id.create_table().to_string(),
         format!(
             "CALL lake.set_option('data_inlining_row_limit', {}, table_name => 't')",
             path.limit
@@ -440,7 +465,7 @@ async fn run_cell(
     official(
         &official_metadata,
         &official_data,
-        &official_statements(path),
+        &official_statements(path, IdType::of(&backend.raw)),
     );
     let expected = duckdb_answers(&official_metadata, &official_data);
     let (official_table, official_files) = statistics(&official_metadata);
@@ -449,7 +474,7 @@ async fn run_cell(
     let mut passing = Vec::new();
     let mut known = Vec::new();
     let mut failures = Vec::new();
-    if let Err(error) = apply_crate(&backend.side, path).await {
+    if let Err(error) = apply_crate_with(&backend.side, path, IdType::of(&backend.raw)).await {
         // A path the backend does not offer (the single-catalog PostgreSQL
         // writer has no UPDATE or compaction) is reported, not failed.
         if error.contains("not supported") {
@@ -497,11 +522,6 @@ async fn run_cell(
         return (passing, known, failures);
     }
     let (table, files) = statistics(&backend.raw);
-    let official_table = if path.nan_only_file {
-        Vec::new()
-    } else {
-        official_table
-    };
     for (what, got, want) in
         [("table-wide", table, official_table), ("per-file", files, official_files)]
     {
@@ -736,6 +756,19 @@ async fn multicatalog() {
     .await;
 }
 
+/// Make the new catalog at `url` the DuckLake 1.0 catalog an earlier release
+/// created: it records no `version`, and its inlined data tables name their
+/// system columns `row_id`, `begin_snapshot` and `end_snapshot`.
+#[cfg(feature = "write-sqlite")]
+async fn forget_ducklake_format(url: &str) {
+    let pool = sqlx::SqlitePool::connect(url).await.unwrap();
+    sqlx::query("DELETE FROM ducklake_metadata WHERE key = 'version'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    pool.close().await;
+}
+
 /// An inlined data table an earlier release of this crate created declares its
 /// float columns `DOUBLE`, where SQLite turns a NaN into NULL. Its rows still
 /// read, and a later write of NaN and `-0.0` to it keeps them, readable by this
@@ -751,6 +784,7 @@ async fn sqlite_double_inlined_table_from_an_earlier_release() {
     let url = format!("sqlite:{}?mode=rwc", path.display());
     let writer = SqliteMetadataWriter::new_with_init(&url).await.unwrap();
     writer.set_data_path(data.to_str().unwrap()).unwrap();
+    forget_ducklake_format(&url).await;
     let side = Side {
         writer: Arc::new(writer),
         provider: Arc::new(SqliteMetadataProvider::new(&url).await.unwrap()),
@@ -761,7 +795,6 @@ async fn sqlite_double_inlined_table_from_an_earlier_release() {
             name: "legacy",
             parquet: false,
             limit: 10,
-            nan_only_file: false,
             steps: vec![Step::Sql(insert_only(&[2, 3, 5, 6]))],
         },
     )
@@ -859,6 +892,7 @@ async fn sqlite_legacy_inlined_floats_convert_exactly() {
     let url = format!("sqlite:{}?mode=rwc", path.display());
     let writer = SqliteMetadataWriter::new_with_init(&url).await.unwrap();
     writer.set_data_path(data.to_str().unwrap()).unwrap();
+    forget_ducklake_format(&url).await;
     let side = Side {
         writer: Arc::new(writer),
         provider: Arc::new(SqliteMetadataProvider::new(&url).await.unwrap()),
@@ -869,7 +903,6 @@ async fn sqlite_legacy_inlined_floats_convert_exactly() {
             name: "legacy",
             parquet: false,
             limit: 10,
-            nan_only_file: false,
             steps: vec![Step::Sql(insert_only(&[2, 3, 5, 6]))],
         },
     )
@@ -961,6 +994,7 @@ async fn sqlite_legacy_inlined_floats_convert_beside_a_rowid_column() {
     let url = format!("sqlite:{}?mode=rwc", path.display());
     let writer = SqliteMetadataWriter::new_with_init(&url).await.unwrap();
     writer.set_data_path(data.to_str().unwrap()).unwrap();
+    forget_ducklake_format(&url).await;
     let side = Side {
         writer: Arc::new(writer),
         provider: Arc::new(SqliteMetadataProvider::new(&url).await.unwrap()),
@@ -971,7 +1005,6 @@ async fn sqlite_legacy_inlined_floats_convert_beside_a_rowid_column() {
             name: "legacy",
             parquet: false,
             limit: 10,
-            nan_only_file: false,
             steps: vec![Step::Sql(insert_only(&[5]))],
         },
     )
@@ -1047,6 +1080,7 @@ async fn sqlite_legacy_inlined_table_rebuild_runs_no_catalog_sql() {
     let url = format!("sqlite:{}?mode=rwc", path.display());
     let writer = SqliteMetadataWriter::new_with_init(&url).await.unwrap();
     writer.set_data_path(data.to_str().unwrap()).unwrap();
+    forget_ducklake_format(&url).await;
     let side = Side {
         writer: Arc::new(writer),
         provider: Arc::new(SqliteMetadataProvider::new(&url).await.unwrap()),
@@ -1057,7 +1091,6 @@ async fn sqlite_legacy_inlined_table_rebuild_runs_no_catalog_sql() {
             name: "legacy",
             parquet: false,
             limit: 10,
-            nan_only_file: false,
             steps: vec![Step::Sql(insert_only(&[2, 5]))],
         },
     )

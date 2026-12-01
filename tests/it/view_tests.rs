@@ -103,14 +103,21 @@ fn stored_view_sql(catalog_path: &Path, view_name: &str) -> anyhow::Result<Strin
     )?)
 }
 
-fn normalize_current_view_sql(catalog_path: &Path) -> anyhow::Result<()> {
+/// Rewrites three stored definitions to the forms older DuckDB releases wrote:
+/// `filtered` with the `{DUCKLAKE_CATALOG}` placeholder, `legacy_qualified`
+/// with the name the catalog was attached under, and `placeholder_collision`
+/// with the placeholder inside the alias `mylake` too. DuckDB now stores a
+/// reference to the view's own catalog without a catalog name.
+fn store_older_view_sql(catalog_path: &Path) -> anyhow::Result<()> {
     let connection = duckdb::Connection::open(catalog_path)?;
     connection.execute(
         "UPDATE ducklake_view
-         SET sql = CASE
-             WHEN view_name = 'legacy_qualified'
-                 THEN replace(sql, '{DUCKLAKE_CATALOG}.', 'lake.')
-             ELSE replace(sql, 'lake.', '{DUCKLAKE_CATALOG}.')
+         SET sql = CASE view_name
+             WHEN 'legacy_qualified' THEN replace(sql, 'FROM users', 'FROM lake.users')
+             WHEN 'filtered' THEN replace(sql, 'FROM users', 'FROM {DUCKLAKE_CATALOG}.users')
+             WHEN 'placeholder_collision'
+                 THEN 'SELECT my{DUCKLAKE_CATALOG}.id FROM {DUCKLAKE_CATALOG}.aliases AS mylake'
+             ELSE sql
          END",
         [],
     )?;
@@ -190,8 +197,9 @@ async fn duckdb_views_are_listed_and_queryable() -> anyhow::Result<()> {
         &data_path,
         "SELECT CAST(rowid AS VARCHAR) AS rowid_text FROM lake.rowids ORDER BY rowid",
     )?;
-    assert!(stored_view_sql(&catalog_path, "filtered")?.contains("{DUCKLAKE_CATALOG}.users"));
-    normalize_current_view_sql(&catalog_path)?;
+    assert!(stored_view_sql(&catalog_path, "filtered")?.contains("FROM users"));
+    assert!(stored_view_sql(&catalog_path, "joined")?.contains("users INNER JOIN scores"));
+    store_older_view_sql(&catalog_path)?;
     assert!(stored_view_sql(&catalog_path, "filtered")?.contains("{DUCKLAKE_CATALOG}.users"));
     assert!(stored_view_sql(&catalog_path, "legacy_qualified")?.contains("lake.users"));
     assert!(stored_view_sql(&catalog_path, "schema_qualified")?.contains("s1.cross_values"));

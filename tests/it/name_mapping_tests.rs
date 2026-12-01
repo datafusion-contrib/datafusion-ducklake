@@ -145,6 +145,8 @@ async fn add_data_files_name_mapping_matches_duckdb() -> anyhow::Result<()> {
     context.register_catalog("ducklake", Arc::new(catalog));
     let function_provider: Arc<dyn MetadataProvider> =
         Arc::new(DuckdbMetadataProvider::new(catalog_path.to_string_lossy())?);
+    // The newest snapshot, the latest version a change feed window can end at.
+    let head = function_provider.get_current_snapshot()?;
     register_ducklake_functions(&context, function_provider);
 
     let batches = context
@@ -219,11 +221,11 @@ async fn add_data_files_name_mapping_matches_duckdb() -> anyhow::Result<()> {
     assert_eq!(positions, [0].into_iter().collect());
 
     let batches = context
-        .sql(
+        .sql(&format!(
             "SELECT id, part
-             FROM ducklake_table_insertions('main.mapped', 0, 1000)
-             ORDER BY id",
-        )
+             FROM ducklake_table_insertions('main.mapped', 0, {head})
+             ORDER BY id"
+        ))
         .await?
         .collect()
         .await?;

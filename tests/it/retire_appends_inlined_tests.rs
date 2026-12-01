@@ -281,10 +281,12 @@ mod sqlite {
             .await
             .unwrap();
         // That release recorded no layout version; migrating restores the column.
-        sqlx::query("DELETE FROM ducklake_metadata WHERE key = 'datafusion_ducklake_version'")
-            .execute(&pool)
-            .await
-            .unwrap();
+        sqlx::query(
+            "DELETE FROM ducklake_metadata WHERE key IN ('datafusion_ducklake_version', 'version')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
         pool.close().await;
         SqliteMetadataWriter::migrate(&url).await.unwrap();
         writes_to_a_catalog_without_delete_file_partial_max(&backend(&dir).await).await;

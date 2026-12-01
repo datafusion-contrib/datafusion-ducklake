@@ -64,8 +64,8 @@ async fn duckdb_writer_persists_native_inlined_rows() {
         .unwrap();
     let rows = connection
         .prepare(&format!(
-            "SELECT row_id, begin_snapshot, end_snapshot, id, name
-             FROM {physical_name} ORDER BY row_id"
+            "SELECT _ducklake_row_id, _ducklake_begin_snapshot, _ducklake_end_snapshot, id, name
+             FROM {physical_name} ORDER BY _ducklake_row_id"
         ))
         .unwrap()
         .query_map([], |row| {
@@ -733,7 +733,7 @@ async fn duckdb_multi_table_write_commits_parquet_and_inline_rows() {
         .unwrap();
     let inline_snapshot: i64 = connection
         .query_row(
-            &format!("SELECT begin_snapshot FROM \"{inline_table}\""),
+            &format!("SELECT _ducklake_begin_snapshot FROM \"{inline_table}\""),
             [],
             |row| row.get(0),
         )

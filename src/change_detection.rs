@@ -23,11 +23,10 @@
 //!   `deleted_from_table`, while the feed reports nothing;
 //! - only `altered_table`: unchanged, since an alteration writes no data;
 //! - otherwise, flushes and compactions (with or without `altered_table`): the
-//!   feed is read over them, stopping at its first row. A `DELETE` committed
-//!   with official's flush records only `inline_flush`, and the feed reports
-//!   it. A rewrite or a merge of adjacent files reports nothing on its own. For
-//!   a rewrite this follows official's main branch: the pinned extension's
-//!   feed reports a rewrite's rows as `UPDATE` pairs (see COMPATIBILITY.md).
+//!   feed is read over them, stopping at its first row. A flush, a rewrite or
+//!   a merge of adjacent files reports nothing on its own, as in official's
+//!   feed; a catalog whose flush snapshot also committed a `DELETE` under the
+//!   `inline_flush` token alone has the feed report it.
 //!
 //! [`TableDataChanges::layout_changed`] also counts every flush and compaction,
 //! from the tokens alone. A cache keyed by row content needs `rows_changed`;

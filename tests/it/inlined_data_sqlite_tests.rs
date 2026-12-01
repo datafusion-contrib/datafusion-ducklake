@@ -6,7 +6,7 @@
 //! `ducklake_inlined_data_tables`) instead of Parquet. A reader that only scans
 //! `ducklake_data_file` silently undercounts. These tests hand-craft inlined
 //! tables exactly as DuckDB would and assert that `SELECT` / `COUNT(*)` include
-//! the inlined rows, that inlined-row deletes (`end_snapshot`) are respected, and
+//! the inlined rows, that inlined-row deletes (`_ducklake_end_snapshot`) are respected, and
 //! that time travel is correct — while catalogs with no inlined data are
 //! unaffected.
 
@@ -241,7 +241,7 @@ async fn read_rows(t: &TempDir, snapshot: Option<i64>) -> Vec<(i32, i32)> {
 
 /// Create the inlining registry + a physical inlined-insert table for `t`, laid
 /// out exactly as DuckDB's extension would: `ducklake_inlined_data_<tid>_1(
-/// row_id, begin_snapshot, end_snapshot, id, val)`.
+/// _ducklake_row_id, _ducklake_begin_snapshot, _ducklake_end_snapshot, id, val)`.
 async fn seed_inlined(
     pool: &SqlitePool,
     table_id: i64,
@@ -257,7 +257,7 @@ async fn seed_inlined(
     let phys = format!("ducklake_inlined_data_{table_id}_1");
     sqlx::query(AssertSqlSafe(format!(
         "CREATE TABLE IF NOT EXISTS {phys}
-             (row_id BIGINT, begin_snapshot BIGINT, end_snapshot BIGINT, id INTEGER, val INTEGER)"
+             (_ducklake_row_id BIGINT, _ducklake_begin_snapshot BIGINT, _ducklake_end_snapshot BIGINT, id INTEGER, val INTEGER)"
     )))
     .execute(pool)
     .await
@@ -277,7 +277,7 @@ async fn seed_inlined(
     .unwrap();
     for (row_id, begin, end, id, val) in rows {
         sqlx::query(AssertSqlSafe(format!(
-            "INSERT INTO {phys} (row_id, begin_snapshot, end_snapshot, id, val) VALUES (?,?,?,?,?)"
+            "INSERT INTO {phys} (_ducklake_row_id, _ducklake_begin_snapshot, _ducklake_end_snapshot, id, val) VALUES (?,?,?,?,?)"
         )))
         .bind(row_id)
         .bind(begin)
@@ -718,7 +718,7 @@ async fn writer_inlines_at_limit_and_uses_parquet_outside_limit() {
     .await
     .unwrap();
     let inline_rows: i64 = sqlx::query_scalar(AssertSqlSafe(format!(
-        "SELECT COUNT(*) FROM {physical_name} WHERE end_snapshot IS NULL"
+        "SELECT COUNT(*) FROM {physical_name} WHERE _ducklake_end_snapshot IS NULL"
     )))
     .fetch_one(&pool)
     .await
@@ -1094,7 +1094,7 @@ async fn multi_table_delete_only_stage_ends_inline_row() {
     .await
     .unwrap();
     let row_id: i64 = sqlx::query_scalar(AssertSqlSafe(format!(
-        "SELECT row_id FROM {physical_name} WHERE id = 1 AND end_snapshot IS NULL"
+        "SELECT _ducklake_row_id FROM {physical_name} WHERE id = 1 AND _ducklake_end_snapshot IS NULL"
     )))
     .fetch_one(&pool)
     .await
@@ -1128,7 +1128,7 @@ async fn multi_table_delete_only_stage_ends_inline_row() {
     assert_eq!(results.len(), 2);
     assert_eq!(results[0].snapshot_id, results[1].snapshot_id);
     let live_ids: Vec<i64> = sqlx::query_scalar(AssertSqlSafe(format!(
-        "SELECT id FROM {physical_name} WHERE end_snapshot IS NULL ORDER BY id"
+        "SELECT id FROM {physical_name} WHERE _ducklake_end_snapshot IS NULL ORDER BY id"
     )))
     .fetch_all(&pool)
     .await
@@ -1209,7 +1209,7 @@ async fn sqlite_inlined_uint64_round_trips_text_storage() {
     // Official declares an inlined `UBIGINT` column `VARCHAR`.
     assert_eq!(declared_type, "VARCHAR");
     let stored: Vec<String> = sqlx::query_scalar(AssertSqlSafe(format!(
-        "SELECT value FROM {physical} ORDER BY row_id"
+        "SELECT value FROM {physical} ORDER BY _ducklake_row_id"
     )))
     .fetch_all(&pool)
     .await
@@ -1248,7 +1248,7 @@ async fn sqlite_inlined_uint64_round_trips_text_storage() {
         "WITH RECURSIVE seq(value) AS (
            SELECT 1 UNION ALL SELECT value + 1 FROM seq WHERE value < 1000
          )
-         INSERT INTO {physical}(row_id, begin_snapshot, end_snapshot, identifier, value)
+         INSERT INTO {physical}(_ducklake_row_id, _ducklake_begin_snapshot, _ducklake_end_snapshot, identifier, value)
          SELECT value + 100, ?, NULL, 'A', printf('%020d', value) FROM seq"
     )))
     .bind(snapshot)
@@ -1260,7 +1260,7 @@ async fn sqlite_inlined_uint64_round_trips_text_storage() {
         .await
         .unwrap();
     let coverage_plan = sqlx::query(AssertSqlSafe(format!(
-        "EXPLAIN QUERY PLAN SELECT row_id FROM {physical}
+        "EXPLAIN QUERY PLAN SELECT _ducklake_row_id FROM {physical}
          WHERE identifier = ?
            AND value >= substr('00000000000000000000' || ?, -20, 20)"
     )))
@@ -1280,7 +1280,7 @@ async fn sqlite_inlined_uint64_round_trips_text_storage() {
         "{coverage_plan:?}"
     );
     sqlx::query(AssertSqlSafe(format!(
-        "DELETE FROM {physical} WHERE row_id >= 101"
+        "DELETE FROM {physical} WHERE _ducklake_row_id >= 101"
     )))
     .execute(&pool)
     .await
@@ -1815,7 +1815,7 @@ async fn delete_ends_inlined_rows_and_updates_stats() {
     .await
     .unwrap();
     let ended: (Option<i64>, Option<i64>) = sqlx::query_as(AssertSqlSafe(format!(
-        "SELECT MIN(end_snapshot), MAX(end_snapshot) FROM {physical_name} WHERE id = 2"
+        "SELECT MIN(_ducklake_end_snapshot), MAX(_ducklake_end_snapshot) FROM {physical_name} WHERE id = 2"
     )))
     .fetch_one(&pool)
     .await
@@ -1923,11 +1923,12 @@ async fn delete_commits_parquet_and_inlined_rows_atomically() {
             .fetch_one(&pool)
             .await
             .unwrap();
-    let inlined_end: i64 =
-        sqlx::query_scalar("SELECT end_snapshot FROM ducklake_inlined_data_1_1 WHERE id = 2")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+    let inlined_end: i64 = sqlx::query_scalar(
+        "SELECT _ducklake_end_snapshot FROM ducklake_inlined_data_1_1 WHERE id = 2",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
     assert_eq!(delete_snapshots.0, delete_snapshots.1);
     assert_eq!(inlined_end, delete_snapshots.0);
     let deleted = ctx
@@ -2524,16 +2525,42 @@ async fn crate_and_duckdb_round_trip_inlined_rows() {
     assert_eq!(values, vec![vec![1, 2], vec![3, 4]]);
 }
 
+/// Make the catalog at `temp` a DuckLake 1.0 catalog, which records no
+/// `version` and names the inlined system columns without a prefix.
+async fn make_ducklake_1_0(temp: &TempDir) {
+    let pool = SqlitePool::connect(&rw_url(temp)).await.unwrap();
+    sqlx::query("DELETE FROM ducklake_metadata WHERE key = 'version'")
+        .execute(&pool)
+        .await
+        .unwrap();
+}
+
+/// A data column named as an inlined system column. A DuckLake 1.0 catalog
+/// reserves the name only while inlining is enabled: the table is created
+/// with inlining off, and its rows go to Parquet under any limit. A DuckLake
+/// 1.1 catalog reserves every name starting with `_ducklake_` at any limit,
+/// so the table is never created.
 #[rstest::rstest]
-#[case("row_id")]
-#[case("BEGIN_SNAPSHOT")]
-#[case("end_snapshot")]
-#[case("_ducklake_internal_row_id")]
-#[case("_DUCKLAKE_INTERNAL_SNAPSHOT_ID")]
+#[case::v1_0_row_id("row_id", true)]
+#[case::v1_0_begin_snapshot("BEGIN_SNAPSHOT", true)]
+#[case::v1_0_end_snapshot("end_snapshot", true)]
+#[case::v1_0_internal_row_id("_ducklake_internal_row_id", true)]
+#[case::v1_0_internal_snapshot_id("_DUCKLAKE_INTERNAL_SNAPSHOT_ID", true)]
+#[case::v1_1_row_id("_ducklake_row_id", false)]
+#[case::v1_1_begin_snapshot("_DUCKLAKE_BEGIN_SNAPSHOT", false)]
+#[case::v1_1_end_snapshot("_ducklake_end_snapshot", false)]
+#[case::v1_1_internal_row_id("_ducklake_internal_row_id", false)]
+#[case::v1_1_internal_snapshot_id("_DUCKLAKE_INTERNAL_SNAPSHOT_ID", false)]
 #[tokio::test(flavor = "multi_thread")]
-async fn reserved_inline_columns_fall_back_to_parquet(#[case] name: &str) {
+async fn reserved_inline_columns_fall_back_to_parquet(
+    #[case] name: &str,
+    #[case] ducklake_1_0: bool,
+) {
     let temp = TempDir::new().unwrap();
     let writer = Arc::new(make_writer(&temp).await);
+    if ducklake_1_0 {
+        make_ducklake_1_0(&temp).await;
+    }
     let schema = Arc::new(Schema::new(vec![Field::new(name, DataType::Int32, false)]));
     let input = RecordBatch::try_new(schema, vec![Arc::new(Int32Array::from(vec![37]))]).unwrap();
     let table_writer = |limit| {
@@ -2541,13 +2568,47 @@ async fn reserved_inline_columns_fall_back_to_parquet(#[case] name: &str) {
             .unwrap()
             .with_options(&DuckLakeWriteOptions::default().with_data_inlining_row_limit(limit))
     };
+    let refusal = |limit| {
+        let table_writer = table_writer(limit);
+        let input = input.clone();
+        async move {
+            let error = table_writer
+                .write_table("main", "reserved", &[input])
+                .await
+                .unwrap_err();
+            match error {
+                DuckLakeError::InvalidConfig(message) => message,
+                other => panic!("limit {limit}: {other}"),
+            }
+        }
+    };
+    if !ducklake_1_0 {
+        // Official's refusal, the same with inlining enabled or not.
+        let reserved = format!(
+            "Column name \"{name}\" is reserved by DuckLake for internal use: column names \
+             starting with \"_ducklake_\" are not allowed."
+        );
+        for limit in [10, 0] {
+            assert_eq!(refusal(limit).await, reserved, "limit {limit}");
+        }
+        let pool = SqlitePool::connect(&ro_url(&temp)).await.unwrap();
+        let tables: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM ducklake_table")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(tables, 0, "a refused write creates no table");
+        return;
+    }
     // Creating the table while inlining is in effect is refused, as in
     // official: the catalog stores no limit, so the writer's own applies.
-    let error = table_writer(10)
-        .write_table("main", "reserved", std::slice::from_ref(&input))
-        .await
-        .unwrap_err();
-    assert!(matches!(error, DuckLakeError::InvalidConfig(_)), "{error}");
+    assert_eq!(
+        refusal(10).await,
+        format!(
+            "Column name \"{name}\" is reserved by DuckLake for internal use when data inlining \
+             is enabled. If you must use this column name, disable inlining by calling \
+             ducklake_set_option('data_inlining_row_limit', 0)."
+        )
+    );
     table_writer(0)
         .write_table("main", "reserved", std::slice::from_ref(&input))
         .await
@@ -2585,6 +2646,64 @@ async fn reserved_inline_columns_fall_back_to_parquet(#[case] name: &str) {
     assert_eq!(values, vec![37]);
     assert_eq!(result.files_written, 1);
     assert_eq!(result.records_written, 1);
+}
+
+/// A data column may carry a system column name of the other DuckLake format:
+/// the table is created under a limit and its rows are inlined.
+#[rstest::rstest]
+#[case::v1_0_row_id("_ducklake_row_id", true)]
+#[case::v1_0_begin_snapshot("_DUCKLAKE_BEGIN_SNAPSHOT", true)]
+#[case::v1_0_end_snapshot("_ducklake_end_snapshot", true)]
+#[case::v1_1_row_id("row_id", false)]
+#[case::v1_1_begin_snapshot("BEGIN_SNAPSHOT", false)]
+#[case::v1_1_end_snapshot("end_snapshot", false)]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_other_formats_system_column_names_are_inlined(
+    #[case] name: &str,
+    #[case] ducklake_1_0: bool,
+) {
+    let temp = TempDir::new().unwrap();
+    let writer = Arc::new(make_writer(&temp).await);
+    if ducklake_1_0 {
+        make_ducklake_1_0(&temp).await;
+    }
+    let schema = Arc::new(Schema::new(vec![Field::new(name, DataType::Int32, false)]));
+    let input = RecordBatch::try_new(schema, vec![Arc::new(Int32Array::from(vec![37]))]).unwrap();
+    let result = DuckLakeTableWriter::new(Arc::clone(&writer) as _, object_store())
+        .unwrap()
+        .with_options(&DuckLakeWriteOptions::default().with_data_inlining_row_limit(10))
+        .write_table("main", "unreserved", &[input])
+        .await
+        .unwrap();
+    assert_eq!(result.files_written, 0);
+    assert_eq!(result.records_written, 1);
+
+    let provider = SqliteMetadataProvider::new(&ro_url(&temp)).await.unwrap();
+    let ctx = SessionContext::new();
+    ctx.register_catalog(
+        "ducklake",
+        Arc::new(DuckLakeCatalog::new(provider).unwrap()),
+    );
+    let read = ctx
+        .sql(&format!("SELECT \"{name}\" FROM ducklake.main.unreserved"))
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    let values = read
+        .iter()
+        .flat_map(|batch| {
+            batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .unwrap()
+                .values()
+                .to_vec()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(values, vec![37]);
 }
 
 #[tokio::test(flavor = "multi_thread")]

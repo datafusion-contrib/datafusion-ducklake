@@ -28,7 +28,7 @@ use object_store::local::LocalFileSystem;
 use tempfile::TempDir;
 
 use datafusion_ducklake::{
-    DuckLakeCatalog, DuckLakeTableWriter, MetadataWriter, SqliteMetadataProvider,
+    DuckLakeCatalog, DuckLakeTableWriter, MetadataProvider, MetadataWriter, SqliteMetadataProvider,
     SqliteMetadataWriter, register_ducklake_functions,
 };
 
@@ -83,6 +83,14 @@ async fn ctx_for(temp: &TempDir, lineage: bool, writable: bool) -> SessionContex
         Arc::new(SqliteMetadataProvider::new(&conn).await.unwrap()),
     );
     ctx
+}
+
+/// The catalog's newest snapshot, the latest version a change feed window can
+/// end at.
+async fn head_snapshot(temp: &TempDir) -> i64 {
+    let conn = format!("sqlite:{}", temp.path().join("test.db").display());
+    let provider = SqliteMetadataProvider::new(&conn).await.unwrap();
+    provider.get_current_snapshot().unwrap()
 }
 
 /// Record a column rename the way a real catalog does: close the existing
@@ -689,14 +697,16 @@ async fn the_internal_position_column_never_reaches_a_user_visible_schema() {
         .unwrap();
 
     let ctx = ctx_for(&temp, true, false).await;
+    let head = head_snapshot(&temp).await;
     let mut checked = 0;
     for sql in [
-        "SELECT * FROM ducklake.main.t LIMIT 1",
-        "SELECT * FROM ducklake_table_changes('main.t', 1, 3) LIMIT 1",
-        "SELECT * FROM ducklake_table_deletions('main.t', 1, 3) LIMIT 1",
-        "SELECT * FROM ducklake_table_insertions('main.t', 1, 3) LIMIT 1",
-        "SELECT * FROM ducklake.information_schema.columns",
+        "SELECT * FROM ducklake.main.t LIMIT 1".to_string(),
+        format!("SELECT * FROM ducklake_table_changes('main.t', 1, {head}) LIMIT 1"),
+        format!("SELECT * FROM ducklake_table_deletions('main.t', 1, {head}) LIMIT 1"),
+        format!("SELECT * FROM ducklake_table_insertions('main.t', 1, {head}) LIMIT 1"),
+        "SELECT * FROM ducklake.information_schema.columns".to_string(),
     ] {
+        let sql = sql.as_str();
         let df = ctx
             .sql(sql)
             .await
@@ -784,9 +794,10 @@ async fn cdc_is_safe_when_a_catalog_column_is_renamed_onto_the_internal_name() {
     assert_eq!(remaining, n as usize - 3);
 
     // And the deletions feed must name exactly the rows that were deleted.
+    let head = head_snapshot(&temp).await;
     let mut deleted: Vec<i64> = rows(
         &ctx,
-        "SELECT v FROM ducklake_table_deletions('main.t', 1, 100)",
+        &format!("SELECT v FROM ducklake_table_deletions('main.t', 1, {head})"),
     )
     .await
     .iter()

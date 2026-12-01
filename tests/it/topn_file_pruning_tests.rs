@@ -1,5 +1,5 @@
 //! Top-N (`ORDER BY col LIMIT n`) file pruning, ported from official DuckLake's
-//! `test/sql/stats/topn_file_pruning.test` at oracle commit `d8a1881e`.
+//! `test/sql/stats/topn_file_pruning.test` at oracle commit `08089b16`.
 //!
 //! Official prunes in two halves, and neither works alone: the file list is
 //! ordered by the statistic the sort reads (`max_value DESC` for a descending
@@ -334,6 +334,61 @@ async fn topn_results_are_correct_in_both_directions() {
         timestamps(&ctx, "ORDER BY timestamp ASC LIMIT 2").await,
         vec![DAY_0, DAY_0 + ONE_SECOND],
         "the two oldest rows are the first two of the first file"
+    );
+}
+
+/// A static filter and the Top-N boundary on the same column. Official asserts
+/// the rows, and that its file-list query carries the static predicate once
+/// beside the `ORDER BY` it adds for the Top-N. Here the two are separate
+/// mechanisms: the catalog listing drops the one file the static predicate
+/// rules out, and the scan carries the Top-N boundary as a dynamic filter.
+///
+/// Official's two further checks, that a PostgreSQL catalog runs this query
+/// inside `postgres_query()` and never scans the attached statistics relation,
+/// are about how official reaches a PostgreSQL catalog. This crate sends every
+/// listing to the catalog engine itself and has no such path to check.
+#[tokio::test(flavor = "multi_thread")]
+async fn topn_with_a_static_filter_on_the_sort_column() {
+    let temp = TempDir::new().unwrap();
+    seed_four_files(&temp).await;
+    let ctx = session(&temp).await;
+    let day_2 = "arrow_cast('2026-01-02T00:00:00', 'Timestamp(Microsecond, None)')";
+
+    assert_eq!(
+        timestamps(
+            &ctx,
+            &format!("WHERE timestamp > {day_2} ORDER BY timestamp DESC LIMIT 2")
+        )
+        .await,
+        vec![DAY_0 + 3 * ONE_DAY + 99 * ONE_SECOND, DAY_0 + 3 * ONE_DAY + 98 * ONE_SECOND],
+        "the two newest rows are the last two of the fourth file"
+    );
+
+    let plan = analyze(
+        &ctx,
+        &format!(
+            "SELECT * FROM ducklake.main.events WHERE timestamp > {day_2} \
+             ORDER BY timestamp DESC LIMIT 2"
+        ),
+    )
+    .await;
+    println!("{plan}");
+    let scan = plan
+        .lines()
+        .find(|line| line.contains("DataSourceExec"))
+        .unwrap_or_else(|| panic!("the plan has a scan\n{plan}"));
+    assert_eq!(
+        scan.matches(".parquet").count(),
+        3,
+        "the listing holds the three files that can pass the static filter\n{plan}"
+    );
+    assert!(
+        scan.contains("DynamicFilter"),
+        "the scan carries the Top-N boundary beside the static filter\n{plan}"
+    );
+    assert!(
+        scan_output_rows(&plan) <= 800,
+        "the file the static filter rules out (1000 rows) is not read\n{plan}"
     );
 }
 
@@ -725,7 +780,7 @@ async fn inlined_row_count(temp_dir: &TempDir) -> i64 {
     let mut rows = 0;
     for table in tables {
         rows += sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(format!(
-            "SELECT count(*) FROM \"{table}\" WHERE end_snapshot IS NULL"
+            "SELECT count(*) FROM \"{table}\" WHERE _ducklake_end_snapshot IS NULL"
         )))
         .fetch_one(&pool)
         .await

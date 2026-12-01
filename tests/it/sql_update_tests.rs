@@ -676,7 +676,15 @@ async fn update_conflicts_with_a_concurrent_inlined_delete() {
         .collect()
         .await
         .expect_err("the stale update must conflict");
-    assert!(error.to_string().contains("gained an inlined delete"));
+    assert!(
+        error
+            .to_string()
+            .contains("Transaction conflict - attempting to delete from file with index")
+            && error
+                .to_string()
+                .contains("but another transaction has deleted from it"),
+        "{error}"
+    );
     assert_eq!(read_pairs(&temp_dir).await, vec![(1, 10), (3, 30)]);
 }
 

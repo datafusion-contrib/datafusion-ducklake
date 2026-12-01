@@ -25,15 +25,7 @@ const UINT64: IntType = IntType {
     max: u64::MAX as i128,
     digits: 20,
 };
-/// `TINYINT`, the type `hive_file_pattern` and `require_commit_message` are
-/// cast to.
-const INT8: IntType = IntType {
-    min: i8::MIN as i128,
-    max: i8::MAX as i128,
-    digits: 3,
-};
-/// `BIGINT`, the type a cast to a smaller signed integer type accumulates a
-/// fraction or an exponent in (`IntegerDecimalCastData<T>::StoreType`).
+/// `BIGINT`, the type `parquet_compression_level` is cast to.
 const INT64: IntType = IntType {
     min: i64::MIN as i128,
     max: i64::MAX as i128,
@@ -406,27 +398,26 @@ pub(crate) fn varchar_to_ubigint(input: &str) -> Option<u64> {
     .map(|value| value as u64)
 }
 
-/// `input` cast to `TINYINT` as DuckDB casts a `VARCHAR`, or `None` where
+/// `input` cast to `BIGINT` as DuckDB casts a `VARCHAR`, or `None` where
 /// DuckDB's cast fails: first as a plain integer, then with a fraction or an
-/// exponent accumulated in `BIGINT` (`IntegerDecimalCastData<int8_t>`), the
-/// result rounded half away from zero and checked against `TINYINT`'s range
-/// (`'127.4'` is `127`, `'127.5'` and `'128'` fail).
-pub(crate) fn varchar_to_tinyint(input: &str) -> Option<i8> {
+/// exponent, the result rounded half away from zero (`'1.5'` is `2`, `'-0.5'`
+/// is `-1`).
+pub(crate) fn varchar_to_bigint(input: &str) -> Option<i64> {
     Cast {
         op: Op::Simple,
-        store: INT8,
-        result: INT8,
+        store: INT64,
+        result: INT64,
     }
     .try_cast(input, false)
     .or_else(|| {
         Cast {
             op: Op::Decimal,
             store: INT64,
-            result: INT8,
+            result: INT64,
         }
         .try_cast(input, true)
     })
-    .map(|value| value as i8)
+    .map(|value| value as i64)
 }
 
 /// `input` cast to `BOOLEAN` as DuckDB casts a `VARCHAR`
@@ -623,7 +614,7 @@ pub(crate) fn double_to_std_string(value: f64) -> String {
 mod tests {
     use super::*;
 
-    /// `(input, UBIGINT)` as DuckDB 1.5.5 casts it
+    /// `(input, UBIGINT)` as DuckDB 2.0.1 casts it
     /// (`TRY_CAST('<input>' AS UBIGINT)`), `None` for NULL.
     const DUCKDB: &[(&str, Option<u64>)] = &[
         ("1.5", Some(2)),
@@ -695,7 +686,7 @@ mod tests {
         }
     }
 
-    /// `(input, DOUBLE)` as DuckDB 1.5.5 casts it
+    /// `(input, DOUBLE)` as DuckDB 2.0.1 casts it
     /// (`TRY_CAST('<input>' AS DOUBLE)`), `None` for NULL.
     const DUCKDB_DOUBLE: &[(&str, Option<f64>)] = &[
         (" 0.25 ", Some(0.25)),
@@ -728,31 +719,21 @@ mod tests {
         ("1 2", None),
     ];
 
-    /// `TRY_CAST(<input> AS TINYINT)` in the DuckDB 1.5.5 CLI.
+    /// `TRY_CAST(<input> AS BIGINT)` in the DuckDB CLI.
     #[test]
-    fn strings_cast_to_tinyint_as_duckdb_casts_them() {
-        for (input, tinyint) in [
-            ("0x10", Some(16)),
-            (" 0x10 ", None),
-            ("0xFF", None),
+    fn strings_cast_to_bigint_as_duckdb_casts_them() {
+        for (input, bigint) in [
+            ("3", Some(3)),
+            (" 3 ", Some(3)),
+            ("1.5", Some(2)),
+            ("2.5", Some(3)),
             ("-0.5", Some(-1)),
-            ("0.4", Some(0)),
-            ("127.4", Some(127)),
-            ("127.5", None),
-            ("-128.5", None),
-            ("-128.4", Some(-128)),
-            ("1e2", Some(100)),
-            ("1e3", None),
-            ("1.27e2", Some(127)),
-            ("-1_0", Some(-10)),
-            ("0b11", Some(3)),
-            ("12.", Some(12)),
-            (" -3 ", Some(-3)),
-            ("128", None),
-            ("true", None),
+            ("-5", Some(-5)),
+            ("1e1", Some(10)),
+            ("abc", None),
             ("", None),
         ] {
-            assert_eq!(varchar_to_tinyint(input), tinyint, "TINYINT {input:?}");
+            assert_eq!(varchar_to_bigint(input), bigint, "BIGINT {input:?}");
         }
     }
 
@@ -796,7 +777,7 @@ mod tests {
 
     /// `(input, stored value or DuckDB's error)` as official's
     /// `ducklake_set_option('target_file_size', '<input>')` stores it on
-    /// DuckDB 1.5.5.
+    /// DuckDB 2.0.1.
     #[test]
     fn memory_limits_parse_as_duckdb_parses_them() {
         let unit_error = |unit: &str| {

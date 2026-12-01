@@ -325,6 +325,30 @@ cargo test --ignored          # Performance benchmarks
 cargo test --test it foo::     # One former test file, by module prefix
 ```
 
+### Catalog format and migration
+
+Read `docs/catalog-format-and-migration.md` before changing a catalog table, adding a migration
+or raising the DuckDB pin. The rules that matter most:
+
+- A catalog has two version numbers. `version` is official's **DuckLake format** (`1.0`, `1.1`):
+  the shape of the spec tables. `datafusion_ducklake_version` is **this crate's layout
+  version**: which of our own migrations the catalog has had. Both are in
+  `src/catalog_version.rs`.
+- Writers follow the catalog's format, as official does, and never change it on their own. No
+  `version` row means `1.0`. A new catalog is created in `DUCKLAKE_FORMAT` and records it,
+  unless `new_with_init_format` names another of `WRITABLE_DUCKLAKE_FORMATS`.
+- `migrate` raises the layout version only. Converting a catalog to a newer DuckLake format is
+  the separate opt-in `migrate_to_ducklake_format`, which reproduces official's migration.
+- A format is all or nothing: a catalog records `version = X` only when every table, column and
+  name of format `X` is in place, and the readers already read everything official can store
+  under `X`.
+- We choose when to adopt a format and which of its features to build. We do not choose a
+  different shape for the spec tables.
+- A migration loads no DuckDB extension: the bundled engine has no `icu`, and a statement that
+  needs it downloads it.
+- The multicatalog layout has no 1.0 form: its `migrate` also brings it to the newest format's
+  shape.
+
 ### CHANGELOG entries
 
 Keep `CHANGELOG.md` short. One entry is one line — the user-visible change plus its issue

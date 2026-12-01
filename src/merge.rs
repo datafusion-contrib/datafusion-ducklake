@@ -20,9 +20,12 @@
 //!   omitted columns with their defaults.
 //!
 //! The changes commit in one snapshot through the `UPDATE` commit path
-//! ([`commit_row_versions`]): updated rows keep their row ids and are inlined
-//! under the scoped `data_inlining_row_limit`, while inserted rows draw new
-//! row ids and go to Parquet, as official inlines only the `UPDATE` action.
+//! ([`commit_row_versions`]): updated rows keep their row ids and inserted
+//! rows draw new ones. Each action stores its rows as a statement of its own
+//! would, as official plans each through its `UPDATE` or `INSERT` path
+//! (`DuckLakeCatalog::PlanMergeInto`): inlined when the action writes at most
+//! the scoped `data_inlining_row_limit`, and an `INSERT` action's in the
+//! table's `SET SORTED BY` order where an `INSERT` sorts.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -51,7 +54,7 @@ use crate::row_id::{ROWID_COLUMN_NAME, rowid_field};
 use crate::rowid_lookup::RowLocation;
 use crate::table::DuckLakeTable;
 use crate::table_writer::DuckLakeTableWriter;
-use crate::update_exec::{RowVersionCommit, commit_row_versions};
+use crate::update_exec::{InsertedRows, RowVersionCommit, commit_row_versions};
 
 /// The assignment target the SQL hook gives a bare `UPDATE`
 /// (`SET "<sentinel>" = "<sentinel>"`), which assigns every column by position.
@@ -326,6 +329,14 @@ pub(crate) async fn execute_merge(
     } else {
         0
     };
+    let insert_layout = table_writer
+        .insert_layout(
+            &schema_name,
+            &table_name,
+            &table.physical_schema(),
+            table.live_sort_spec().map_err(DataFusionError::from)?,
+        )
+        .map_err(DataFusionError::from)?;
     commit_row_versions(
         &RowVersionCommit {
             table: &table,
@@ -338,7 +349,10 @@ pub(crate) async fn execute_merge(
             inline_limit,
         },
         superseded.versions,
-        inserted,
+        Some(InsertedRows {
+            layout: &insert_layout,
+            groups: inserted,
+        }),
         superseded_positions,
         Vec::new(),
         superseded_inlined,

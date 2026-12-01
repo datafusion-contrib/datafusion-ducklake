@@ -326,7 +326,7 @@ impl ExecutionPlan for DuckLakeUpdateExec {
                     inline_limit,
                 },
                 updated_batches,
-                Vec::new(),
+                None,
                 superseded_positions,
                 pending_deletes,
                 superseded_inlined,
@@ -360,12 +360,21 @@ pub(crate) struct RowVersionCommit<'a> {
     pub(crate) inline_limit: usize,
 }
 
+/// The rows a `MERGE`'s `INSERT` actions insert, physical columns only, one
+/// group per action.
+pub(crate) struct InsertedRows<'a> {
+    /// How an insert lays the table's rows out.
+    pub(crate) layout: &'a crate::table_writer::InsertLayout,
+    pub(crate) groups: Vec<Vec<RecordBatch>>,
+}
+
 /// Commit an `UPDATE`'s new row versions and the deletion of the versions they
 /// supersede in one snapshot, as official's `UPDATE` does (see the module
 /// docs): `updated_batches` are `[physical columns..., rowid]`, each keeping
-/// its row's id; `inserted` are a `MERGE`'s inserted rows, physical columns
-/// only, one group per `INSERT` action, each written to files of its own as
-/// official writes them, drawing new row ids; `superseded_positions` are each source file's superseded rows
+/// its row's id; `inserted` are a `MERGE`'s inserted rows, each action's
+/// stored as an insert of its own stores them
+/// ([`DuckLakeTableWriter::stage_inserted_rows`]), drawing new row ids;
+/// `superseded_positions` are each source file's superseded rows
 /// on a writer that stages row mutations, `pending_deletes` each source
 /// file's cumulative delete file `(data_file_id, live delete file, path,
 /// positions)` on any other, and `superseded_inlined` the inlined rows the new
@@ -373,7 +382,7 @@ pub(crate) struct RowVersionCommit<'a> {
 pub(crate) async fn commit_row_versions(
     commit: &RowVersionCommit<'_>,
     updated_batches: Vec<RecordBatch>,
-    inserted: Vec<Vec<RecordBatch>>,
+    inserted: Option<InsertedRows<'_>>,
     superseded_positions: Vec<(DeletionTarget<'_>, Vec<i64>)>,
     pending_deletes: Vec<(i64, Option<i64>, String, Vec<i64>)>,
     superseded_inlined: Vec<InlinedRowRef>,
@@ -396,7 +405,14 @@ pub(crate) async fn commit_row_versions(
     let physical_schema = table.physical_schema();
     validate_not_null_batches(physical_schema.as_ref(), &updated_batches)
         .map_err(|e| DataFusionError::External(Box::new(e)))?;
-    for batches in &inserted {
+    let inserted = inserted.map(|mut inserted| {
+        inserted
+            .groups
+            .retain(|batches| batches.iter().any(|batch| batch.num_rows() > 0));
+        inserted
+    });
+    let inserted = inserted.filter(|inserted| !inserted.groups.is_empty());
+    for batches in inserted.iter().flat_map(|inserted| &inserted.groups) {
         validate_not_null_batches(physical_schema.as_ref(), batches)
             .map_err(|e| DataFusionError::External(Box::new(e)))?;
     }
@@ -454,7 +470,7 @@ pub(crate) async fn commit_row_versions(
 
     // Inserted rows commit as a stage of their own files, which every writer
     // takes.
-    let staged = !inserted.is_empty()
+    let staged = inserted.is_some()
         || (inline_capable
             && (inline_new_versions
                 || deletions.needs_staged_commit()
@@ -466,8 +482,16 @@ pub(crate) async fn commit_row_versions(
     // (`DuckLakeCatalog::PlanUpdate`), whatever `sort_on_insert` says.
 
     if staged {
-        let (data, row_ids) = if inline_new_versions {
-            let row_ids = updated_batches
+        // Official commits a transaction's new files before its inlined rows
+        // (`DuckLakeTransactionState::GetNewDataFiles`): `files` hold the new
+        // versions that are not inlined, then each `INSERT` action's rows
+        // that are not, and `inlined` the new versions that are, which keep
+        // `row_ids`, then the inserted rows that are, which draw theirs.
+        let mut files = Vec::new();
+        let mut inlined = Vec::new();
+        let mut row_ids = Vec::new();
+        if inline_new_versions {
+            row_ids = updated_batches
                 .iter()
                 .flat_map(|batch| {
                     let ids = batch
@@ -479,11 +503,9 @@ pub(crate) async fn commit_row_versions(
                     ids.values().to_vec()
                 })
                 .collect::<Vec<_>>();
-            (StagedTableData::Inlined(new_versions), Some(row_ids))
-        } else if updated_batches.is_empty() {
-            (StagedTableData::None, None)
-        } else {
-            let files = write_rewritten_files(
+            inlined = new_versions;
+        } else if !updated_batches.is_empty() {
+            files = write_rewritten_files(
                 table_writer,
                 Arc::clone(&context),
                 schema_name,
@@ -493,34 +515,45 @@ pub(crate) async fn commit_row_versions(
                 updated_batches,
             )
             .await?;
-            (StagedTableData::Files(files), None)
-        };
-        // Official's MERGE inlines only its UPDATE action
-        // (`ducklake_merge_into.cpp`); inserted rows go to Parquet.
-        let mut inserted_files = Vec::new();
-        for batches in inserted {
-            inserted_files.extend(
-                write_inserted_files(
-                    table_writer,
-                    schema_name,
-                    table_name,
-                    physical_schema.as_ref(),
-                    base_snapshot,
-                    batches,
-                )
-                .await?,
-            );
         }
-        let state = datafusion::execution::SessionStateBuilder::new()
-            .with_config(context.session_config().clone())
-            .with_runtime_env(context.runtime_env())
-            .build();
-        let latest = crate::delete_exec::LatestDeleteFiles {
-            table,
-            state: &state,
+        let rewritten_files = files.len();
+        if let Some(InsertedRows {
+            layout,
+            groups,
+        }) = inserted
+        {
+            for batches in groups {
+                match table_writer
+                    .stage_inserted_rows(
+                        schema_name,
+                        table_name,
+                        &physical_schema,
+                        base_snapshot,
+                        layout,
+                        batches,
+                    )
+                    .await
+                    .map_err(|e| DataFusionError::External(Box::new(e)))?
+                {
+                    StagedTableData::Files(written) => files.extend(written),
+                    StagedTableData::Inlined(rows) => inlined.extend(rows),
+                    _ => {},
+                }
+            }
+        }
+        let (data, row_ids, inserted_files) = if !inlined.is_empty() {
+            (
+                StagedTableData::Inlined(inlined),
+                (!row_ids.is_empty()).then_some(row_ids),
+                files,
+            )
+        } else if rewritten_files > 0 {
+            let inserted_files = files.split_off(rewritten_files);
+            (StagedTableData::Files(files), None, inserted_files)
+        } else {
+            (StagedTableData::None, None, files)
         };
         let mut transaction = table_writer.transaction();
-        transaction.set_delete_file_positions(&latest);
         transaction
             .stage_row_mutation(
                 schema_name,
@@ -597,26 +630,6 @@ async fn write_rewritten_files(
         .map(|session| session.with_base_snapshot_id(base_snapshot))
         .map_err(|e| DataFusionError::External(Box::new(e)))?;
     write_rewritten_stream(session, batches).await
-}
-
-/// Write a `MERGE`'s inserted rows, physical columns only, to Parquet files in
-/// the table's partition layout, in source order and never inlined, without
-/// committing them; the commit draws their row ids. Official's `MERGE` plans
-/// its `INSERT` action without the table's insert sort
-/// (`ducklake_merge_into.cpp`).
-async fn write_inserted_files(
-    table_writer: &DuckLakeTableWriter,
-    schema_name: &str,
-    table_name: &str,
-    physical_schema: &Schema,
-    base_snapshot: i64,
-    batches: Vec<RecordBatch>,
-) -> DataFusionResult<Vec<DataFileInfo>> {
-    let session = table_writer
-        .begin_write_without_inlining(schema_name, table_name, physical_schema)
-        .map(|session| session.with_base_snapshot_id(base_snapshot))
-        .map_err(|e| DataFusionError::External(Box::new(e)))?;
-    write_rewritten_stream(session, stream::iter(batches.into_iter().map(Ok))).await
 }
 
 /// Write `batches`, rewritten rows `[physical columns..., rowid]`, through

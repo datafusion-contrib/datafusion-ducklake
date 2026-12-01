@@ -26,7 +26,7 @@ use tempfile::TempDir;
 
 use datafusion_ducklake::row_id::SNAPSHOT_ID_PARQUET_FIELD_ID;
 use datafusion_ducklake::{
-    DuckLakeCatalog, DuckLakeTableWriter, MetadataWriter, SqliteMetadataProvider,
+    DuckLakeCatalog, DuckLakeTableWriter, MetadataProvider, MetadataWriter, SqliteMetadataProvider,
     SqliteMetadataWriter, register_ducklake_functions,
 };
 
@@ -208,6 +208,9 @@ async fn cumulative_delete_file_windows_per_row() {
 
     // Read the feeds through the sqlite provider.
     let provider = Arc::new(SqliteMetadataProvider::new(&ro_url(&temp)).await.unwrap());
+    // The newest snapshot, the latest version a window can end at.
+    let head = provider.get_current_snapshot().unwrap();
+    assert_eq!(head, s_del2);
     let catalog =
         DuckLakeCatalog::new(SqliteMetadataProvider::new(&ro_url(&temp)).await.unwrap()).unwrap();
     let ctx = SessionContext::new();
@@ -246,9 +249,9 @@ async fn cumulative_delete_file_windows_per_row() {
     // Window starting past the delete file's begin_snapshot: reached only via
     // ducklake_delete_file.partial_max, and must NOT re-report the earlier
     // deletion.
-    assert_eq!(feed_rows(&ctx, &del(s_del2, 1000)).await, vec![d2.clone()]);
+    assert_eq!(feed_rows(&ctx, &del(s_del2, head)).await, vec![d2.clone()]);
 
     // ducklake_table_changes windows the same way (pure deletes).
     assert_eq!(feed_rows(&ctx, &chg(s_del1, s_del1)).await, vec![d1]);
-    assert_eq!(feed_rows(&ctx, &chg(s_del2, 1000)).await, vec![d2]);
+    assert_eq!(feed_rows(&ctx, &chg(s_del2, head)).await, vec![d2]);
 }

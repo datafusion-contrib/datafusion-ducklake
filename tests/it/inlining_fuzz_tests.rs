@@ -35,10 +35,10 @@
 //!
 //! Snapshot ids differ between the two catalogs (a crate checkpoint commits
 //! each table's compaction on its own, for one), so snapshots are matched by
-//! the step that made them. Known upstream data bugs, where this crate stays
-//! correct, are modelled in [`known`]; each switches off only the cells it
-//! affects (a column, a snapshot, a window, a constant), never the rest of a
-//! history. [`coverage`] counts each comparison run and skipped, and why; the
+//! the step that made them. The known differences (upstream data bugs where
+//! this crate stays correct, and documented differences of this crate) are
+//! modelled in [`known`]; each switches off only the cells it affects (a
+//! column, a snapshot, a layout), never the rest of a history. [`coverage`] counts each comparison run and skipped, and why; the
 //! fuzz and soak runs print the counts.
 //!
 //! On a mismatch the history is shrunk (steps, rows and columns dropped while
@@ -931,21 +931,13 @@ fn generate(seed: u64, kind: Kind) -> History {
     // and official's write fails on the file system, not on DuckLake.
     let mut partition_key: Option<String> = None;
     let mut held_long: std::collections::BTreeSet<String> = Default::default();
-    // A write that may inline gets no `DOUBLE` whose text official's inlined
-    // write rounds (`known::inlined_double_text`): official's oracle stores
-    // another value there. Such doubles still reach Parquet files, and every
-    // filter probe.
     let value_for = |rng: &mut Rng,
                      column: &Col,
                      partition_key: &Option<String>,
-                     held_long: &mut std::collections::BTreeSet<String>,
-                     inline: bool| loop {
+                     held_long: &mut std::collections::BTreeSet<String>| loop {
         let value = gen_value(rng, column.ty);
         let long = matches!(&value, V::S(s) if s.len() > 64);
         if long && partition_key.as_deref() == Some(column.name.as_str()) {
-            continue;
-        }
-        if inline && known::double_fixed_point_filter(column.ty, &value) {
             continue;
         }
         if long {
@@ -964,7 +956,6 @@ fn generate(seed: u64, kind: Kind) -> History {
                     current_limit + 1 + rng.below(20)
                 };
                 let all_null = rng.chance(10);
-                let inline = rows <= current_limit;
                 let rows = (0..rows)
                     .map(|_| {
                         let id = next_id;
@@ -975,7 +966,7 @@ fn generate(seed: u64, kind: Kind) -> History {
                                 if all_null {
                                     V::Null
                                 } else {
-                                    value_for(&mut rng, c, &partition_key, &mut held_long, inline)
+                                    value_for(&mut rng, c, &partition_key, &mut held_long)
                                 }
                             })
                             .collect();
@@ -987,7 +978,7 @@ fn generate(seed: u64, kind: Kind) -> History {
             35..=46 if kind.mutations() => {
                 let column = rng.pick(&columns).clone();
                 Step::Update {
-                    value: value_for(&mut rng, &column, &partition_key, &mut held_long, true),
+                    value: value_for(&mut rng, &column, &partition_key, &mut held_long),
                     column: column.name,
                     ty: column.ty,
                     pred: gen_pred(&mut rng, next_id, &columns),
@@ -1146,11 +1137,8 @@ fn gen_pred(rng: &mut Rng, next_id: i64, columns: &[Col]) -> Pred {
                 Pred::IdEq(id)
             } else {
                 let column = *rng.pick(&comparable);
-                // The 1.5.5 oracle fails a filter on a string holding a NUL
-                // byte, fixed on upstream main, not in 1.5.6
-                // (upstream-bugs/nul-string-filter-parser-error.sql).
                 let value = gen_value(rng, column.ty);
-                if value == V::Null || matches!(&value, V::S(s) if s.contains('\0')) {
+                if value == V::Null {
                     return Pred::IsNull(column.name.clone());
                 }
                 Pred::Eq(column.name.clone(), column.ty, value)
@@ -1226,11 +1214,8 @@ fn duckdb_session() -> duckdb::Connection {
 }
 
 /// Official DuckLake's catalog: a DuckDB metadata file and its data, attached
-/// as `lake` on a connection that each step opens afresh. A session that read
-/// a table caches its column types: one that read it before a column was
-/// widened drops the column's bounds on its next insert in 1.5.5, fixed in
-/// 1.5.6 (upstream-bugs/widened-column-stats-dropped-then-narrowed.sql), so
-/// the oracle starts every step as a new client would.
+/// as `lake` on a connection that each step opens afresh, so the oracle
+/// starts every step as a new client would.
 struct Official {
     metadata: PathBuf,
     data: PathBuf,
@@ -2263,38 +2248,12 @@ mod coverage {
     }
 }
 
-/// Upstream data bugs this crate does not reproduce, each recognized by the
-/// exact cells it affects: a column, a snapshot, a change-feed window, or a
-/// query's constant. None of them switches a comparison off for the rest of a
-/// history.
+/// Upstream data bugs this crate does not reproduce and documented
+/// differences of this crate, each recognized by the exact cells it affects
+/// (a column, a snapshot, a layout). None of them switches a comparison off
+/// for the rest of a history.
 mod known {
     use super::*;
-
-    /// A string or blob bound official cannot store: one holding a NUL
-    /// byte, or a Parquet maximum over 256 bytes whose first 256 have none
-    /// DuckDB's writer can increment. Official stores a statistics row with
-    /// neither bound, which a later write narrows to its own bounds in the
-    /// 1.5.5 oracle (1.5.6 keeps it unbounded); this crate stores none (see
-    /// COMPATIBILITY.md). Repros:
-    /// `upstream-bugs/nul-string-filter-parser-error.sql`,
-    /// `upstream-bugs/untruncatable-string-bound-narrowed.sql`.
-    pub(super) fn unstored_value(v: &V) -> bool {
-        match v {
-            V::S(s) => {
-                s.contains('\0')
-                    || (s.len() > 256 && s.as_bytes()[..256].iter().all(|b| *b >= 0x7F))
-            },
-            V::Bytes(b) => b.len() > 256 && b[..256].iter().all(|b| *b == 0xFF),
-            _ => false,
-        }
-    }
-
-    /// [`unstored_value`] for the values written to `column` up to `step`.
-    pub(super) fn unstored_column(history: &History, step: usize, column: &Col) -> bool {
-        written(history, step, &column.name)
-            .iter()
-            .any(unstored_value)
-    }
 
     /// The values of `column` written up to `step`.
     pub(super) fn written(history: &History, step: usize, column: &str) -> Vec<V> {
@@ -2347,45 +2306,6 @@ mod known {
                 })
     }
 
-    /// Official loses a column's bounds when one commit writes a file whose
-    /// values of it are all NULL before one that has values: a partitioned
-    /// write of several files (an insert past the limit, or a flush) of a
-    /// column that ever held NULL. A 1.5.5 bug, fixed on upstream main (1.5.6
-    /// still drops the bounds). Repro:
-    /// `upstream-bugs/partitioned-insert-null-file-drops-bounds.sql`.
-    pub(super) fn partitioned_null_file(history: &History, step: usize, column: &Col) -> bool {
-        let mut partitioned = false;
-        let mut limit = history.limit.unwrap_or(10);
-        let mut multi_file = false;
-        for s in &history.steps[..=step] {
-            match s {
-                Step::Partition(spec) => partitioned = spec.is_some(),
-                Step::Limit(l) => limit = *l,
-                Step::Insert(rows) if partitioned && rows.len() > limit => multi_file = true,
-                Step::Flush
-                | Step::Checkpoint
-                | Step::Update {
-                    ..
-                } if partitioned => multi_file = true,
-                _ => {},
-            }
-        }
-        let values = written(history, step, &column.name);
-        // A nested column's leaves can be NULL below a value that is not.
-        let nested = matches!(column.ty, Ty::Struct | Ty::Map | Ty::List);
-        multi_file && (nested || values.contains(&V::Null)) && values.iter().any(|v| *v != V::Null)
-    }
-
-    /// The 1.5.5 oracle drops a widened column's bounds when it next merges
-    /// statistics into them (a flush after the widening, in any session) and
-    /// narrows them on the write after; 1.5.6 keeps them. Repro:
-    /// `upstream-bugs/widened-column-stats-dropped-then-narrowed.sql`.
-    pub(super) fn widened(history: &History, step: usize, column: &Col) -> bool {
-        history.steps[..=step]
-            .iter()
-            .any(|s| matches!(s, Step::Widen(name) if *name == column.name))
-    }
-
     /// Which modelled upstream bug explains official's table-wide statistics
     /// of `column` no longer covering the values it holds after `step`.
     pub(super) fn lost_bounds(
@@ -2393,15 +2313,7 @@ mod known {
         step: usize,
         column: &Col,
     ) -> Option<&'static str> {
-        if partitioned_null_file(history, step, column) {
-            Some("official stats: partitioned NULL file")
-        } else if unstored_column(history, step, column) {
-            Some("official stats: unstored bound")
-        } else if widened(history, step, column) {
-            Some("official stats: widened column")
-        } else if inlined_double_text(history, step + 1, column) {
-            Some("official stats: rounded inlined DOUBLE")
-        } else if column.ty.is_float()
+        if column.ty.is_float()
             && written(history, step, &column.name)
                 .iter()
                 .any(|v| matches!(v, V::F(f) if f.is_nan()) || matches!(v, V::R(f) if f.is_nan()))
@@ -2430,480 +2342,6 @@ mod known {
                     V::R(f) => *f == 0.0 && f.is_sign_negative(),
                     _ => false,
                 })
-    }
-
-    /// The sibling of duckdb/ducklake#1571 (see COMPATIBILITY.md): over a
-    /// window that holds a rewrite, the pinned extension's change feed reports
-    /// each deletion and update row of an earlier step of the window twice.
-    /// Official's main branch and this crate report each once: such a row
-    /// repeated exactly twice is taken once. Repro: `upstream-bugs/m9-repro.sql`.
-    pub(super) fn rewrite_repeats(
-        history: &History,
-        window: (usize, usize),
-        (names, rows): (Vec<String>, Vec<Vec<String>>),
-    ) -> ((Vec<String>, Vec<Vec<String>>), bool) {
-        let Some(rewrite) = (window.0..window.1)
-            .rev()
-            .find(|step| matches!(history.steps[*step], Step::Rewrite | Step::Checkpoint))
-        else {
-            return ((names, rows), false);
-        };
-        let mut kept: Vec<Vec<String>> = Vec::with_capacity(rows.len());
-        let mut index = 0;
-        let mut fired = false;
-        while index < rows.len() {
-            let row = &rows[index];
-            let earlier = row[0]
-                .strip_prefix("step")
-                .and_then(|n| n.parse::<usize>().ok())
-                .is_some_and(|n| n <= rewrite);
-            let mutation = row
-                .get(2)
-                .is_some_and(|kind| kind.contains("delete") || kind.contains("update"));
-            if earlier
-                && mutation
-                && rows.get(index + 1) == Some(row)
-                && rows.get(index + 2) != Some(row)
-            {
-                kept.push(row.clone());
-                index += 2;
-                fired = true;
-            } else {
-                kept.push(row.clone());
-                index += 1;
-            }
-        }
-        ((names, kept), fired)
-    }
-
-    /// Official on DuckDB metadata stores an inlined `DOUBLE` through its
-    /// shortest text, which DuckDB reads back as a `DECIMAL` when it has no
-    /// exponent; past 15 significant digits that lands on a neighbouring
-    /// double (`0.48024702758086213` reads back `0.4802470275808622`). Repro:
-    /// `upstream-bugs/inlined-double-rounded.sql`. Official's Parquet writes
-    /// keep the value. The canonical cells ([`duckdb_decimal_double`]) of the
-    /// values of `column` official may hold rounded at heads index `at`: those
-    /// an insert of no more rows than the limit wrote, and, once an update
-    /// ran under a limit above `0`, every value held before it (the update
-    /// inlines its rows' new versions whole). Those cells compare as official
-    /// rounds them.
-    pub(super) fn inlined_double_keys(history: &History, at: usize, column: &Col) -> Vec<String> {
-        if column.ty != Ty::Double {
-            return Vec::new();
-        }
-        let mut limit = history.limit.unwrap_or(10);
-        // Every value of the column written so far, and those official may
-        // hold rounded.
-        let mut held: Vec<&V> = Vec::new();
-        let mut rounded: Vec<&V> = Vec::new();
-        for (index, step) in history.steps[..at.min(history.steps.len())]
-            .iter()
-            .enumerate()
-        {
-            match step {
-                Step::Limit(n) => limit = *n,
-                Step::Insert(rows) => {
-                    let columns = history.columns_at(index);
-                    let values: Vec<&V> = rows
-                        .iter()
-                        .flat_map(|(_, row)| {
-                            columns
-                                .iter()
-                                .zip(row)
-                                .filter(|(c, _)| c.name == column.name)
-                        })
-                        .map(|(_, v)| v)
-                        .collect();
-                    if limit > 0 && rows.len() <= limit {
-                        rounded.extend(&values);
-                    }
-                    held.extend(values);
-                },
-                // An update writes its rows' new versions, every column of
-                // them, where the limit inlines them.
-                Step::Update {
-                    column: c,
-                    value,
-                    ..
-                } => {
-                    if c == &column.name {
-                        held.push(value);
-                    }
-                    if limit > 0 {
-                        rounded.extend(&held);
-                    }
-                },
-                _ => {},
-            }
-        }
-        let mut keys: Vec<String> = rounded
-            .into_iter()
-            .filter(|v| double_fixed_point_filter(Ty::Double, v))
-            .filter_map(|v| match v {
-                V::F(f) => Some(duckdb_decimal_double(&f.to_string())),
-                _ => None,
-            })
-            .collect();
-        keys.sort();
-        keys.dedup();
-        keys
-    }
-
-    /// Whether `column` holds a value [`inlined_double_keys`] names.
-    pub(super) fn inlined_double_text(history: &History, at: usize, column: &Col) -> bool {
-        !inlined_double_keys(history, at, column).is_empty()
-    }
-
-    /// A canonical cell of a column [`inlined_double_text`] holds, compared at
-    /// 15 significant digits: official's inlined write may have rounded a
-    /// value (DuckDB reads its text as a `DECIMAL` and casts it to a
-    /// neighbouring double, which can print shorter), so the written value
-    /// and the one official stored then read alike. Any other cell (NULL,
-    /// zero, an infinity, NaN) is unchanged.
-    pub(super) fn duckdb_decimal_double(cell: &str) -> String {
-        match cell.parse::<f64>() {
-            // Every finite non-zero double of the column, whatever its
-            // digits: official's rounded value can print shorter.
-            Ok(value) if value.is_finite() && value != 0.0 => format!("{value:.14e}"),
-            _ => cell.to_string(),
-        }
-    }
-
-    /// The pinned official predates duckdb/ducklake#1611: its merge numbers
-    /// the rows of rowid-adjacent files by their position in the merged file,
-    /// so the rows a sort moves, the rows of a file that embeds their row ids
-    /// (an `UPDATE`'s new versions, a flush under a sort order or of a
-    /// partitioned table's interleaved inserts) take new row ids
-    /// (duckdb/ducklake#1602, #1605). This crate keeps every row's row id, as
-    /// upstream main does. Whether a merge (or checkpoint) up to `step` may
-    /// have renumbered rows there; only those rows may then differ in their
-    /// row ids ([`row_ids_traded`]), every other row still compares with its
-    /// row id.
-    pub(super) fn merged_update_order(history: &History, step: usize) -> bool {
-        merged_update_ids(history, step).is_some()
-    }
-
-    /// The `id`s of the rows a merge (or checkpoint) up to `step` may have
-    /// renumbered on the pinned official ([`merged_update_order`]): `None`
-    /// without such a merge, `Some(None)` when they are unknown (any row: a
-    /// sorted merge, a merged flush of a sorted or partitioned table, or an
-    /// update whose predicate on a value column leaves its rows unknown).
-    pub(super) fn merged_update_ids(
-        history: &History,
-        step: usize,
-    ) -> Option<Option<std::collections::BTreeSet<i64>>> {
-        let mut inserted = std::collections::BTreeSet::new();
-        let mut pending: Option<std::collections::BTreeSet<i64>> = Some(Default::default());
-        let mut updated = false;
-        // A live sort order, a live partition spec, and whether a flush wrote
-        // a file whose row ids may not be its range in position order.
-        let (mut sorted, mut partitioned, mut unordered_flush) = (false, false, false);
-        let mut merged: Option<Option<std::collections::BTreeSet<i64>>> = None;
-        for s in &history.steps[..=step] {
-            match s {
-                Step::Sort(spec) => sorted = spec.is_some(),
-                Step::Partition(spec) => partitioned = spec.is_some(),
-                Step::Flush => unordered_flush |= sorted || partitioned,
-                Step::Merge | Step::Checkpoint
-                    if sorted
-                        || unordered_flush
-                        || (partitioned && matches!(s, Step::Checkpoint)) =>
-                {
-                    merged = Some(None);
-                },
-                Step::Insert(rows) => inserted.extend(rows.iter().map(|(id, _)| *id)),
-                Step::Update {
-                    pred,
-                    ..
-                } => {
-                    updated = true;
-                    let ids: Option<Vec<i64>> = match pred {
-                        Pred::IdEq(id) => Some(vec![*id]),
-                        Pred::IdIn(ids) => Some(ids.clone()),
-                        Pred::IdLt(n) => {
-                            Some(inserted.iter().copied().filter(|id| id < n).collect())
-                        },
-                        Pred::IdGt(n) => {
-                            Some(inserted.iter().copied().filter(|id| id > n).collect())
-                        },
-                        Pred::IsNull(_) | Pred::Eq(..) => None,
-                    };
-                    pending = match (pending, ids) {
-                        (Some(mut set), Some(ids)) => {
-                            set.extend(ids);
-                            Some(set)
-                        },
-                        _ => None,
-                    };
-                },
-                Step::Merge | Step::Checkpoint if updated => {
-                    merged = Some(match (merged, &pending) {
-                        (Some(None), _) | (_, None) => None,
-                        (Some(Some(mut set)), Some(ids)) => {
-                            set.extend(ids.iter().copied());
-                            Some(set)
-                        },
-                        (None, Some(ids)) => Some(ids.clone()),
-                    });
-                },
-                _ => {},
-            }
-        }
-        merged
-    }
-
-    /// The rows of [`merged_update_order`]: whether `official` and `ours`
-    /// differ only in the row ids of rows whose `id` is in `updated` (any
-    /// row for `None`). Every other row must match with its row id, and the
-    /// rows that differ must match without them, an update pair as a deletion
-    /// and an insertion.
-    pub(super) fn row_ids_traded(
-        official: &(Vec<String>, Vec<Vec<String>>),
-        ours: &(Vec<String>, Vec<Vec<String>>),
-        updated: &Option<std::collections::BTreeSet<i64>>,
-    ) -> bool {
-        if official.0 != ours.0 {
-            return false;
-        }
-        let Some(rowid) = official.0.iter().position(|name| name == "rowid") else {
-            return false;
-        };
-        let id = official.0.iter().position(|name| name == "id");
-        let mut theirs: Vec<Vec<String>> = official.1.clone();
-        let mut left: Vec<Vec<String>> = Vec::new();
-        for row in &ours.1 {
-            match theirs.iter().position(|other| other == row) {
-                Some(index) => {
-                    theirs.swap_remove(index);
-                },
-                None => left.push(row.clone()),
-            }
-        }
-        if left.is_empty() || theirs.len() != left.len() {
-            return false;
-        }
-        let affected = |row: &Vec<String>| match updated {
-            None => true,
-            Some(ids) => id
-                .and_then(|i| row[i].parse::<i64>().ok())
-                .is_some_and(|value| ids.contains(&value)),
-        };
-        if !theirs.iter().chain(&left).all(affected) {
-            return false;
-        }
-        // A change feed pairs an update's rows by row id, so where official's
-        // merge renumbered the new version an update pair of this crate's is
-        // a deletion and an insertion of official's.
-        let kind = official.0.iter().position(|name| name == "change_type");
-        let strip = |rows: &[Vec<String>]| {
-            let mut rest: Vec<Vec<String>> = rows
-                .iter()
-                .map(|r| {
-                    let mut r = r.clone();
-                    if let Some(kind) = kind {
-                        r[kind] = match r[kind].as_str() {
-                            "\"update_preimage\"" => "\"delete\"".to_string(),
-                            "\"update_postimage\"" => "\"insert\"".to_string(),
-                            _ => r[kind].clone(),
-                        };
-                    }
-                    r.remove(rowid);
-                    r
-                })
-                .collect();
-            rest.sort();
-            rest
-        };
-        strip(&theirs) == strip(&left)
-    }
-
-    /// The #1571 family (see COMPATIBILITY.md): the pinned extension's change
-    /// feed can report rows at the snapshot of a rewrite (or a merge, flush or
-    /// checkpoint), which changes no row: earlier deletions and updates of a
-    /// retired file again, or its other rows as identical update pairs. This
-    /// crate reports none at a rewrite, as official's main branch does. At a
-    /// maintenance step where this crate reports no row, official's rows are
-    /// dropped; any row this crate reports at such a step still compares, so
-    /// a row it reports there must be official's. Returns official's rows and
-    /// the number dropped. Repro:
-    /// `upstream-bugs/rewrite-after-inlined-update-identical-pairs.sql`.
-    pub(super) fn maintenance_rows(
-        history: &History,
-        (names, official): (Vec<String>, Vec<Vec<String>>),
-        ours: &[Vec<String>],
-    ) -> ((Vec<String>, Vec<Vec<String>>), usize) {
-        let maintenance = |cell: &str| {
-            cell.strip_prefix("step")
-                .and_then(|n| n.parse::<usize>().ok())
-                .and_then(|n| n.checked_sub(1))
-                .is_some_and(|s| {
-                    matches!(
-                        history.steps.get(s),
-                        Some(Step::Rewrite | Step::Checkpoint | Step::Merge | Step::Flush)
-                    )
-                })
-        };
-        let before = official.len();
-        let kept: Vec<Vec<String>> = official
-            .into_iter()
-            .filter(|row| !maintenance(&row[0]) || ours.iter().any(|c| c[0] == row[0]))
-            .collect();
-        let dropped = before - kept.len();
-        ((names, kept), dropped)
-    }
-
-    /// duckdb/ducklake#1604: official's file listing reads a `FLOAT` bound
-    /// as a `FLOAT` and the constant's text, when it carries an exponent
-    /// (`1e+20`, `3.4028235e+38`), as a `DOUBLE`, and compares them as
-    /// doubles, so it can drop the file holding the rows a filter at that
-    /// constant matches. Whether official's answer to a filter on a column of
-    /// `ty` at `probe` can be wrong that way.
-    pub(super) fn float_exponent_filter(ty: Ty, probe: &V) -> bool {
-        // DuckDB prints a FLOAT in fixed notation for magnitudes in
-        // [1e-4, 1e16), and with an exponent otherwise.
-        ty == Ty::Float
-            && matches!(probe, V::R(f) if f.is_finite() && *f != 0.0
-                && !(1e-4..1e16).contains(&f.abs()))
-    }
-
-    /// Official splices a `DOUBLE` constant into its file listing as its
-    /// shortest text, which is a `DECIMAL` to DuckDB when it has no exponent;
-    /// past 15 significant digits DuckDB's `DECIMAL` to `DOUBLE` conversion
-    /// can land on a neighbouring double, and the file holding the match is
-    /// dropped. Repro: `upstream-bugs/double-fixed-point-constant-prunes-match.sql`.
-    /// Whether official's answer to a filter on a column of `ty` at `probe`
-    /// can be wrong that way.
-    pub(super) fn double_fixed_point_filter(ty: Ty, probe: &V) -> bool {
-        let V::F(f) = probe else {
-            return false;
-        };
-        if ty != Ty::Double || !f.is_finite() || *f == 0.0 {
-            return false;
-        }
-        let text = format!("{f:?}");
-        let digits = text
-            .trim_start_matches('-')
-            .chars()
-            .filter(char::is_ascii_digit)
-            .collect::<String>();
-        !text.contains('e') && digits.trim_start_matches('0').len() > 15
-    }
-
-    /// Official's rewrite recomputes the table's statistics (#1377, which
-    /// this crate does not do) by aggregating every current column over each
-    /// inlined data table, and fails when an older one lacks a column added
-    /// since: duckdb/ducklake#1490, fixed on upstream main by
-    /// duckdb/ducklake#1577, whose rewrite commits as this crate's does. Repro:
-    /// `upstream-bugs/rewrite-after-add-column-inlined-aggregate-error.sql`.
-    pub(super) fn stats_recompute_error(history: &History, step: usize, error: &str) -> bool {
-        matches!(history.steps[step], Step::Rewrite | Step::Checkpoint)
-            && error.contains("Failed to read inlined-data aggregates")
-    }
-
-    /// The same recompute reads each inlined column's `MAX(..)::VARCHAR`,
-    /// which DuckDB renders for the greatest `TIMESTAMPTZ` one millisecond
-    /// past it (`294247-01-10 04:00:54.776806+00`); merging that text fails
-    /// its cast, and the rewrite with it. DuckDB renders it in the session's
-    /// time zone, so the day is matched loosely. This crate's rewrite reads no
-    /// inlined aggregate. Repro:
-    /// `upstream-bugs/rewrite-inlined-max-timestamptz.sql`.
-    pub(super) fn max_timestamptz_recompute_error(
-        history: &History,
-        step: usize,
-        error: &str,
-    ) -> bool {
-        matches!(history.steps[step], Step::Rewrite | Step::Checkpoint)
-            && error.contains("timestamp field value out of range")
-            && error.contains("294247-01-")
-            && history.columns_at(step).iter().any(|c| c.ty == Ty::TsTz)
-    }
-
-    /// Official inserts inlined rows into the table's latest inlined data
-    /// table whatever its columns' types: after a column was widened while no
-    /// inlined table was created for the new schema version (the limit was
-    /// `0`), a value past the old type fails official's commit on its DuckDB
-    /// catalog (on a SQLite catalog the insert commits and every later read
-    /// fails). This crate reads the stale table at the widened type. Repro:
-    /// `upstream-bugs/widened-column-inlined-into-stale-table.sql`.
-    ///
-    /// After a column was added that way, official's insert supplies more
-    /// values than the older table has columns (duckdb/ducklake#1606). This
-    /// crate refuses that insert too, on every backend, except where MySQL
-    /// writes the rows to Parquet because its inlined columns cannot hold a
-    /// value of them ([`mysql_fallback`]): that write inlines nothing, so the
-    /// older table plays no part in it.
-    pub(super) fn stale_inlined_table(
-        history: &History,
-        step: usize,
-        error: &str,
-        kind: Kind,
-    ) -> bool {
-        let widened = error.contains("can't be cast because the value is out of range")
-            && history.steps[..step]
-                .iter()
-                .any(|s| matches!(s, Step::Widen(_)));
-        let added = error.contains("columns but")
-            && error.contains("values were supplied")
-            && history.steps[..step]
-                .iter()
-                .any(|s| matches!(s, Step::AddColumn(..)))
-            && kind == Kind::Mysql
-            && matches!(&history.steps[step], Step::Insert(rows)
-                if rows.iter().any(|(_, values)| values.iter().any(mysql_unheld)));
-        matches!(history.steps[step], Step::Insert(_)) && (widened || added)
-    }
-
-    /// The 1.5.5 oracle splices a string holding a NUL byte into SQL and fails
-    /// to parse it, fixed on upstream main, not in 1.5.6; besides a filter on
-    /// such a string (`upstream-bugs/nul-string-filter-parser-error.sql`,
-    /// which the generator does not produce), an insert into a table
-    /// partitioned by a string column can fail this way. Whether `step` is
-    /// such an insert failing so.
-    pub(super) fn nul_partition_parser_error(history: &History, step: usize, error: &str) -> bool {
-        let nul = |v: &V| matches!(v, V::S(s) if s.contains('\0'));
-        let written = match &history.steps[step] {
-            Step::Insert(rows) => rows.iter().any(|(_, values)| values.iter().any(nul)),
-            // A flush or checkpoint writes the inlined rows.
-            Step::Flush | Step::Checkpoint => history.steps[..step].iter().any(|s| match s {
-                Step::Insert(rows) => rows.iter().any(|(_, values)| values.iter().any(nul)),
-                Step::Update {
-                    value,
-                    ..
-                } => nul(value),
-                _ => false,
-            }),
-            _ => false,
-        };
-        error.contains("unterminated quoted string")
-            && written
-            && history.steps[..step]
-                .iter()
-                .any(|s| matches!(s, Step::Partition(Some(_))))
-    }
-
-    /// The partition side of [`stale_inlined_table`]: a partition spec set
-    /// while the inlining limit is `0` gets no inlined table, so official's
-    /// later inlined rows go to an older table and its flush writes them
-    /// under that table's (older) layout, where this crate writes them under
-    /// the live spec (see COMPATIBILITY.md). Whether a flush up to `step` can
-    /// have done so: the Hive layout of live files then differs.
-    pub(super) fn stale_inlined_partition(history: &History, step: usize) -> bool {
-        let mut limit = history.limit.unwrap_or(10);
-        let mut stale = false;
-        let mut inlined = false;
-        for s in &history.steps[..=step] {
-            match s {
-                Step::Limit(l) => limit = *l,
-                Step::Partition(_) if limit == 0 => stale = true,
-                Step::Insert(rows) if stale && rows.len() <= limit => inlined = true,
-                Step::Update {
-                    ..
-                } if stale && limit > 0 => inlined = true,
-                Step::Flush | Step::Checkpoint if inlined => return true,
-                _ => {},
-            }
-        }
-        false
     }
 
     /// PostgreSQL text holds no NUL byte, so a partition value with one
@@ -2967,243 +2405,6 @@ mod known {
             V::Ts(t) => !(TS_MIN..=TS_MAX).contains(t),
             _ => false,
         }
-    }
-
-    /// duckdb/ducklake#1603: official's change feeds misdate deletions from a
-    /// data file with `partial_max` (one `merge_adjacent_files` or a flush of
-    /// inlined data wrote, so it carries each row's insert snapshot and row
-    /// id). This crate dates each deletion at its own snapshot. Two shapes:
-    ///
-    /// - A delete file without per-row snapshots (an engine's first delete
-    ///   from the file): official dates its deletions at the deleted rows'
-    ///   insert snapshots, in every window holding the delete file's
-    ///   `begin_snapshot`, and over a window also holding an insert reports
-    ///   an update pair. Repro:
-    ///   `upstream-bugs/merged-file-delete-misdated-in-change-feed.sql`.
-    /// - A row id the file holds at two positions (a row updated while
-    ///   inlined, then flushed): official keys its deletions by row id, so
-    ///   over a window holding the deletions of two such positions it reports
-    ///   both at one of their snapshots (a flushed update repeats its pairs,
-    ///   and the later deletion goes missing). A row id two such files hold
-    ///   (a partitioned flush puts the versions of an updated row in the
-    ///   files of their partitions): official dates a deletion of it at
-    ///   another snapshot in some runs, in any window holding the deletion.
-    ///
-    /// The groups of official snapshots a window must not hold all of to be
-    /// unaffected: `[begin_snapshot]` per delete file of the first shape,
-    /// each pair of deletion snapshots of positions sharing a row id, and
-    /// each deletion snapshot of a row id two files hold. A
-    /// delete file with per-row snapshots (a flush's, dated at the earliest of
-    /// them) is otherwise read right, in every window. `None` when the files
-    /// cannot be read.
-    pub(super) fn misdated_delete_snapshots(
-        connection: &duckdb::Connection,
-    ) -> Option<Vec<Vec<i64>>> {
-        let files = Official::rows(
-            connection,
-            "SELECT f.data_file_id, \
-               CASE WHEN f.path_is_relative \
-                 THEN m.value || s.path || tb.path || f.path ELSE f.path END, \
-               d.begin_snapshot, \
-               CASE WHEN d.path_is_relative \
-                 THEN m.value || s.path || tb.path || d.path ELSE d.path END, \
-               tb.table_id \
-             FROM __ducklake_metadata_lake.ducklake_data_file f \
-             JOIN __ducklake_metadata_lake.ducklake_table tb ON tb.table_id = f.table_id \
-               AND tb.end_snapshot IS NULL \
-             JOIN __ducklake_metadata_lake.ducklake_schema s ON s.schema_id = tb.schema_id \
-               AND s.end_snapshot IS NULL \
-             LEFT JOIN __ducklake_metadata_lake.ducklake_delete_file d USING (data_file_id) \
-             CROSS JOIN (SELECT value FROM __ducklake_metadata_lake.ducklake_metadata \
-               WHERE key = 'data_path') m \
-             WHERE f.partial_max IS NOT NULL",
-        )
-        .ok()?
-        .1;
-        let unquote = |text: &str| text.trim_matches('"').replace('\'', "''");
-        let null = |text: &str| text.is_empty() || text == "NULL";
-        let mut groups = Vec::new();
-        let mut by_file: std::collections::BTreeMap<String, (String, Vec<(i64, i64)>)> =
-            Default::default();
-        for file in files {
-            let data = unquote(&file[1]);
-            // Each deleted position's snapshot: the delete file's per-row
-            // snapshots, or its begin_snapshot without them.
-            let mut deleted: Vec<(i64, i64)> = Vec::new();
-            if !null(&file[3]) {
-                let begin: i64 = file[2].parse().ok()?;
-                let delete = unquote(&file[3]);
-                let columns = Official::rows(
-                    connection,
-                    &format!("SELECT name FROM parquet_schema('{delete}')"),
-                )
-                .ok()?
-                .1;
-                if columns
-                    .iter()
-                    .any(|c| c[0].trim_matches('"') == "_ducklake_internal_snapshot_id")
-                {
-                    for row in Official::rows(
-                        connection,
-                        &format!(
-                            "SELECT pos, _ducklake_internal_snapshot_id \
-                             FROM read_parquet('{delete}')"
-                        ),
-                    )
-                    .ok()?
-                    .1
-                    {
-                        deleted.push((row[0].parse().ok()?, row[1].parse().ok()?));
-                    }
-                } else {
-                    groups.push(vec![begin]);
-                    for row in Official::rows(
-                        connection,
-                        &format!("SELECT pos FROM read_parquet('{delete}')"),
-                    )
-                    .ok()?
-                    .1
-                    {
-                        deleted.push((row[0].parse().ok()?, begin));
-                    }
-                }
-            }
-            // Inlined deletions of the file's rows, keyed by position.
-            if let Ok((_, rows)) = Official::rows(
-                connection,
-                &format!(
-                    "SELECT row_id, begin_snapshot \
-                     FROM __ducklake_metadata_lake.ducklake_inlined_delete_{} \
-                     WHERE file_id = {}",
-                    file[4], file[0]
-                ),
-            ) {
-                for row in rows {
-                    deleted.push((row[0].parse().ok()?, row[1].parse().ok()?));
-                }
-            }
-            let entry = by_file
-                .entry(file[0].clone())
-                .or_insert_with(|| (data, Vec::new()));
-            for d in deleted {
-                if !entry.1.contains(&d) {
-                    entry.1.push(d);
-                }
-            }
-        }
-        // Each file's row ids by position, the deleted ones with their
-        // snapshots, and the files each row id is held in.
-        let mut files_of: std::collections::BTreeMap<String, std::collections::BTreeSet<String>> =
-            Default::default();
-        let mut deletions: Vec<(String, String, Vec<i64>)> = Vec::new();
-        for (file, (data, deleted)) in &by_file {
-            let rows = Official::rows(
-                connection,
-                &format!(
-                    "SELECT file_row_number, _ducklake_internal_row_id \
-                     FROM read_parquet('{data}', file_row_number = true)"
-                ),
-            )
-            .map(|r| r.1)
-            .unwrap_or_default();
-            let mut by_row: std::collections::BTreeMap<String, Vec<i64>> = Default::default();
-            for row in rows {
-                files_of
-                    .entry(row[1].clone())
-                    .or_default()
-                    .insert(file.clone());
-                let position: i64 = row[0].parse().ok()?;
-                for &(p, snapshot) in deleted {
-                    if p == position {
-                        by_row.entry(row[1].clone()).or_default().push(snapshot);
-                    }
-                }
-            }
-            for (row_id, snapshots) in by_row {
-                deletions.push((file.clone(), row_id, snapshots));
-            }
-        }
-        for (_, row_id, snapshots) in &deletions {
-            if files_of.get(row_id).is_some_and(|files| files.len() > 1) {
-                // A row id held in several files: official's deletion of it
-                // can take another file's snapshot, or its insert snapshot,
-                // in any window holding the deletion.
-                groups.extend(snapshots.iter().map(|&s| vec![s]));
-            }
-            for (i, &a) in snapshots.iter().enumerate() {
-                for &b in &snapshots[i + 1..] {
-                    groups.push(vec![a, b]);
-                }
-            }
-        }
-        Some(groups)
-    }
-
-    /// duckdb/ducklake#1406: when `rewrite_data_files` retires a data file
-    /// that has a delete file and inlined deletions, it ends the delete file,
-    /// and a later flush writes the inlined deletions to a second delete file
-    /// dated at their own snapshot that never ends. At the snapshots both
-    /// cover, official reads the retired file once per delete file, each copy
-    /// filtered by that file's deletions alone, and its change feeds report
-    /// the ended delete file's deletions again at the rewrite's snapshot.
-    /// This crate merges the deletions into the ended delete file (see
-    /// COMPATIBILITY.md). Fixed on upstream main by duckdb/ducklake#1489, not
-    /// in 1.5.6.
-    /// Repro: `upstream-bugs/rewrite-flush-backdated-delete-file.sql`.
-    /// Whether official's catalog holds a retired data file live at official
-    /// snapshot `snapshot` with two delete files live there.
-    pub(super) fn overlapping_delete_files(connection: &duckdb::Connection, snapshot: i64) -> bool {
-        let live = |alias: &str| {
-            format!(
-                "{alias}.begin_snapshot <= {snapshot} \
-                 AND ({alias}.end_snapshot IS NULL OR {alias}.end_snapshot > {snapshot})"
-            )
-        };
-        retired_with_overlapping_deletes(
-            connection,
-            &format!("{} AND {} AND {}", live("f"), live("a"), live("b")),
-        )
-    }
-
-    /// [`overlapping_delete_files`] for a change feed over official snapshots
-    /// `first..=last`, on a retired data file with two delete files whose
-    /// live ranges overlap: whether the file was retired at a snapshot in the
-    /// window, or the window starts after the later delete file begins. In
-    /// the latter official takes the later (backdated) file, which lacks the
-    /// earlier one's deletions, for the deletions before the window, and so
-    /// reports the earlier file's deletions, dated at its begin_snapshot, in
-    /// every such window.
-    pub(super) fn overlapping_delete_files_retired_in(
-        connection: &duckdb::Connection,
-        first: i64,
-        last: i64,
-    ) -> bool {
-        retired_with_overlapping_deletes(
-            connection,
-            &format!(
-                "(f.end_snapshot BETWEEN {first} AND {last} \
-                  OR {first} > greatest(a.begin_snapshot, b.begin_snapshot)) \
-                 AND a.begin_snapshot < coalesce(b.end_snapshot, 9223372036854775807) \
-                 AND b.begin_snapshot < coalesce(a.end_snapshot, 9223372036854775807)"
-            ),
-        )
-    }
-
-    /// Whether official's catalog holds a retired data file `f` with two
-    /// delete files `a` and `b` that meet `condition`.
-    fn retired_with_overlapping_deletes(connection: &duckdb::Connection, condition: &str) -> bool {
-        let rows = Official::rows(
-            connection,
-            &format!(
-                "SELECT count(*) FROM __ducklake_metadata_lake.ducklake_data_file f \
-                 JOIN __ducklake_metadata_lake.ducklake_delete_file a USING (data_file_id) \
-                 JOIN __ducklake_metadata_lake.ducklake_delete_file b USING (data_file_id) \
-                 WHERE a.delete_file_id < b.delete_file_id \
-                 AND f.end_snapshot IS NOT NULL AND {condition}"
-            ),
-        )
-        .unwrap();
-        rows.1[0][0] != "0"
     }
 
     /// datafusion-contrib/datafusion-ducklake#377 (a difference of this
@@ -3272,12 +2473,7 @@ mod known {
 /// compared by kind rather than by wording.
 fn error_class(error: &str) -> &'static str {
     let lower = error.to_ascii_lowercase();
-    if lower.contains("columns but") && lower.contains("values were supplied") {
-        // An insert into a table's older inlined data table that lacks a
-        // column added since (duckdb/ducklake#1606), which this crate refuses
-        // with official's message.
-        "#1606 inlined table shape"
-    } else if lower.contains("conflict") {
+    if lower.contains("conflict") {
         "conflict"
     } else if lower.contains("not null") || lower.contains("constraint") {
         "constraint"
@@ -3311,7 +2507,6 @@ struct Query {
     template: String,
     ours: String,
     column: Option<Col>,
-    probe: Option<V>,
 }
 
 impl Query {
@@ -3333,20 +2528,15 @@ struct Run<'a> {
     readable_from: usize,
     /// Whether to count this run's comparisons in [`coverage`].
     record: bool,
-    /// Columns whose table-wide statistics official got wrong, and why: their
-    /// statistics rows are not compared, and official's pruned answers about
-    /// them may differ from the truth.
+    /// Columns whose table-wide statistics no longer compare with official's,
+    /// and why: their statistics rows are not compared, and official's pruned
+    /// answers about them may differ from the truth.
     stats_diverged: std::collections::BTreeMap<String, &'static str>,
     /// Why official's `ducklake_table_stats` row no longer compares.
     table_stats_diverged: Option<&'static str>,
-    /// Steps that failed on official from a modelled upstream bug and
-    /// committed on this crate without changing the table's rows (or with
-    /// their rows deleted again).
-    official_failed: std::collections::BTreeSet<usize>,
-    /// Row ids no longer compare: this crate consumed ids official did not.
-    blind: bool,
-    /// Why the Hive layouts of the two catalogs' files no longer compare.
-    layout_diverged: Option<&'static str>,
+    /// Columns without bounds when an official rewrite committed: official
+    /// sets none for them afterwards (see [`Run::note_rewrite_recompute`]).
+    bounds_unset_for_good: std::collections::BTreeSet<String>,
     /// The step of a rewrite that wrote the same rows into more files here
     /// than official ([`known::rewrite_grouping`], #377): the layouts of the
     /// files holding live rows still compare.
@@ -3429,9 +2619,10 @@ impl Run<'_> {
             crate::common::ensure_extension_installed(load);
             reader
                 .execute_batch(&format!(
-                    "LOAD {load}; ATTACH '{}' AS lake (DATA_PATH '{}/', READ_ONLY)",
+                    "LOAD {load}; ATTACH '{}' AS lake (DATA_PATH '{}/', READ_ONLY{})",
                     ours.ducklake_uri(),
-                    self.lake.data.display()
+                    self.lake.data.display(),
+                    ours.ducklake_attach_options()
                 ))
                 .map_err(|e| Mismatch {
                     kind: "duckdb_attach",
@@ -3460,49 +2651,15 @@ impl Run<'_> {
         full
     }
 
-    /// How the cells of the columns at heads index `at` compare: the float
-    /// columns whose zeros compare without their sign
-    /// ([`known::negative_zero`]), and the `DOUBLE` columns whose values
-    /// official may have inlined rounded ([`known::inlined_double_text`]).
-    fn cells(&self, at: usize) -> Cells {
-        let columns = self.history.columns_at(at);
-        Cells {
-            signless: columns
-                .iter()
-                .filter(|c| known::negative_zero(self.history, at, c))
-                .map(|c| c.name.clone())
-                .collect(),
-            rounded: columns
-                .iter()
-                .filter(|c| known::inlined_double_text(self.history, at, c))
-                .map(|c| c.name.clone())
-                .collect(),
-            rounded_keys: columns
-                .iter()
-                .flat_map(|c| known::inlined_double_keys(self.history, at, c))
-                .collect(),
-        }
-    }
-
-    /// [`compare`], and where only the row ids differ after a merge of an
-    /// update's rows ([`known::merged_update_order`]), a skip.
-    fn compare_rows(
-        &self,
-        kind: &'static str,
-        step: usize,
-        official: &Rows,
-        ours: &Rows,
-    ) -> Result<(), Mismatch> {
-        let result = compare(kind, step, official, ours);
-        if result.is_err()
-            && let Some(updated) = known::merged_update_ids(self.history, step)
-            && let (Ok(o), Ok(c)) = (official, ours)
-            && known::row_ids_traded(o, c, &updated)
-        {
-            self.skip(kind, "#1611 merge row ids of the pinned official");
-            return Ok(());
-        }
-        result
+    /// The float columns at heads index `at` whose zeros compare without
+    /// their sign ([`known::negative_zero`]).
+    fn signless(&self, at: usize) -> Vec<String> {
+        self.history
+            .columns_at(at)
+            .iter()
+            .filter(|c| known::negative_zero(self.history, at, c))
+            .map(|c| c.name.clone())
+            .collect()
     }
 
     /// Whether an exhaustive run reads the rows at every earlier snapshot and
@@ -3532,16 +2689,14 @@ impl Run<'_> {
         let expression_sorted = self.history.steps[..=step]
             .iter()
             .any(|s| matches!(s, Step::Sort(Some((key, _))) if !is_bare_key(key)));
-        let blind = self.blind
-            || expression_sorted
-            || known::mysql_fallback(self.history, step, self.lake.kind);
-        let signless = self.cells(index);
+        let blind = expression_sorted || known::mysql_fallback(self.history, step, self.lake.kind);
+        let signless = self.signless(index);
         let official = Official::rows(
             &self.official.connection,
             &format!("SELECT rowid, {} FROM t", list(index)),
         )
         .map(|r| {
-            normalize_cells(
+            signless_zeros(
                 without_row_ids(normalize(r, &self.heads.official), blind),
                 &signless,
             )
@@ -3554,7 +2709,7 @@ impl Run<'_> {
             )
             .await
             .map(|r| {
-                normalize_cells(
+                signless_zeros(
                     without_row_ids(normalize(r, &self.heads.ours), blind),
                     &signless,
                 )
@@ -3570,7 +2725,7 @@ impl Run<'_> {
         } else {
             self.ran("row ids");
         }
-        self.compare_rows("rows", step, &official, &ours)?;
+        compare("rows", step, &official, &ours)?;
 
         // Time travel to earlier steps: every one after the last step or under
         // `FUZZ_ALL_WINDOWS`, else the previous one in an exhaustive run and a
@@ -3585,12 +2740,8 @@ impl Run<'_> {
             Vec::new()
         };
         for at in earlier {
-            if known::overlapping_delete_files(&self.official.connection, self.heads.official[at]) {
-                self.skip("time_travel", "#1406 overlapping delete files");
-                continue;
-            }
             self.ran("time_travel");
-            let signless = self.cells(at);
+            let signless = self.signless(at);
             let official = Official::rows(
                 &self.official.connection,
                 &format!(
@@ -3600,7 +2751,7 @@ impl Run<'_> {
                 ),
             )
             .map(|r| {
-                normalize_cells(
+                signless_zeros(
                     without_row_ids(normalize(r, &self.heads.official), blind),
                     &signless,
                 )
@@ -3613,16 +2764,15 @@ impl Run<'_> {
                 )
                 .await
                 .map(|r| {
-                    normalize_cells(
+                    signless_zeros(
                         without_row_ids(normalize(r, &self.heads.ours), blind),
                         &signless,
                     )
                 });
-            self.compare_rows("time_travel", step, &official, &ours)
-                .map_err(|m| Mismatch {
-                    detail: format!("at step {at}: {}", m.detail),
-                    ..m
-                })?;
+            compare("time_travel", step, &official, &ours).map_err(|m| Mismatch {
+                detail: format!("at step {at}: {}", m.detail),
+                ..m
+            })?;
         }
 
         // Change feeds over windows of steps: every one in a short history.
@@ -3642,37 +2792,12 @@ impl Run<'_> {
         } else {
             Vec::new()
         };
-        let misdated = known::misdated_delete_snapshots(&self.official.connection);
         for (a, b) in windows {
             let (oa, ob) = (self.heads.official[a] + 1, self.heads.official[b]);
             let (ca, cb) = (self.heads.ours[a] + 1, self.heads.ours[b]);
-            if (a..b).any(|s| self.official_failed.contains(&s)) {
-                self.skip("changes", "window holds a step official failed");
-                continue;
-            }
-            if oa > ob || ca > cb {
-                // No snapshot on one side: compared as empty below.
-                if oa > ob && ca > cb {
-                    continue;
-                }
-            }
-            match &misdated {
-                Some(groups)
-                    if groups
-                        .iter()
-                        .any(|g| g.iter().all(|s| (oa..=ob).contains(s))) =>
-                {
-                    self.skip("changes", "#1603 misdated partial-file deletion");
-                    continue;
-                },
-                Some(_) => {},
-                None => {
-                    self.skip("changes", "#1603 deletions unreadable");
-                    continue;
-                },
-            }
-            if known::overlapping_delete_files_retired_in(&self.official.connection, oa, ob) {
-                self.skip("changes", "#1406 overlapping delete files");
+            // No snapshot on either side; on one side only, it compares as
+            // empty below.
+            if oa > ob && ca > cb {
                 continue;
             }
             // Both feeds, in one shape: official's deletions feed carries no
@@ -3694,31 +2819,14 @@ impl Run<'_> {
                     format!("SELECT * FROM ducklake_table_deletions('main.t', {ca}, {cb})"),
                 ),
             ] {
-                let rows_kind = if feed == "changes" {
-                    "changes rows"
-                } else {
-                    "deletions rows"
-                };
                 self.ran(feed);
                 let empty = || Ok((Vec::new(), Vec::new()));
-                let (official, repeated) = if oa > ob {
-                    (empty(), false)
+                let official = if oa > ob {
+                    empty()
                 } else {
-                    match Official::rows(&self.official.connection, &official_sql) {
-                        Ok(r) => {
-                            let (r, repeated) = known::rewrite_repeats(
-                                self.history,
-                                (a, b),
-                                normalize(r, &self.heads.official),
-                            );
-                            (Ok(r), repeated)
-                        },
-                        Err(e) => (Err(e), false),
-                    }
+                    Official::rows(&self.official.connection, &official_sql)
+                        .map(|r| normalize(r, &self.heads.official))
                 };
-                if repeated {
-                    self.skip(rows_kind, "#1571 sibling: rewrite repeats");
-                }
                 let ours = if ca > cb {
                     empty()
                 } else {
@@ -3727,31 +2835,13 @@ impl Run<'_> {
                         .await
                         .map(|r| normalize(r, &self.heads.ours))
                 };
-                // Rows official dates at a maintenance step where this crate
-                // reports none (#1571 family): a rewrite, merge, flush or
-                // checkpoint changes no row.
-                let official = match (official, &ours) {
-                    (Ok(o), Ok((_, c))) => {
-                        let (o, dropped) = known::maintenance_rows(self.history, o, c);
-                        for _ in 0..dropped {
-                            self.skip(
-                                rows_kind,
-                                "#1571 family: official's rows at a maintenance step",
-                            );
-                        }
-                        Ok(o)
-                    },
-                    (official, _) => official,
-                };
-                let finish = |rows: Rows| {
-                    rows.map(|r| normalize_cells(without_row_ids(r, blind), &signless))
-                };
+                let finish =
+                    |rows: Rows| rows.map(|r| signless_zeros(without_row_ids(r, blind), &signless));
                 let (official, ours) = (finish(official), finish(ours));
-                self.compare_rows(feed, step, &official, &ours)
-                    .map_err(|m| Mismatch {
-                        detail: format!("window steps ({a}, {b}]: {}", m.detail),
-                        ..m
-                    })?;
+                compare(feed, step, &official, &ours).map_err(|m| Mismatch {
+                    detail: format!("window steps ({a}, {b}]: {}", m.detail),
+                    ..m
+                })?;
             }
         }
         self.compare_reads(step).await?;
@@ -3821,8 +2911,7 @@ impl Run<'_> {
             detail: e.to_string(),
         })?;
         self.ran("change_ledger");
-        // Rows by content: a merge may renumber rows (#1605) without changing
-        // which rows the table holds.
+        // Rows by content: which rows the table holds, whatever their row ids.
         let content = |rows: &[Vec<String>]| {
             let mut content: Vec<Vec<String>> = rows.iter().map(|row| row[1..].to_vec()).collect();
             content.sort();
@@ -3999,22 +3088,19 @@ impl Run<'_> {
             template: "SELECT count(*) FROM {T}".to_string(),
             ours: "SELECT count(*) FROM lake.main.t".to_string(),
             column: None,
-            probe: None,
         }];
         for column in self.history.columns_at(at) {
             let name = &column.name;
-            let mut push = |template: String, ours: String, probe: Option<V>| {
+            let mut push = |template: String, ours: String| {
                 queries.push(Query {
                     template,
                     ours,
                     column: Some(column.clone()),
-                    probe,
                 });
             };
             push(
                 format!("SELECT count(*) FROM {{T}} WHERE {name} IS NULL"),
                 format!("SELECT count(*) FROM lake.main.t WHERE {name} IS NULL"),
-                None,
             );
             if !column.ty.comparable() {
                 continue;
@@ -4022,7 +3108,6 @@ impl Run<'_> {
             push(
                 format!("SELECT min({name}), max({name}), count({name}) FROM {{T}}"),
                 format!("SELECT min({name}), max({name}), count({name}) FROM lake.main.t"),
-                None,
             );
             let held = known::written_before(self.history, at, name)
                 .into_iter()
@@ -4034,7 +3119,7 @@ impl Run<'_> {
                 gen_value(&mut self.rng, column.ty)
             };
             let zero = matches!(probe, V::F(f) if f == 0.0) || matches!(probe, V::R(f) if f == 0.0);
-            if probe != V::Null && !zero && !matches!(&probe, V::S(s) if s.contains('\0')) {
+            if probe != V::Null && !zero {
                 let ops: &[&str] = if column.ty.is_float() {
                     &["=", "<", ">", "<=", ">="]
                 } else {
@@ -4050,7 +3135,6 @@ impl Run<'_> {
                             "SELECT count(*) FROM lake.main.t WHERE {name} {op} {}",
                             datafusion_literal(column.ty, &probe)
                         ),
-                        Some(probe.clone()),
                     );
                 }
             }
@@ -4069,7 +3153,6 @@ impl Run<'_> {
                         "SELECT count(*) FROM lake.main.t WHERE {name} = {}",
                         datafusion_literal(column.ty, &nan)
                     ),
-                    Some(nan),
                 );
             }
         }
@@ -4079,45 +3162,18 @@ impl Run<'_> {
     /// `rows` of a query on `column` with its zeros signless when the
     /// column's are at heads index `at`.
     fn zeros(&self, at: usize, column: Option<&Col>, rows: Rows) -> Rows {
-        let all = || vec!["*".to_string()];
-        let cells = Cells {
-            signless: if column.is_some_and(|c| known::negative_zero(self.history, at, c)) {
-                all()
-            } else {
-                Vec::new()
-            },
-            rounded: if column.is_some_and(|c| known::inlined_double_text(self.history, at, c)) {
-                all()
-            } else {
-                Vec::new()
-            },
-            rounded_keys: column
-                .map(|c| known::inlined_double_keys(self.history, at, c))
-                .unwrap_or_default(),
+        let signless = if column.is_some_and(|c| known::negative_zero(self.history, at, c)) {
+            vec!["*".to_string()]
+        } else {
+            Vec::new()
         };
-        rows.map(|r| normalize_cells(r, &cells))
-    }
-
-    /// Whether `query` filters a `DOUBLE` column whose values official may
-    /// have inlined rounded ([`known::inlined_double_text`]): its count then
-    /// differs by the rounded rows, which no normalization of the answer
-    /// recovers.
-    fn rounded_filter(&self, at: usize, query: &Query) -> bool {
-        query.probe.is_some()
-            && query
-                .column
-                .as_ref()
-                .is_some_and(|c| known::inlined_double_text(self.history, at, c))
+        rows.map(|r| signless_zeros(r, &signless))
     }
 
     /// This crate's answers to the predicates and aggregates at heads index
     /// `at` (an earlier snapshot), against official's table at that snapshot
     /// read whole and filtered with nothing to prune by.
     async fn compare_reads_at(&mut self, step: usize, at: usize) -> Result<(), Mismatch> {
-        if known::overlapping_delete_files(&self.official.connection, self.heads.official[at]) {
-            self.skip("crate_reads_at", "#1406 overlapping delete files");
-            return Ok(());
-        }
         let queries = self.queries(at);
         self.official.reconnect();
         let official = &self.official.connection;
@@ -4142,13 +3198,8 @@ impl Run<'_> {
                 query.column.as_ref(),
                 self.lake.rows(Some(self.heads.ours[at]), &query.ours).await,
             );
-            let result = compare("crate_reads_at", step, &truth, &got);
-            if result.is_err() && self.rounded_filter(at, query) {
-                self.skip("crate_reads_at", "official's rounded inlined DOUBLE");
-                continue;
-            }
             self.ran("crate_reads_at");
-            result.map_err(|m| Mismatch {
+            compare("crate_reads_at", step, &truth, &got).map_err(|m| Mismatch {
                 detail: format!("at step {at}: `{}`: {}", query.ours, m.detail),
                 ..m
             })?;
@@ -4182,8 +3233,28 @@ impl Run<'_> {
 
     /// Mark the columns whose official table-wide statistics `step` changed
     /// without a write: official's rewrite recomputes them from the remaining
-    /// files (duckdb/ducklake#1377), this crate keeps them widen-only.
-    fn note_rewrite_recompute(&mut self, before: &(Rows, Rows), after: &(Rows, Rows)) {
+    /// files (duckdb/ducklake#1377), this crate leaves them as they were.
+    ///
+    /// A rewrite that committed (`rewrote`) also leaves a column with no
+    /// bounds, such as one added since its files were written, without bounds
+    /// for good in official's table-wide statistics: later rows with values
+    /// do not set them. This crate records them.
+    fn note_rewrite_recompute(
+        &mut self,
+        before: &(Rows, Rows),
+        after: &(Rows, Rows),
+        rewrote: bool,
+    ) {
+        if rewrote && let Ok(a) = &after.0 {
+            for row in &a.1 {
+                if row[3] == "NULL" && row[4] == "NULL" {
+                    let name = row[0].trim_matches('"').to_string();
+                    for owner in self.owners(&name) {
+                        self.bounds_unset_for_good.insert(owner);
+                    }
+                }
+            }
+        }
         if let (Ok(b), Ok(a)) = (&before.1, &after.1)
             && b.1 != a.1
         {
@@ -4237,8 +3308,10 @@ impl Run<'_> {
 
     /// Whether the table-wide statistics of top-level `column` in metadata
     /// catalog `catalog` (attached to official's connection) cover every
-    /// non-NaN value the truth table holds. A missing row claims nothing; a
-    /// row with neither bound claims there is no value.
+    /// non-NaN value the truth table holds, as DuckDB 2.0.1 reads them. A
+    /// missing row claims nothing, and so does a missing bound about its side;
+    /// a row with neither bound claims there is no value only in a table whose
+    /// `record_count` is zero.
     fn covers(&self, column: &Col, catalog: &str) -> Result<bool, String> {
         let ty = match column.ty {
             Ty::List | Ty::Struct | Ty::Map | Ty::Blob => return Ok(true),
@@ -4253,7 +3326,9 @@ impl Run<'_> {
         let (_, rows) = Official::rows(
             &self.official.connection,
             &format!(
-                "WITH s AS (SELECT s.min_value, s.max_value, s.contains_nan \
+                "WITH s AS (SELECT s.min_value, s.max_value, s.contains_nan, \
+                     (SELECT max(ts.record_count) FROM {catalog}.ducklake_table_stats ts \
+                      WHERE ts.table_id = s.table_id) AS record_count \
                    FROM {catalog}.ducklake_table_column_stats s \
                    JOIN {catalog}.ducklake_table tb ON tb.table_id = s.table_id \
                      AND tb.table_name = 't' AND tb.end_snapshot IS NULL \
@@ -4264,10 +3339,9 @@ impl Run<'_> {
                  d AS (SELECT min({name}) AS lo, max({name}) AS hi, count({name}) AS n \
                    FROM truth{finite}) \
                  SELECT count(*) FROM s, d WHERE d.n > 0 AND \
-                   ((s.min_value IS NULL AND s.max_value IS NULL) \
+                   ((s.min_value IS NULL AND s.max_value IS NULL AND s.record_count = 0) \
                    OR (NOT coalesce(TRY_CAST(s.contains_nan AS BOOLEAN), false) AND \
-                   (s.min_value IS NULL OR s.max_value IS NULL \
-                   OR TRY_CAST(s.min_value AS {ty}) > d.lo \
+                   (TRY_CAST(s.min_value AS {ty}) > d.lo \
                    OR TRY_CAST(s.max_value AS {ty}) < d.hi)))"
             ),
         )?;
@@ -4280,9 +3354,7 @@ impl Run<'_> {
         let index = step + 1;
         let columns = self.history.columns_at(index);
         let queries = self.queries(index);
-        // A fresh session: the 1.5.5 oracle fails a filter over inlined rows
-        // in a session that read the table before a column was widened, fixed
-        // in 1.5.6 (upstream-bugs/inlined-filter-after-time-travel-internal-error.sql).
+        // A fresh session, as a new client would read the table.
         self.official.reconnect();
         self.official
             .connection
@@ -4309,11 +3381,8 @@ impl Run<'_> {
                     step,
                     detail: e,
                 })?;
-            let nested_shape = matches!(column.ty, Ty::List | Ty::Struct | Ty::Map | Ty::Blob)
-                && (known::partitioned_null_file(self.history, step, column)
-                    || known::unstored_column(self.history, step, column));
             // A float holding only NaN: official's row with neither bound is
-            // "covered" (no other value), and this crate stores none.
+            // "covered" (no other value).
             let boundless = official_stats.0.as_ref().is_ok_and(|(_, rows)| {
                 rows.iter().any(|row| {
                     row[0] == format!("{:?}", column.name) && row[3] == "NULL" && row[4] == "NULL"
@@ -4325,10 +3394,7 @@ impl Run<'_> {
                     .any(|v| {
                         matches!(v, V::F(f) if f.is_nan()) || matches!(v, V::R(f) if f.is_nan())
                     });
-            // A widened column whose bounds official dropped (see
-            // `known::widened`) is "covered" when no row is left to hold.
-            let widened_shape = boundless && known::widened(self.history, step, column);
-            if !covered || nested_shape || nan_shape || widened_shape {
+            if !covered || nan_shape {
                 match known::lost_bounds(self.history, step, column) {
                     Some(reason) => {
                         self.stats_diverged.insert(column.name.clone(), reason);
@@ -4369,14 +3435,6 @@ impl Run<'_> {
         // modelled upstream bug drops a matching file.
         let explained = |query: &Query, run: &Self| -> Option<&'static str> {
             let column = query.column.as_ref()?;
-            if let Some(probe) = &query.probe {
-                if known::float_exponent_filter(column.ty, probe) {
-                    return Some("#1604 float exponent");
-                }
-                if known::double_fixed_point_filter(column.ty, probe) {
-                    return Some("double fixed-point constant");
-                }
-            }
             run.stats_diverged.get(&column.name).copied()
         };
         for ((query, truth), pruned) in queries.iter().zip(&truth).zip(&pruned) {
@@ -4411,13 +3469,8 @@ impl Run<'_> {
                 query.column.as_ref(),
                 self.lake.rows(None, &query.ours).await,
             );
-            let result = compare("crate_reads", step, truth, &got);
-            if result.is_err() && self.rounded_filter(index, query) {
-                self.skip("crate_reads", "official's rounded inlined DOUBLE");
-                continue;
-            }
             self.ran("crate_reads");
-            result.map_err(|m| Mismatch {
+            compare("crate_reads", step, truth, &got).map_err(|m| Mismatch {
                 detail: format!("`{}`: {}", query.ours, m.detail),
                 ..m
             })?;
@@ -4457,10 +3510,6 @@ impl Run<'_> {
                         detail: e.to_string(),
                     })?;
                 for column in &columns {
-                    if known::inlined_double_text(self.history, index, column) {
-                        self.skip("crate_stats_cover", "official's rounded inlined DOUBLE");
-                        continue;
-                    }
                     self.ran("crate_stats_cover");
                     let covered = self.covers(column, "crate_meta").map_err(|e| Mismatch {
                         kind: "truth",
@@ -4481,15 +3530,8 @@ impl Run<'_> {
                 }
                 let _ = self.official.connection.execute_batch("DETACH crate_meta");
                 // MySQL writes to Parquet what official inlines.
-                let diverged = if known::mysql_fallback(self.history, step, self.lake.kind) {
-                    Some("MySQL fallback to Parquet")
-                } else if known::stale_inlined_partition(self.history, step) {
-                    Some("official's flush of a stale inlined table")
-                } else {
-                    self.layout_diverged
-                };
-                if let Some(reason) = diverged {
-                    self.skip("partition_layout", reason);
+                if known::mysql_fallback(self.history, step, self.lake.kind) {
+                    self.skip("partition_layout", "MySQL fallback to Parquet");
                     return Ok(());
                 }
                 self.compare_layout(step, &remote, Self::layout_rows(&remote))?;
@@ -4499,9 +3541,10 @@ impl Run<'_> {
         let reader = duckdb_session();
         reader
             .execute_batch(&format!(
-                "ATTACH '{}' AS lake (DATA_PATH '{}/', READ_ONLY); USE lake;",
+                "ATTACH '{}' AS lake (DATA_PATH '{}/', READ_ONLY{}); USE lake;",
                 copy.ducklake_uri(),
-                self.lake.data.display()
+                self.lake.data.display(),
+                copy.ducklake_attach_options()
             ))
             .map_err(|e| Mismatch {
                 kind: "duckdb_attach",
@@ -4534,18 +3577,6 @@ impl Run<'_> {
                 continue;
             }
             let column = query.column.as_ref();
-            if let Some(probe) = &query.probe
-                && let Some(column) = column
-                && (known::float_exponent_filter(column.ty, probe)
-                    || known::double_fixed_point_filter(column.ty, probe))
-            {
-                self.skip("duckdb_reads", "DuckDB float constant pruning");
-                continue;
-            }
-            if self.rounded_filter(index, query) {
-                self.skip("duckdb_reads", "official's rounded inlined DOUBLE");
-                continue;
-            }
             if (query.template.contains("WHERE") || query.template.contains("min("))
                 && let Some(column) = column
                 && known::float_special(self.history, step, column)
@@ -4594,11 +3625,6 @@ impl Run<'_> {
                 detail: e.to_string(),
             })?;
         for column in &columns {
-            // The truth holds official's rounded values, not this crate's.
-            if known::inlined_double_text(self.history, index, column) {
-                self.skip("crate_stats_cover", "official's rounded inlined DOUBLE");
-                continue;
-            }
             let covered = self.covers(column, "crate_meta").map_err(|e| Mismatch {
                 kind: "truth",
                 step,
@@ -4632,14 +3658,10 @@ impl Run<'_> {
                     .into_iter()
                     .filter(|row| {
                         let name = row[0].trim_matches('"');
-                        let rounded = columns.iter().any(|c| {
-                            c.name == name && known::inlined_double_text(self.history, index, c)
-                        });
                         let reason = self
                             .owners(name)
                             .iter()
-                            .find_map(|owner| diverged.get(owner).copied())
-                            .or(rounded.then_some("official's rounded inlined DOUBLE"));
+                            .find_map(|owner| diverged.get(owner).copied());
                         if let Some(reason) = reason {
                             skipped.push(reason);
                         }
@@ -4651,7 +3673,30 @@ impl Run<'_> {
             })
         };
         let mut official_rows = filter(&official_stats.0, &mut skipped);
-        let our_rows = filter(&our_stats.0, &mut Vec::new());
+        let mut our_rows = filter(&our_stats.0, &mut Vec::new());
+        // A column official left without bounds for good, where this crate
+        // has them: the two rows are not compared.
+        if let (Ok((_, theirs)), Ok((_, ours))) = (&mut official_rows, &mut our_rows) {
+            let unset: Vec<String> = theirs
+                .iter()
+                .filter(|row| row[3] == "NULL" && row[4] == "NULL")
+                .filter(|row| {
+                    self.owners(row[0].trim_matches('"'))
+                        .iter()
+                        .any(|owner| self.bounds_unset_for_good.contains(owner))
+                })
+                .filter(|row| {
+                    ours.iter()
+                        .any(|ours| ours[0] == row[0] && (ours[3] != "NULL" || ours[4] != "NULL"))
+                })
+                .map(|row| row[0].clone())
+                .collect();
+            for name in &unset {
+                skipped.push("#1377 rewrite leaves a column's bounds unset for good");
+                theirs.retain(|row| &row[0] != name);
+                ours.retain(|row| &row[0] != name);
+            }
+        }
         // A float column that held NaN: a commit merging a file without
         // bounds leaves this crate no row (see `merge_table_column_stats`),
         // where official can keep one. No row claims nothing, so official's
@@ -4689,17 +3734,6 @@ impl Run<'_> {
         }
         compare("column_stats", step, &official_rows, &our_rows)?;
 
-        if let Some(reason) = self.layout_diverged {
-            self.skip("partition_layout", reason);
-            return Ok(());
-        }
-        if known::stale_inlined_partition(self.history, step) {
-            self.skip(
-                "partition_layout",
-                "official's flush of a stale inlined table",
-            );
-            return Ok(());
-        }
         // The Hive directories and partition values of the live files. A
         // directory's value spells each character outside
         // `[A-Za-z0-9-_.:]` as `_` where official percent-encodes it (see
@@ -4955,14 +3989,17 @@ impl Run<'_> {
             let reader = duckdb_session();
             reader
                 .execute_batch(&format!(
-                    "ATTACH '{}' AS lake (DATA_PATH '{}/', READ_ONLY); USE lake;",
+                    "ATTACH '{}' AS lake (DATA_PATH '{}/', READ_ONLY{}); USE lake;",
                     copy.ducklake_uri(),
-                    self.lake.data.display()
+                    self.lake.data.display(),
+                    copy.ducklake_attach_options()
                 ))
                 .map_err(|e| failed(&window, e.to_string()))?;
-            let cells = self.cells(steps);
+            let signless = self.signless(steps);
             let read = |sql: String| {
-                sorted_rows(Official::rows(&reader, &sql).map(|rows| normalize_cells(rows, &cells)))
+                sorted_rows(
+                    Official::rows(&reader, &sql).map(|rows| signless_zeros(rows, &signless)),
+                )
             };
             let at_head = read(format!("SELECT rowid, {} FROM t", list(&columns)));
             let official_mark = read(format!(
@@ -5162,57 +4199,6 @@ impl Run<'_> {
     }
 }
 
-/// The columns whose cells compare normalized, by name (every column for
-/// `*`).
-#[derive(Default)]
-struct Cells {
-    /// `-0.0` reads as `0.0`.
-    signless: Vec<String>,
-    /// A double reads as official's inlined writes round it
-    /// ([`known::duckdb_decimal_double`]).
-    rounded: Vec<String>,
-    /// The canonical cells of the values those writes rounded
-    /// ([`known::inlined_double_keys`]): only such a cell is rounded.
-    rounded_keys: Vec<String>,
-}
-
-/// `rows` with the cells of [`Cells`]' columns normalized, sorted again.
-fn normalize_cells(
-    rows: (Vec<String>, Vec<Vec<String>>),
-    cells: &Cells,
-) -> (Vec<String>, Vec<Vec<String>>) {
-    let rows = signless_zeros(rows, &cells.signless);
-    if cells.rounded.is_empty() {
-        return rows;
-    }
-    let (names, rows) = rows;
-    let all = cells.rounded.iter().any(|c| c == "*");
-    let chosen: Vec<bool> = names
-        .iter()
-        .map(|name| all || cells.rounded.contains(name))
-        .collect();
-    let mut rows: Vec<Vec<String>> = rows
-        .into_iter()
-        .map(|row| {
-            row.into_iter()
-                .enumerate()
-                .map(|(index, cell)| {
-                    let key = known::duckdb_decimal_double(&cell);
-                    if chosen.get(index).copied().unwrap_or(all)
-                        && cells.rounded_keys.contains(&key)
-                    {
-                        key
-                    } else {
-                        cell
-                    }
-                })
-                .collect()
-        })
-        .collect();
-    rows.sort();
-    (names, rows)
-}
-
 /// `rows` with each `-0.0` cell of the named columns (every column for
 /// `*`) read as `0.0`, sorted again.
 fn signless_zeros(
@@ -5247,8 +4233,8 @@ fn signless_zeros(
 }
 
 /// `rows` without its `rowid` column, sorted again, when `blind`. A change
-/// feed's update pairs are then a deletion and an insertion: official pairs
-/// them by row id, which its merge renumbered.
+/// feed's update pairs are then a deletion and an insertion: a feed pairs
+/// them by row id, which the two sides no longer share.
 fn without_row_ids(
     (names, rows): (Vec<String>, Vec<Vec<String>>),
     blind: bool,
@@ -5403,9 +4389,7 @@ async fn run_history_tallied(
         record,
         stats_diverged: Default::default(),
         table_stats_diverged: None,
-        official_failed: Default::default(),
-        blind: false,
-        layout_diverged: None,
+        bounds_unset_for_good: Default::default(),
         rewrite_grouped: None,
         tally: Default::default(),
     };
@@ -5429,15 +4413,7 @@ async fn run_history_tallied(
         match (&official_result, &ours) {
             (Ok(()), Ok(())) => {},
             (Err(official), Err(crate_error)) => {
-                // A NUL byte in a partition value: official's flush fails to
-                // parse its own SQL (`known::nul_partition_parser_error`) where
-                // PostgreSQL refuses the value (`known::postgres_nul_partition`).
-                // Both refuse the step.
-                let nul_refusals = known::nul_partition_parser_error(history, step, official)
-                    && known::postgres_nul_partition(history, step, run.lake.kind, crate_error);
-                if nul_refusals {
-                    run.skip("step outcome", "NUL partition value refused on both");
-                } else if error_class(official) != error_class(crate_error) {
+                if error_class(official) != error_class(crate_error) {
                     return Err(Mismatch {
                         kind: "outcome",
                         step,
@@ -5460,77 +4436,6 @@ async fn run_history_tallied(
                     "PostgreSQL NUL partition value: undone on official",
                 );
             },
-            (Err(error), Ok(()))
-                if matches!(history.steps[step], Step::Flush | Step::Checkpoint)
-                    && known::nul_partition_parser_error(history, step, error) =>
-            {
-                // A flush changes no row: the catalogs hold the same rows,
-                // laid out apart from here on.
-                let reason = "official's flush refused a NUL partition value";
-                run.official_failed.insert(step);
-                run.layout_diverged = Some(reason);
-                run.table_stats_diverged = Some(reason);
-                for column in history.columns_at(step) {
-                    run.stats_diverged.entry(column.name).or_insert(reason);
-                }
-                run.skip("step outcome", reason);
-            },
-            (Err(error), Ok(()))
-                if known::stale_inlined_table(history, step, error, run.lake.kind)
-                    || known::nul_partition_parser_error(history, step, error) =>
-            {
-                // Official refused the rows this crate committed: delete them
-                // again, so both catalogs hold the same rows. Row ids,
-                // statistics and the feeds over this step no longer compare.
-                let Step::Insert(rows) = &history.steps[step] else {
-                    unreachable!("the model matches inserts only");
-                };
-                let ids = rows
-                    .iter()
-                    .map(|(id, _)| id.to_string())
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                run.lake
-                    .sql(&format!("DELETE FROM lake.main.t WHERE id IN ({ids})"))
-                    .await
-                    .map_err(|e| Mismatch {
-                        kind: "outcome",
-                        step,
-                        detail: format!("undoing the insert official refused: {e}"),
-                    })?;
-                run.official_failed.insert(step);
-                run.blind = true;
-                run.table_stats_diverged = Some("insert official refused, undone");
-                for column in history.columns_at(step) {
-                    run.stats_diverged
-                        .entry(column.name)
-                        .or_insert("insert official refused, undone");
-                }
-                run.stats_diverged
-                    .entry("id".to_string())
-                    .or_insert("insert official refused, undone");
-                run.skip(
-                    "step outcome",
-                    "official refused the insert: undone on the crate",
-                );
-            },
-            (Err(error), Ok(()))
-                if known::stats_recompute_error(history, step, error)
-                    || known::max_timestamptz_recompute_error(history, step, error) =>
-            {
-                // A rewrite changes no row: the catalogs still hold the same
-                // rows, laid out apart from here on (official keeps the files
-                // this crate rewrote or dropped), and the change feeds over
-                // this step differ.
-                run.official_failed.insert(step);
-                let reason = if known::stats_recompute_error(history, step, error) {
-                    "#1490 official rewrite fails"
-                } else {
-                    "official rewrite fails on the greatest TIMESTAMPTZ"
-                };
-                run.layout_diverged = Some(reason);
-                run.skip("step outcome", reason);
-            },
             _ => {
                 return Err(Mismatch {
                     kind: "outcome",
@@ -5543,7 +4448,8 @@ async fn run_history_tallied(
             && official_result.is_ok()
         {
             let after = Run::stats_rows(&Metadata::Duckdb(run.official.metadata.clone()));
-            run.note_rewrite_recompute(&before, &after);
+            let rewrote = run.heads.official.last() != Some(&run.official.head());
+            run.note_rewrite_recompute(&before, &after, rewrote);
         }
         run.heads.official.push(run.official.head());
         run.heads.ours.push(run.lake.head().await);
@@ -6538,11 +5444,10 @@ async fn regression_long_string_statistics() {
     check(&history, Kind::Sqlite).await;
 }
 
-/// Official's rewrite fails (#1490) after a column is added while rows are
-/// inlined; this crate's rewrite drops the fully deleted files official
-/// keeps, so the two layouts no longer compare.
+/// A rewrite after a column is added while rows are inlined commits, as
+/// official's does, and the history goes on.
 #[tokio::test(flavor = "multi_thread")]
-async fn regression_layout_after_official_rewrite_fails() {
+async fn regression_rewrite_after_a_column_added_over_inlined_rows() {
     let history = History {
         columns: vec![Col { name: "c0".into(), ty: Ty::TsTz }, Col { name: "c1".into(), ty: Ty::Varchar }, Col { name: "c2".into(), ty: Ty::Ts }, Col { name: "c3".into(), ty: Ty::Double }],
         limit: Some(10),
@@ -6562,13 +5467,11 @@ async fn regression_layout_after_official_rewrite_fails() {
 }
 
 /// #377: this crate's rewrite writes a file per rewritten file where
-/// official packs the survivors into one; the `DELETE` that follows is
-/// inlined against each of this crate's small files, which stay live with no
-/// live row, where official's delete file ends its one larger file. The live
-/// layouts then differ only in files with no live row (shrunk from SQLite
-/// soak seed 6100005). The model fires on that rewrite, and every row-level
-/// comparison still runs; a rewrite of one file, which official also writes
-/// to one file, does not fire it.
+/// official packs the survivors into one (shrunk from SQLite soak seed
+/// 6100005). The `DELETE` of every row that follows ends each file on both
+/// sides, so the layouts compare in full, and so does every row-level
+/// comparison; nor does a rewrite of one file, which official also writes to
+/// one file, fire the model.
 #[tokio::test(flavor = "multi_thread")]
 async fn regression_rewrite_grouping_compares_live_files() {
     const GROUPING: &str =
@@ -6631,15 +5534,14 @@ async fn regression_rewrite_grouping_compares_live_files() {
             .await
             .unwrap_or_else(|m| panic!("{kind:?}: {} at step {}: {}", m.kind, m.step, m.detail));
         let count = |entry: &str| tally.iter().filter(|e| *e == entry).count();
-        // Fires at the `DELETE` after the rewrite only.
-        assert_eq!(count(GROUPING), 1, "{kind:?}: {tally:#?}");
+        assert_eq!(count(GROUPING), 0, "{kind:?}: {tally:#?}");
         assert_eq!(
             count("partition_layout|ran"),
-            grouped.steps.len() - 1,
+            grouped.steps.len(),
             "{kind:?}"
         );
         // Rows, row ids, the change feeds, time travel and both engines'
-        // reads still compare at every step.
+        // reads compare at every step.
         for comparison in
             ["rows", "row ids", "time_travel", "changes", "crate_reads", "crate_reads_at"]
         {
@@ -6671,18 +5573,19 @@ async fn regression_rewrite_grouping_compares_live_files() {
 }
 
 /// Every upstream divergence the harness models, each on its upstream shape,
-/// checked at every snapshot and window: deletions misdated in official's
-/// change feed (#1603), official's rewrite failing on an inlined data table
-/// older than an added column (#1490), the pinned official's merge row
-/// numbering (#1602 and #1605, fixed upstream by #1611),
-/// official's lost statistics (a partitioned NULL file, an unstorable string
-/// bound, a widened column), the `FLOAT` exponent (#1604) and `DOUBLE`
-/// fixed-point filter constants, signless zeros and NaN in Parquet files, and
-/// official's statistics recompute at a rewrite (#1377). Each history asserts
-/// the model it exercises fired, and one official is right on compares in
-/// full. The Docker-only
-/// models (MySQL's Parquet fallback, a NUL PostgreSQL partition value) are in
-/// `regression_mysql` and `regression_multicatalog_created_schema_reads_its_files`.
+/// checked at every snapshot and window: signless zeros and NaN in Parquet
+/// files, and official's statistics recompute at a rewrite (#1377). Each of those histories asserts the model it exercises
+/// fired. Every other history compares in full, with no comparison skipped:
+/// a deletion from a merged or flushed file in the change feed, a rewrite
+/// over an inlined data table older than an added column, a merge's row ids
+/// (of an update's rows, and under a sort order), a partitioned write with a
+/// NULL file, `FLOAT` exponent and `DOUBLE` fixed-point filter constants, a
+/// widened column's bounds, a string bound with a NUL byte or one DuckDB's
+/// writer cannot truncate, and a rewrite over the greatest `TIMESTAMPTZ`
+/// (which compares in full but for the #1377 recompute).
+/// The Docker-only models (MySQL's Parquet fallback, a NUL PostgreSQL
+/// partition value) are in `regression_mysql` and
+/// `regression_multicatalog_created_schema_reads_its_files`.
 #[tokio::test(flavor = "multi_thread")]
 async fn regression_modelled_upstream_divergences() {
     let histories = [
@@ -6743,8 +5646,7 @@ async fn regression_modelled_upstream_divergences() {
             ],
         },
         // A merge of rowid-adjacent files, one of them an update's new row
-        // versions: official numbers the merged rows from the first file's
-        // `row_id_start`, this crate keeps the updated row's embedded id.
+        // versions: the updated row keeps its embedded row id.
         History {
             columns: vec![Col {
                 name: "c0".into(),
@@ -6763,7 +5665,8 @@ async fn regression_modelled_upstream_divergences() {
                 Step::Checkpoint,
             ],
         },
-        // Official's partitioned NULL-file statistics bug, on a map's leaves.
+        // A partitioned write with a file of NULLs: the statistics of a
+        // map's leaves.
         History {
             columns: vec![
                 Col {
@@ -6788,9 +5691,8 @@ async fn regression_modelled_upstream_divergences() {
                 Step::Insert(vec![(35, vec![V::Null, V::Null])]),
             ],
         },
-        // Official's merge renumbers the updated rows, so its change feed
-        // reports the update as a deletion and an insertion; this crate keeps
-        // their row ids and reports update pairs.
+        // A merge keeps the updated rows' row ids, so the change feed reports
+        // the update as update pairs.
         History {
             columns: vec![Col {
                 name: "c1".into(),
@@ -6809,9 +5711,7 @@ async fn regression_modelled_upstream_divergences() {
                 Step::Merge,
             ],
         },
-        // Official drops the file holding a FLOAT value that prints with an
-        // exponent from a filter at that value (duckdb/ducklake#1604); this
-        // crate keeps it.
+        // Filters at FLOAT values that print with an exponent.
         History {
             columns: vec![Col {
                 name: "c3".into(),
@@ -6831,7 +5731,8 @@ async fn regression_modelled_upstream_divergences() {
         ty,
     };
     let more = [
-        // An inlined DOUBLE official stores rounded, read after a column change.
+        // An inlined DOUBLE of 17 significant digits, read after a column
+        // change.
         History {
             columns: vec![col("c0", Ty::Double)],
             limit: None,
@@ -6841,8 +5742,8 @@ async fn regression_modelled_upstream_divergences() {
                 Step::Flush,
             ],
         },
-        // A DOUBLE constant DuckDB reads as a DECIMAL, over a Parquet file
-        // official keeps the value in: compared in full.
+        // A DOUBLE filter constant of 17 significant digits, over Parquet
+        // files.
         History {
             columns: vec![col("c0", Ty::Double)],
             limit: Some(0),
@@ -6851,7 +5752,8 @@ async fn regression_modelled_upstream_divergences() {
                 Step::Insert(vec![(2, vec![V::F(5.0)])]),
             ],
         },
-        // #1603: a deletion from a merged file, misdated in official's feed.
+        // A deletion from a merged file, dated at its own snapshot in the
+        // change feed.
         History {
             columns: vec![col("c1", Ty::Decimal)],
             limit: Some(0),
@@ -6862,7 +5764,7 @@ async fn regression_modelled_upstream_divergences() {
                 Step::Delete(Some(Pred::IsNull("c1".into()))),
             ],
         },
-        // A string bound official cannot store.
+        // A string holding a NUL byte, in a file's bounds.
         History {
             columns: vec![col("c0", Ty::Varchar)],
             limit: Some(0),
@@ -6891,7 +5793,7 @@ async fn regression_modelled_upstream_divergences() {
                 Step::Rewrite,
             ],
         },
-        // A widened column's bounds, dropped and narrowed by the 1.5.5 oracle.
+        // A widened column's bounds across a flush and a later write.
         History {
             columns: vec![col("c2", Ty::Int)],
             limit: Some(10),
@@ -6903,7 +5805,7 @@ async fn regression_modelled_upstream_divergences() {
                 Step::Insert(vec![(2, vec![V::I(5)])]),
             ],
         },
-        // Official's rewrite fails on the greatest TIMESTAMPTZ held inline.
+        // A rewrite over the greatest TIMESTAMPTZ held inline.
         History {
             columns: vec![col("c0", Ty::TsTz)],
             limit: Some(10),
@@ -6918,9 +5820,8 @@ async fn regression_modelled_upstream_divergences() {
                 Step::Rewrite,
             ],
         },
-        // A sorted merge of rowid-adjacent files: the pinned official gives
-        // the rows the sort moves the row ids of their positions, this crate
-        // keeps them (duckdb/ducklake#1611).
+        // A sorted merge of rowid-adjacent files: the rows the sort moves
+        // keep their row ids.
         History {
             columns: vec![col("c0", Ty::Int)],
             limit: Some(0),
@@ -6931,53 +5832,68 @@ async fn regression_modelled_upstream_divergences() {
                 Step::Merge,
             ],
         },
+        // A string maximum DuckDB's writer cannot truncate.
+        History {
+            columns: vec![col("c0", Ty::Varchar)],
+            limit: Some(0),
+            steps: vec![
+                Step::Insert(vec![(1, vec![V::S("é".repeat(140))])]),
+                Step::Insert(vec![(2, vec![V::S("x".into())])]),
+            ],
+        },
     ];
     // The model each history exercises, by the reason its skip records;
-    // none where the shape is one this crate follows official on.
-    let fired: [&[&str]; 16] = [
-        &["#1603 misdated partial-file deletion"],
-        &["#1603 misdated partial-file deletion"],
-        &["#1490 official rewrite fails"],
-        &["#1611 merge row ids of the pinned official"],
-        &["official stats: partitioned NULL file"],
-        &["#1611 merge row ids of the pinned official"],
-        &["#1604 float exponent"],
-        &["official stats: rounded inlined DOUBLE", "double fixed-point constant"],
+    // none where the history compares in full.
+    let fired: [&[&str]; 17] = [
         &[],
-        &["#1603 misdated partial-file deletion"],
-        &["official stats: unstored bound"],
+        &[],
+        &[],
+        &[],
+        &[],
+        &[],
+        &[],
+        &[],
+        &[],
+        &[],
+        &[],
         &["official stats: NaN-only write", "crate footer NaN/-0.0"],
         &["#1377 rewrite recomputes"],
-        &["official stats: widened column"],
-        &["official rewrite fails on the greatest TIMESTAMPTZ"],
-        &["#1611 merge row ids of the pinned official"],
+        &[],
+        &["#1377 rewrite recomputes"],
+        &[],
+        &[],
     ];
+    // Every history runs, so one that fails does not hide the others.
+    let mut failures = Vec::new();
     for (index, (history, models)) in histories.iter().chain(&more).zip(fired).enumerate() {
-        let tally = run_history_tallied(history, &Backend::Sqlite, 0, true, false)
-            .await
-            .unwrap_or_else(|m| {
-                panic!(
+        let tally = match run_history_tallied(history, &Backend::Sqlite, 0, true, false).await {
+            Ok(tally) => tally,
+            Err(m) => {
+                failures.push(format!(
                     "history {index}: {} at step {}: {}",
                     m.kind, m.step, m.detail
-                )
-            });
+                ));
+                continue;
+            },
+        };
         let skipped: Vec<&String> = tally.iter().filter(|t| t.contains("|skipped: ")).collect();
         for model in models {
-            assert!(
-                skipped.iter().any(|t| t.contains(model)),
-                "history {index}: `{model}` did not fire: {skipped:?}"
-            );
+            if !skipped.iter().any(|t| t.contains(model)) {
+                failures.push(format!(
+                    "history {index}: `{model}` did not fire: {skipped:?}"
+                ));
+            }
         }
-        if models.is_empty() {
-            assert!(skipped.is_empty(), "history {index}: {skipped:?}");
+        if models.is_empty() && !skipped.is_empty() {
+            failures.push(format!("history {index}: {skipped:?}"));
         }
     }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 /// A filter on a `DOUBLE` column at a constant whose shortest text is
-/// fixed-point with 17 digits finds no row in official's catalog (DuckDB reads
-/// the constant as a `DECIMAL`) and every row that matches in this crate's,
-/// on both embedded backends.
+/// fixed-point with 17 digits finds every row that matches, as official's
+/// does, on both embedded backends.
 #[tokio::test(flavor = "multi_thread")]
 async fn double_fixed_point_filters_find_their_rows() {
     let history = History {
@@ -7022,19 +5938,13 @@ async fn double_fixed_point_filters_find_their_rows() {
             &format!("SELECT count(*) FROM t WHERE {filter}"),
         )
         .unwrap();
-        // The upstream bug is still there to diverge from; when it is fixed,
-        // drop `known::double_fixed_point_filter`.
-        assert_eq!(
-            theirs,
-            vec![vec!["0".to_string()]],
-            "official now finds the row"
-        );
+        assert_eq!(theirs, ours, "{:?}", backend.kind());
     }
 }
 
-/// duckdb/ducklake#1604: a filter on a `FLOAT` column at a constant that
-/// prints with an exponent finds no row in official's catalog and every row
-/// that matches in this crate's, on both embedded backends.
+/// A filter on a `FLOAT` column at a constant that prints with an exponent
+/// finds every row that matches, as official's does, on both embedded
+/// backends.
 #[tokio::test(flavor = "multi_thread")]
 async fn float_exponent_filters_find_their_rows() {
     let history = History {
@@ -7076,7 +5986,6 @@ async fn float_exponent_filters_find_their_rows() {
             official.apply(&history, step).unwrap();
             lake.apply(&history, step).await.unwrap();
         }
-        let mut official_wrong = 0;
         for (filter, matches) in filters {
             let (_, rows) = lake
                 .rows(
@@ -7094,7 +6003,7 @@ async fn float_exponent_filters_find_their_rows() {
                 "{:?}: {filter}",
                 backend.kind()
             );
-            let (_, rows) = Official::rows(
+            let (_, theirs) = Official::rows(
                 &official.connection,
                 &format!(
                     "SELECT count(*) FROM t WHERE {}",
@@ -7102,25 +6011,15 @@ async fn float_exponent_filters_find_their_rows() {
                 ),
             )
             .unwrap();
-            if rows != vec![vec![matches.to_string()]] {
-                official_wrong += 1;
-            }
+            assert_eq!(theirs, rows, "{:?}: {filter}", backend.kind());
         }
-        // The upstream bug is still there to diverge from; when it is fixed,
-        // drop `known::float_exponent_filter`.
-        assert!(
-            official_wrong > 0,
-            "official now answers every filter right"
-        );
     }
 }
 
 /// A merge keeps the row id the new row version an `UPDATE` wrote embedded,
-/// as upstream main does since duckdb/ducklake#1611. The pinned official
-/// predates that fix and numbers it from the first file's `row_id_start`,
-/// because the files' catalog ranges are adjacent (duckdb/ducklake#1605).
+/// as official's does, although the files' catalog ranges are adjacent.
 #[tokio::test(flavor = "multi_thread")]
-async fn merge_keeps_an_updated_rows_row_id_where_the_pinned_official_renumbers_it() {
+async fn merge_keeps_an_updated_rows_row_id() {
     let dir = tempfile::TempDir::new().unwrap();
     let history = History {
         columns: vec![Col {
@@ -7163,17 +6062,13 @@ async fn merge_keeps_an_updated_rows_row_id_where_the_pinned_official_renumbers_
     let (_, theirs) =
         Official::rows(&official.connection, "SELECT rowid, id FROM t ORDER BY id").unwrap();
     assert_eq!(ours, vec![vec!["0", "12"], vec!["2", "36"]]);
-    // The pinned official predates duckdb/ducklake#1611; once the pin
-    // includes it, official keeps row id 0 too.
-    assert_eq!(theirs, vec![vec!["1", "12"], vec!["2", "36"]]);
+    assert_eq!(theirs, ours);
 }
 
-/// duckdb/ducklake#1406: a flush after a rewrite that retired a file with a
-/// delete file and an inlined deletion leaves official reading the retired
-/// file twice at the inlined deletion's snapshot, and repeating an earlier
-/// deletion in the change feed at the rewrite. This crate reads the rows that
-/// snapshot held and reports no deletion at the rewrite, on both embedded
-/// backends.
+/// A flush after a rewrite that retired a file with a delete file and an
+/// inlined deletion: the inlined deletion's snapshot still reads the rows it
+/// held, and the change feed reports no deletion at the rewrite, as
+/// official's does, on both embedded backends.
 #[tokio::test(flavor = "multi_thread")]
 async fn rewrite_then_flush_keeps_earlier_snapshots() {
     let history = History {
@@ -7222,25 +6117,17 @@ async fn rewrite_then_flush_keeps_earlier_snapshots() {
             .await
             .unwrap();
         assert_eq!(ours, expected, "{:?}", backend.kind());
-        // Unordered: the debug build of DuckDB asserts when an `ORDER BY`
-        // meets official's resurrected rows outside the table's bounds.
-        let (_, mut theirs) = Official::rows(
+        let (_, theirs) = Official::rows(
             &official.connection,
-            &format!("SELECT id FROM t AT (VERSION => {})", heads.official[4]),
+            &format!(
+                "SELECT id FROM t AT (VERSION => {}) ORDER BY id",
+                heads.official[4]
+            ),
         )
         .unwrap();
-        theirs.sort_by_key(|row| row[0].parse::<i64>().unwrap());
-        // The upstream bug is still there to diverge from; when the oracle
-        // has the fix, drop `known::overlapping_delete_files` and
-        // `known::overlapping_delete_files_retired_in`.
-        assert_ne!(theirs, expected, "official now reads the snapshot right");
-        assert!(known::overlapping_delete_files(
-            &official.connection,
-            heads.official[4]
-        ));
-        // The rewrite (index 5 of the heads) deleted no row: this crate's
-        // change feed over it reports none; official's repeats the deletion
-        // its ended delete file records.
+        assert_eq!(theirs, expected, "{:?}", backend.kind());
+        // The rewrite (index 5 of the heads) deleted no row: the change feed
+        // over it reports none.
         let deletes = "change_type = 'delete'";
         let (_, ours) = lake
             .rows(
@@ -7262,22 +6149,14 @@ async fn rewrite_then_flush_keeps_earlier_snapshots() {
             ),
         )
         .unwrap();
-        assert_ne!(theirs, vec![vec!["0".to_string()]]);
-        assert!(known::overlapping_delete_files_retired_in(
-            &official.connection,
-            heads.official[5],
-            heads.official[5]
-        ));
+        assert_eq!(theirs, ours, "{:?}", backend.kind());
         check(&history, backend.kind()).await;
     }
 }
 
-/// duckdb/ducklake#1406, seed 7400355 shrunk: a checkpoint flushes the
-/// inlined deletions of a file a rewrite retired to a backdated delete file
-/// that lacks the deletions of the file's earlier delete file. In every
-/// window starting after it begins, official reports the earlier file's
-/// deletions, dated at its begin_snapshot; this crate reports none. The model
-/// fires there, and not in a window before the backdated file begins.
+/// Seed 7400355 shrunk: a checkpoint flushes the inlined deletions of a file
+/// a rewrite retired. A change-feed window starting after the checkpoint
+/// reports none of the retired file's deletions, as official's does.
 #[tokio::test(flavor = "multi_thread")]
 async fn rewrite_checkpoint_backdated_delete_file_later_windows() {
     let history = History {
@@ -7352,19 +6231,7 @@ async fn rewrite_checkpoint_backdated_delete_file_later_windows() {
             ),
         )
         .unwrap();
-        // The upstream bug is still there to diverge from.
-        assert_eq!(theirs, vec![vec!["12".to_string()]], "official's feed");
-        assert!(known::overlapping_delete_files_retired_in(
-            &official.connection,
-            oa,
-            ob
-        ));
-        // The first insert's window precedes both delete files.
-        assert!(!known::overlapping_delete_files_retired_in(
-            &official.connection,
-            heads.official[0] + 1,
-            heads.official[1]
-        ));
+        assert_eq!(theirs, ours, "{:?}", backend.kind());
         check(&history, backend.kind()).await;
     }
 }
@@ -7498,10 +6365,10 @@ async fn regression_retirement_pairs_each_join_match() {
     check(&history, Kind::Duckdb).await;
 }
 
-/// The 1.5.5 oracle drops a widened column's table-wide bounds at a flush
-/// (`known::widened`), also when no row is left for them to cover.
+/// A widened column's table-wide bounds across a flush that leaves no row
+/// for them to cover, as official keeps them.
 #[tokio::test(flavor = "multi_thread")]
-async fn regression_widened_bounds_dropped_with_no_rows_left() {
+async fn regression_widened_bounds_with_no_rows_left() {
     let history = History {
         columns: vec![Col {
             name: "c3".into(),
@@ -7685,8 +6552,8 @@ async fn regression_mysql() {
             Step::Delete(Some(Pred::IdEq(2))),
         ],
     };
-    // An insert after a column was added at limit 0 (duckdb/ducklake#1606):
-    // refused as official refuses it, unless MySQL writes it to Parquet.
+    // An insert after a column was added at limit 0, inlined or (a value
+    // MySQL's inlined columns cannot hold) written to Parquet.
     let stale = |value: V| History {
         columns: vec![Col {
             name: "c0".into(),
@@ -7785,8 +6652,8 @@ async fn regression_multicatalog_created_schema_reads_its_files() {
             mismatch.kind, mismatch.step, mismatch.detail
         );
     }
-    // A flush of an inlined NUL partition value: official fails to parse its
-    // own SQL, and PostgreSQL refuses the value.
+    // A flush of an inlined NUL partition value: PostgreSQL refuses the value
+    // official flushes, and the flush is undone on official.
     let history = History {
         columns: vec![Col {
             name: "c0".into(),
@@ -8029,136 +6896,8 @@ fn known_models_fire_only_on_their_shapes() {
         steps,
     };
 
-    // duckdb/ducklake#1604: a FLOAT constant printed with an exponent.
-    assert!(known::float_exponent_filter(Ty::Float, &V::R(1e20)));
-    assert!(known::float_exponent_filter(Ty::Float, &V::R(1e-7)));
-    assert!(!known::float_exponent_filter(Ty::Float, &V::R(2.5)));
-    assert!(!known::float_exponent_filter(Ty::Float, &V::R(0.0)));
-    assert!(!known::float_exponent_filter(Ty::Double, &V::F(1e20)));
-
-    // A DOUBLE constant whose fixed-point text has more than 15 digits.
-    assert!(known::double_fixed_point_filter(
-        Ty::Double,
-        &V::F(0.48024702758086213)
-    ));
-    assert!(!known::double_fixed_point_filter(Ty::Double, &V::F(0.5)));
-    assert!(!known::double_fixed_point_filter(Ty::Double, &V::F(1e20)));
-    assert!(!known::double_fixed_point_filter(
-        Ty::Double,
-        &V::F(1.2345678901234567e-300)
-    ));
-    assert!(!known::double_fixed_point_filter(
-        Ty::Float,
-        &V::F(0.48024702758086213)
-    ));
-
-    // Official's inlined DOUBLE rounded through DuckDB's DECIMAL reading.
-    assert_eq!(
-        known::duckdb_decimal_double("0.48024702758086213"),
-        known::duckdb_decimal_double("0.4802470275808622")
-    );
-    assert_eq!(
-        known::duckdb_decimal_double("-0.0072002474755199644"),
-        known::duckdb_decimal_double("-0.007200247475519964")
-    );
-    assert_eq!(
-        known::duckdb_decimal_double("0.0030294917796618898"),
-        known::duckdb_decimal_double("0.00302949177966189")
-    );
-    assert_eq!(known::duckdb_decimal_double("0.0"), "0.0");
-    assert_eq!(known::duckdb_decimal_double("NULL"), "NULL");
-    let (d0, d1) = (col("d0", Ty::Double), col("d1", Ty::Double));
-    let written = vec![Step::Insert(vec![(1, vec![V::F(0.48024702758086213), V::F(0.5)])])];
-    let inlined = History {
-        limit: Some(10),
-        ..history(vec![d0.clone(), d1.clone()], written.clone())
-    };
-    assert!(!known::inlined_double_text(&inlined, 0, &d0));
-    assert!(known::inlined_double_text(&inlined, 1, &d0));
-    assert!(!known::inlined_double_text(&inlined, 1, &d1));
-    // Only the value official rounded is named: another cell of the column
-    // compares exactly.
-    let keys = known::inlined_double_keys(&inlined, 1, &d0);
-    assert_eq!(
-        keys,
-        vec![known::duckdb_decimal_double("0.4802470275808622")]
-    );
-    assert!(!keys.contains(&known::duckdb_decimal_double("0.48024702758086")));
-    // A Parquet write keeps the value: limit 0, or more rows than the limit.
-    let parquet = history(vec![d0.clone(), d1.clone()], written);
-    assert!(!known::inlined_double_text(&parquet, 1, &d0));
-    let wide = History {
-        limit: Some(1),
-        ..history(
-            vec![d0.clone()],
-            vec![Step::Insert(vec![
-                (1, vec![V::F(0.48024702758086213)]),
-                (2, vec![V::F(0.5)]),
-            ])],
-        )
-    };
-    assert!(!known::inlined_double_text(&wide, 1, &d0));
-    // An update under a limit raised since inlines.
-    let updated = history(
-        vec![d0.clone()],
-        vec![
-            Step::Insert(vec![(1, vec![V::F(0.5)])]),
-            Step::Limit(10),
-            Step::Update {
-                column: "d0".into(),
-                ty: Ty::Double,
-                value: V::F(0.48024702758086213),
-                pred: Pred::IdEq(1),
-            },
-        ],
-    );
-    assert!(!known::inlined_double_text(&updated, 2, &d0));
-    assert!(known::inlined_double_text(&updated, 3, &d0));
-    // A Parquet value an update of another column inlines again.
-    let reinlined = history(
-        vec![d0.clone(), d1.clone()],
-        vec![
-            Step::Insert(vec![(1, vec![V::F(0.48024702758086213), V::F(0.5)])]),
-            Step::Limit(10),
-            Step::Update {
-                column: "d1".into(),
-                ty: Ty::Double,
-                value: V::F(1.5),
-                pred: Pred::IdEq(1),
-            },
-        ],
-    );
-    assert!(!known::inlined_double_text(&reinlined, 2, &d0));
-    assert!(known::inlined_double_text(&reinlined, 3, &d0));
-    assert!(!known::inlined_double_text(&reinlined, 3, &d1));
-
-    // Official's lost bounds: a partitioned multi-file write with a NULL file.
-    let c0 = col("c0", Ty::BigInt);
-    let partitioned = history(
-        vec![c0.clone()],
-        vec![
-            Step::Partition(Some(("c0".into(), Transform::Identity))),
-            Step::Insert(vec![(1, vec![V::Null]), (2, vec![V::I(4)])]),
-        ],
-    );
-    assert_eq!(
-        known::lost_bounds(&partitioned, 1, &c0),
-        Some("official stats: partitioned NULL file")
-    );
-    let unpartitioned = history(
-        vec![c0.clone()],
-        vec![Step::Insert(vec![(1, vec![V::Null]), (2, vec![V::I(4)])])],
-    );
-    assert_eq!(known::lost_bounds(&unpartitioned, 0, &c0), None);
-    let no_null = history(
-        vec![c0.clone()],
-        vec![
-            Step::Partition(Some(("c0".into(), Transform::Identity))),
-            Step::Insert(vec![(1, vec![V::I(3)]), (2, vec![V::I(4)])]),
-        ],
-    );
-    assert_eq!(known::lost_bounds(&no_null, 1, &c0), None);
     // A float write holding NaN where official stores no bounds.
+    let c0 = col("c0", Ty::BigInt);
     let f0 = col("f0", Ty::Double);
     let nan_only = history(
         vec![f0.clone()],
@@ -8175,32 +6914,6 @@ fn known_models_fire_only_on_their_shapes() {
     assert_eq!(known::lost_bounds(&finite, 0, &f0), None);
     assert_eq!(known::lost_bounds(&nan_only, 0, &c0), None);
 
-    // An unstorable string bound, only for the column that held it.
-    let (s0, s1) = (col("s0", Ty::Varchar), col("s1", Ty::Varchar));
-    let unstored = history(
-        vec![s0.clone(), s1.clone()],
-        vec![Step::Insert(vec![(1, vec![V::S("a\0b".into()), V::S("x".into())])])],
-    );
-    assert!(known::unstored_column(&unstored, 0, &s0));
-    assert!(!known::unstored_column(&unstored, 0, &s1));
-    assert!(known::unstored_value(&V::S("é".repeat(140))));
-    assert!(!known::unstored_value(&V::S(format!(
-        "{}z",
-        "b".repeat(300)
-    ))));
-
-    // A widened column, only that one.
-    let (w, other) = (col("w", Ty::Int), col("o", Ty::Int));
-    let widened = history(
-        vec![w.clone(), other.clone()],
-        vec![Step::Widen("w".into())],
-    );
-    assert_eq!(
-        known::lost_bounds(&widened, 0, &w),
-        Some("official stats: widened column")
-    );
-    assert_eq!(known::lost_bounds(&widened, 0, &other), None);
-
     // -0.0 makes a float column's zeros signless from the step after it.
     let (d, e) = (col("d", Ty::Double), col("e", Ty::Double));
     let zeros = history(
@@ -8216,215 +6929,12 @@ fn known_models_fire_only_on_their_shapes() {
     assert!(known::float_special(&zeros, 1, &d));
     assert!(!known::float_special(&zeros, 1, &e));
 
-    // The rewrite-repeats sibling of #1571: a deletion of an earlier step
-    // repeated exactly twice in a window holding a rewrite.
-    let rewrite = history(
-        vec![c0.clone()],
-        vec![Step::Delete(Some(Pred::IdEq(1))), Step::Rewrite],
-    );
-    let row = |s: &str, kind: &str| vec![s.to_string(), "0".to_string(), kind.to_string()];
-    let repeated = (
-        vec!["snapshot_id".into(), "rowid".into(), "change_type".into()],
-        vec![row("step1", "\"delete\""), row("step1", "\"delete\"")],
-    );
-    let ((_, rows), fired) = known::rewrite_repeats(&rewrite, (0, 2), repeated.clone());
-    assert!(fired);
-    assert_eq!(rows.len(), 1);
-    let ((_, rows), fired) = known::rewrite_repeats(&rewrite, (0, 1), repeated.clone());
-    assert!(!fired, "no rewrite in the window");
-    assert_eq!(rows.len(), 2);
-    let inserts = (
-        repeated.0.clone(),
-        vec![row("step1", "\"insert\""), row("step1", "\"insert\"")],
-    );
-    assert!(!known::rewrite_repeats(&rewrite, (0, 2), inserts).1);
-
-    // An inlined table older than the live spec: a widening's out-of-range
-    // insert, and a partition spec's flush layout.
-    let stale = history(
-        vec![col("c2", Ty::Int)],
-        vec![
-            Step::Insert(vec![(1, vec![V::I(1)])]),
-            Step::Widen("c2".into()),
-            Step::Limit(10),
-            Step::Insert(vec![(2, vec![V::I(i64::MAX)])]),
-        ],
-    );
-    let refused = "can't be cast because the value is out of range for the destination type";
-    assert!(known::stale_inlined_table(&stale, 3, refused, Kind::Sqlite));
-    assert!(!known::stale_inlined_table(
-        &stale,
-        0,
-        refused,
-        Kind::Sqlite
-    ));
-    assert!(!known::stale_inlined_table(
-        &stale,
-        3,
-        "Conflict",
-        Kind::Sqlite
-    ));
-    // A column added at limit 0 (duckdb/ducklake#1606): refused on every
-    // backend, except where MySQL writes the insert to Parquet.
-    let added = |value: V| {
-        history(
-            vec![col("c0", Ty::Date)],
-            vec![
-                Step::AddColumn(col("a1", Ty::Bool), None),
-                Step::Limit(10),
-                Step::Insert(vec![(1, vec![value, V::Null])]),
-            ],
-        )
-    };
-    let supplied = "table ducklake_inlined_data_1_1 has 5 columns but 6 values were supplied";
-    let unheld = added(V::Date(-2_147_483_647));
-    assert!(known::stale_inlined_table(
-        &unheld,
-        2,
-        supplied,
-        Kind::Mysql
-    ));
-    assert!(!known::stale_inlined_table(
-        &unheld,
-        2,
-        supplied,
-        Kind::Sqlite
-    ));
-    assert!(!known::stale_inlined_table(
-        &added(V::Date(19000)),
-        2,
-        supplied,
-        Kind::Mysql
-    ));
-    let partitioned_late = history(
-        vec![col("c2", Ty::Int)],
-        vec![
-            Step::Partition(Some(("c2".into(), Transform::Identity))),
-            Step::Limit(10),
-            Step::Insert(vec![(1, vec![V::I(1)])]),
-            Step::Flush,
-        ],
-    );
-    assert!(!known::stale_inlined_partition(&partitioned_late, 2));
-    assert!(known::stale_inlined_partition(&partitioned_late, 3));
-    let mut eager = partitioned_late.clone();
-    eager.limit = Some(10);
-    eager.steps.remove(1);
-    assert!(
-        !known::stale_inlined_partition(&eager, 2),
-        "the spec got its table"
-    );
-
-    // A merge after an update may number the update's rows either way.
-    let merged = history(
-        vec![c0.clone()],
-        vec![
-            Step::Update {
-                column: "c0".into(),
-                ty: Ty::BigInt,
-                value: V::I(1),
-                pred: Pred::IdEq(1),
-            },
-            Step::Insert(vec![(2, vec![V::I(2)])]),
-            Step::Merge,
-        ],
-    );
-    assert!(!known::merged_update_order(&merged, 1));
-    assert!(known::merged_update_order(&merged, 2));
-    let merge_first = history(vec![c0.clone()], vec![Step::Merge, Step::Delete(None)]);
-    assert!(!known::merged_update_order(&merge_first, 1));
-    // Only the updated rows may differ in their row ids.
-    let rows = |rows: &[[&str; 3]]| {
-        (
-            vec!["rowid".to_string(), "id".to_string(), "c0".to_string()],
-            rows.iter()
-                .map(|r| r.iter().map(|c| c.to_string()).collect())
-                .collect::<Vec<Vec<String>>>(),
-        )
-    };
-    let official = rows(&[["0", "1", "a"], ["1", "2", "b"], ["2", "3", "c"]]);
-    let swapped = rows(&[["1", "1", "a"], ["0", "2", "b"], ["2", "3", "c"]]);
-    let ids = |ids: &[i64]| Some(ids.iter().copied().collect());
-    assert!(known::row_ids_traded(&official, &swapped, &ids(&[1, 2])));
-    assert!(known::row_ids_traded(&official, &swapped, &None));
-    // A row outside the update.
-    assert!(!known::row_ids_traded(&official, &swapped, &ids(&[1])));
-    // A cell that differs.
-    assert!(!known::row_ids_traded(
-        &official,
-        &rows(&[["1", "1", "a"], ["0", "2", "x"], ["2", "3", "c"]]),
-        &None
-    ));
-    assert!(!known::row_ids_traded(&official, &official, &None));
-    // The ids an update a merge followed wrote: by id, or any row.
-    let by_id = history(
-        vec![c0.clone()],
-        vec![
-            Step::Insert(vec![(1, vec![V::Null]), (5, vec![V::Null])]),
-            Step::Update {
-                column: "c0".into(),
-                ty: Ty::BigInt,
-                value: V::I(1),
-                pred: Pred::IdLt(3),
-            },
-            Step::Merge,
-        ],
-    );
-    assert_eq!(known::merged_update_ids(&by_id, 1), None);
-    assert_eq!(known::merged_update_ids(&by_id, 2), Some(ids(&[1])));
-
-    // Official's rows at a maintenance step are dropped only where this
-    // crate reports none there.
-    let row = |s: &str, kind: &str| vec![s.to_string(), "7".to_string(), kind.to_string()];
-    let names = vec!["snapshot_id".to_string(), "rowid".to_string(), "change_type".to_string()];
-    let official = (
-        names.clone(),
-        vec![row("step2", "\"update_preimage\""), row("step1", "\"delete\"")],
-    );
-    let ((_, o), dropped) =
-        known::maintenance_rows(&rewrite, official.clone(), &[row("step1", "\"delete\"")]);
-    assert_eq!((o.len(), dropped), (1, 1));
-    let ((_, o), dropped) = known::maintenance_rows(
-        &rewrite,
-        official,
-        &[row("step2", "\"delete\""), row("step1", "\"delete\"")],
-    );
-    assert_eq!(
-        (o.len(), dropped),
-        (2, 0),
-        "a step this crate reports rows at compares"
-    );
-
-    // #1490: official's rewrite fails on its inlined-aggregate error only.
-    assert!(known::stats_recompute_error(
-        &rewrite,
-        1,
-        "Failed to read inlined-data aggregates"
-    ));
-    assert!(!known::stats_recompute_error(
-        &rewrite,
-        0,
-        "Failed to read inlined-data aggregates"
-    ));
-    assert!(!known::stats_recompute_error(&rewrite, 1, "Conflict"));
-
-    // The greatest TIMESTAMPTZ, held inline, fails official's rewrite.
-    let max_tstz = "Failed to cast value: timestamp field value out of range: \
-                    \"294247-01-10 04:00:54.776806+00\"";
-    let zoned = history(
-        vec![col("c0", Ty::TsTz)],
-        vec![Step::Delete(Some(Pred::IdEq(1))), Step::Rewrite],
-    );
-    assert!(known::max_timestamptz_recompute_error(&zoned, 1, max_tstz));
-    assert!(!known::max_timestamptz_recompute_error(&zoned, 0, max_tstz));
-    assert!(!known::max_timestamptz_recompute_error(
-        &rewrite, 1, max_tstz
-    ));
-    assert!(!known::max_timestamptz_recompute_error(
-        &zoned, 1, "Conflict"
-    ));
-
     // A NUL byte in a PostgreSQL partition value.
+    let s0 = col("s0", Ty::Varchar);
+    let unpartitioned = history(
+        vec![s0.clone()],
+        vec![Step::Insert(vec![(1, vec![V::S("a\0b".into())])])],
+    );
     let nul = history(
         vec![s0.clone()],
         vec![
@@ -8445,24 +6955,11 @@ fn known_models_fire_only_on_their_shapes() {
         "0x00"
     ));
     assert!(!known::postgres_nul_partition(
-        &unstored,
+        &unpartitioned,
         0,
         Kind::Multicatalog,
         "0x00"
     ));
-
-    // The 1.5.5 oracle's SQL for a NUL partition value does not parse.
-    let parse = "Parser Error: unterminated quoted string at or near \"'a\"";
-    assert!(known::nul_partition_parser_error(&nul, 1, parse));
-    assert!(!known::nul_partition_parser_error(&nul, 1, "Conflict"));
-    assert!(
-        !known::nul_partition_parser_error(&unstored, 0, parse),
-        "unpartitioned"
-    );
-    let mut flushed = nul.clone();
-    flushed.steps.push(Step::Flush);
-    assert!(known::nul_partition_parser_error(&flushed, 2, parse));
-    assert!(!known::nul_partition_parser_error(&flushed, 0, parse));
 
     // MySQL's fallback to Parquet for a value its inlined columns cannot hold.
     let nan = history(
@@ -8474,11 +6971,11 @@ fn known_models_fire_only_on_their_shapes() {
     assert!(!known::mysql_fallback(&zeros, 1, Kind::Mysql));
 }
 
-/// The catalog-read models fire on official's catalog where the upstream bug
-/// is, and not on the same history without its trigger: #1603's misdated
-/// deletions, and #1377's statistics recompute at a rewrite.
+/// Official's rewrite after a delete recomputes its table-wide statistics
+/// (#1377), which the harness reads from official's catalog; a merge keeps
+/// them.
 #[test]
-fn known_catalog_models_fire_only_on_their_shapes() {
+fn officials_rewrite_recomputes_statistics_and_its_merge_keeps_them() {
     let run = |steps: Vec<Step>| {
         let dir = tempfile::TempDir::new().unwrap();
         let data = dir.path().join("official_data");
@@ -8506,67 +7003,19 @@ fn known_catalog_models_fire_only_on_their_shapes() {
                 official.metadata.clone(),
             )));
         }
-        let misdated = known::misdated_delete_snapshots(&official.connection).unwrap();
-        (dir, misdated, stats)
+        (dir, stats)
     };
     let insert = |id: i64, value: V| Step::Insert(vec![(id, vec![value])]);
-    // The repro: two files merged, then a row deleted to a delete file
-    // without per-row snapshots. Only the deletion's snapshot is named: a
-    // window holding the insert alone reads right.
-    let (_dir, misdated, _) = run(vec![
-        insert(2, V::Null),
-        insert(3, V::D(6847)),
-        Step::Merge,
-        Step::Delete(Some(Pred::IsNull("c1".into()))),
-    ]);
-    assert_eq!(misdated.len(), 1, "{misdated:?}");
-    assert!(misdated[0] == [5] || misdated[0] == [4], "{misdated:?}");
-    // Without the merge the deleted file has no `partial_max`.
-    let (_dir, misdated, _) = run(vec![
-        insert(2, V::Null),
-        insert(3, V::D(6847)),
-        Step::Delete(Some(Pred::IsNull("c1".into()))),
-    ]);
-    assert!(misdated.is_empty(), "{misdated:?}");
-    // A flush of inlined rows deleted at several snapshots writes a delete
-    // file with per-row snapshots, which official reads right in every
-    // window, also those after its begin_snapshot.
-    let (_dir, misdated, _) = run(vec![
-        Step::Limit(100),
-        Step::Insert((1..=3).map(|id| (id, vec![V::D(id)])).collect()),
-        Step::Delete(Some(Pred::IdEq(1))),
-        Step::Delete(Some(Pred::IdEq(2))),
-        Step::Flush,
-        Step::Delete(Some(Pred::IdEq(3))),
-    ]);
-    assert!(misdated.is_empty(), "{misdated:?}");
-    // A row updated while inlined is flushed as two versions under one row
-    // id; deleting it later names the pair of the two deletions.
-    let (_dir, misdated, _) = run(vec![
-        Step::Limit(100),
-        Step::Insert((1..=3).map(|id| (id, vec![V::D(id)])).collect()),
-        Step::Update {
-            column: "c1".into(),
-            ty: Ty::Decimal,
-            value: V::D(9),
-            pred: Pred::IdEq(3),
-        },
-        Step::Flush,
-        Step::Delete(Some(Pred::IdEq(3))),
-    ]);
-    assert_eq!(misdated.len(), 1, "{misdated:?}");
-    assert_eq!(misdated[0].len(), 2, "{misdated:?}");
-
     // A rewrite after a delete recomputes official's statistics; a merge
     // does not.
     let rows = |stats: &(Rows, Rows)| stats.0.clone().unwrap().1;
-    let (_dir, _, stats) = run(vec![
+    let (_dir, stats) = run(vec![
         Step::Insert((1..=20).map(|id| (id, vec![V::D(id * 1000)])).collect()),
         Step::Delete(Some(Pred::IdLt(15))),
         Step::Rewrite,
     ]);
     assert_ne!(rows(&stats[2]), rows(&stats[3]), "the rewrite recomputes");
-    let (_dir, _, stats) = run(vec![
+    let (_dir, stats) = run(vec![
         insert(1, V::D(1000)),
         insert(2, V::D(2000)),
         Step::Merge,
@@ -8599,7 +7048,7 @@ async fn regression_double_bound_ties_spelled_as_duckdb() {
 }
 
 /// A partitioned insert whose NULL partition's file is written before a file
-/// holding values keeps the values' table-wide bounds, as upstream main does.
+/// holding values keeps the values' table-wide bounds, as official does.
 #[tokio::test(flavor = "multi_thread")]
 async fn regression_partitioned_null_file_keeps_bounds() {
     for ty in [Ty::BigInt, Ty::TsTz, Ty::Varchar] {
@@ -8729,8 +7178,8 @@ async fn regression_nul_partition_file_keeps_table_bounds() {
     check(&history, Kind::Duckdb).await;
 }
 
-/// Official reports identical update pairs at a rewrite of a flushed file
-/// (the #1571 family), where this crate reports no row.
+/// A rewrite of a flushed file reports no row in the change feeds, as
+/// official's does.
 #[tokio::test(flavor = "multi_thread")]
 async fn regression_rewrite_reports_identical_pairs() {
     let history = History {
@@ -9117,10 +7566,11 @@ async fn regression_file_ids_are_never_reused() {
 }
 
 /// A partitioned write whose files include one holding only NaN of a float
-/// column, merged into statistics that keep no NaN flag, leaves no row with
-/// neither bound (one DuckDB would read as holding no value).
+/// column, merged into statistics that keep no NaN flag, leaves the column's
+/// row with neither bound, as official's does: unknown in a table that holds
+/// rows.
 #[tokio::test(flavor = "multi_thread")]
-async fn regression_nan_only_file_leaves_no_boundless_row() {
+async fn regression_nan_only_file_leaves_bounds_unknown() {
     let history = History {
         columns: vec![
             Col {
@@ -9164,10 +7614,10 @@ async fn regression_flushed_nan_only_column() {
 }
 
 /// A partitioned write whose NaN-only file comes with files holding values
-/// leaves no table-wide row with neither bound, so a later write cannot
-/// narrow it below the values.
+/// leaves a table-wide row with neither bound, which a later write does not
+/// narrow below the values.
 #[tokio::test(flavor = "multi_thread")]
-async fn regression_nan_only_file_leaves_no_narrowable_row() {
+async fn regression_nan_only_file_is_not_narrowed() {
     let history = History {
         columns: vec![
             Col {
@@ -9217,11 +7667,10 @@ async fn regression_zoned_bc_year_partition() {
     }
 }
 
-/// The 1.5.5 oracle's flush of a NUL partition value fails to parse its own
-/// SQL; this crate's commits, and the history goes on with the two catalogs
-/// holding the same rows.
+/// A flush of a NUL partition value commits, as official's does, and the
+/// history goes on.
 #[tokio::test(flavor = "multi_thread")]
-async fn regression_official_nul_partition_flush_fails() {
+async fn regression_nul_partition_flush() {
     let history = History {
         columns: vec![Col {
             name: "c0".into(),
@@ -9251,8 +7700,8 @@ async fn regression_official_nul_partition_flush_fails() {
     check(&history, Kind::Sqlite).await;
 }
 
-/// Official keeps a float row a NaN-only flush merges into; this crate keeps
-/// none (bounds unknown), and that row is not compared.
+/// Official keeps a float row a NaN-only flush merges into, with neither
+/// bound, as this crate does.
 #[tokio::test(flavor = "multi_thread")]
 async fn regression_official_keeps_nan_float_row() {
     let history = History {
@@ -9335,4 +7784,54 @@ async fn regression_rewrite_with_expression_sort_key() {
         ],
     };
     check(&history, Kind::Sqlite).await;
+}
+
+/// A column added or widened, or a partition spec set, while the inlining
+/// limit is `0` gets its inlined data table at the next inlined insert, as
+/// official's does: the insert commits with the new column's value, a value
+/// past the narrower type, or under the new spec, which a flush then lays its
+/// rows out by.
+#[tokio::test(flavor = "multi_thread")]
+async fn regression_column_change_while_inlining_is_off() {
+    let col = |name: &str, ty: Ty| Col {
+        name: name.into(),
+        ty,
+    };
+    let histories = [
+        History {
+            columns: vec![col("c0", Ty::Date)],
+            limit: Some(0),
+            steps: vec![
+                Step::AddColumn(col("a1", Ty::Bool), None),
+                Step::Limit(10),
+                Step::Insert(vec![(36, vec![V::Date(19000), V::Null])]),
+                Step::Flush,
+            ],
+        },
+        History {
+            columns: vec![col("c2", Ty::Int)],
+            limit: Some(0),
+            steps: vec![
+                Step::Insert(vec![(1, vec![V::I(1)])]),
+                Step::Widen("c2".into()),
+                Step::Limit(10),
+                Step::Insert(vec![(2, vec![V::I(i64::MAX)])]),
+                Step::Flush,
+            ],
+        },
+        History {
+            columns: vec![col("c2", Ty::Int)],
+            limit: Some(0),
+            steps: vec![
+                Step::Partition(Some(("c2".into(), Transform::Identity))),
+                Step::Limit(10),
+                Step::Insert(vec![(1, vec![V::I(1)]), (2, vec![V::I(2)])]),
+                Step::Flush,
+            ],
+        },
+    ];
+    for history in &histories {
+        check(history, Kind::Sqlite).await;
+        check(history, Kind::Duckdb).await;
+    }
 }

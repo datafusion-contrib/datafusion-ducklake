@@ -225,6 +225,7 @@ mod differential {
     const TABLE: &str = "CREATE TABLE lake.main.t (id INTEGER, a INTEGER DEFAULT 7, b VARCHAR)";
     const SEED: &str = "INSERT INTO lake.main.t VALUES (1, 10, 'x'), (2, 20, 'y'), (3, 30, 'z')";
     const PARQUET: &str = "CALL lake.set_option('data_inlining_row_limit', 0)";
+    const LIMIT_2: &str = "CALL lake.set_option('data_inlining_row_limit', 2)";
     const UPSERT: &str = "MERGE INTO lake.main.t USING (VALUES (1, 100, 'p'), (5, 50, 'q'))
         AS s(id, a, b) ON t.id = s.id
         WHEN MATCHED THEN UPDATE WHEN NOT MATCHED THEN INSERT";
@@ -293,6 +294,11 @@ mod differential {
     /// catalog the crate creates and official fills with `seed`; returns the crate's outcome, then
     /// official's.
     async fn run(seed: &[&str], merge: &str) -> (Outcome, Outcome) {
+        run_with(seed, merge, &[]).await
+    }
+
+    /// [`run`], with official running `settings` before the merge.
+    async fn run_with(seed: &[&str], merge: &str, settings: &[&str]) -> (Outcome, Outcome) {
         let temp = TempDir::new().unwrap();
         let data = temp.path().join("data");
         std::fs::create_dir_all(&data).unwrap();
@@ -323,6 +329,10 @@ mod differential {
         let official_count = {
             let lake = duckdb_connection();
             attach_lake(&lake, &official_metadata, &data, false);
+            for setting in settings {
+                lake.execute_batch(setting)
+                    .unwrap_or_else(|e| panic!("official `{setting}`: {e}"));
+            }
             lake.execute(merge, [])
                 .unwrap_or_else(|e| panic!("official `{merge}`: {e}")) as u64
         };
@@ -399,16 +409,6 @@ mod differential {
          WHEN NOT MATCHED BY SOURCE THEN UPDATE SET a = t.a + 1
          WHEN NOT MATCHED THEN INSERT"
     )]
-    #[case::inserts_with_defaults_and_do_nothing(
-        &[TABLE, SEED],
-        "MERGE INTO lake.main.t
-         USING (VALUES (4, 40, 'w'), (5, 50, 'v'), (6, 60, 'u'), (7, 70, 'r')) AS s(id, a, b)
-         ON t.id = s.id
-         WHEN NOT MATCHED AND s.id = 4 THEN INSERT (id, b) VALUES (s.id, s.b)
-         WHEN NOT MATCHED AND s.id = 5 THEN DO NOTHING
-         WHEN NOT MATCHED AND s.id = 6 THEN INSERT VALUES (s.id, DEFAULT, s.b)
-         WHEN NOT MATCHED THEN INSERT"
-    )]
     #[case::source_aliased_source(
         &[TABLE, SEED],
         "MERGE INTO lake.main.t USING (VALUES (9, 9, 'q')) AS source(id, a, b)
@@ -477,6 +477,44 @@ mod differential {
          ) AS s ON t.id = s.id
          WHEN MATCHED THEN UPDATE WHEN NOT MATCHED THEN INSERT"
     )]
+    #[case::sorted_target_parquet(
+        &[PARQUET, TABLE, "ALTER TABLE lake.main.t SET SORTED BY (id)", SEED],
+        "MERGE INTO lake.main.t USING (VALUES (5), (3), (4), (1), (2)) AS v(id)
+         ON t.id = v.id + 10 WHEN NOT MATCHED THEN INSERT (id) VALUES (v.id)"
+    )]
+    #[case::sorted_target_inlined(
+        &[TABLE, "ALTER TABLE lake.main.t SET SORTED BY (id)", SEED],
+        "MERGE INTO lake.main.t USING (VALUES (5), (3), (4), (1), (2)) AS v(id)
+         ON t.id = v.id + 10 WHEN NOT MATCHED THEN INSERT (id) VALUES (v.id)"
+    )]
+    #[case::each_action_within_the_limit(
+        &[TABLE, "ALTER TABLE lake.main.t SET SORTED BY (id)", LIMIT_2, SEED],
+        "MERGE INTO lake.main.t USING (VALUES (9, 90, 'n'), (2, 200, 'q'), (8, 80, 'm'), (1, 100, 'p'))
+         AS s(id, a, b) ON t.id = s.id
+         WHEN MATCHED THEN UPDATE WHEN NOT MATCHED THEN INSERT"
+    )]
+    #[case::update_over_the_limit_insert_within(
+        &[TABLE, "ALTER TABLE lake.main.t SET SORTED BY (id)", LIMIT_2, SEED],
+        "MERGE INTO lake.main.t
+         USING (VALUES (9, 90, 'n'), (1, 100, 'p'), (2, 200, 'q'), (3, 300, 'r'), (8, 80, 'm'))
+         AS s(id, a, b) ON t.id = s.id
+         WHEN MATCHED THEN UPDATE WHEN NOT MATCHED THEN INSERT"
+    )]
+    #[case::update_within_the_limit_insert_over(
+        &[TABLE, "ALTER TABLE lake.main.t SET SORTED BY (id)", LIMIT_2, SEED],
+        "MERGE INTO lake.main.t
+         USING (VALUES (9, 90, 'n'), (1, 100, 'p'), (7, 70, 'l'), (8, 80, 'm'))
+         AS s(id, a, b) ON t.id = s.id
+         WHEN MATCHED THEN UPDATE WHEN NOT MATCHED THEN INSERT"
+    )]
+    #[case::insert_actions_within_and_over_the_limit(
+        &[TABLE, "ALTER TABLE lake.main.t SET SORTED BY (id)", LIMIT_2, SEED],
+        "MERGE INTO lake.main.t
+         USING (VALUES (9, 90, 'n'), (6, 60, 'k'), (7, 70, 'l'), (8, 80, 'm'))
+         AS s(id, a, b) ON t.id = s.id
+         WHEN NOT MATCHED AND s.id = 9 THEN INSERT VALUES (s.id, s.a, 'one')
+         WHEN NOT MATCHED THEN INSERT"
+    )]
     #[tokio::test(flavor = "multi_thread")]
     async fn merge_matches_official_ducklake(#[case] seed: &[&str], #[case] merge: &str) {
         let (actual, expected) = run(seed, merge).await;
@@ -484,40 +522,25 @@ mod differential {
         assert_eq!(actual, expected);
     }
 
-    /// Official writes inserted rows unsorted, in its join's output order, which
-    /// the crate does not reproduce; the crate keeps the source order.
-    #[rstest]
+    /// Official inlines each insert action's rows through an operator of its
+    /// own, and on a multi-threaded connection the operators draw their row
+    /// ids in the order they happen to finish. On one thread the order is
+    /// fixed, and the crate gives each row the row id official gives it.
     #[tokio::test(flavor = "multi_thread")]
-    async fn merge_inserts_into_a_sorted_table_unsorted() {
-        let (actual, expected) = run(
-            &[PARQUET, TABLE, "ALTER TABLE lake.main.t SET SORTED BY (id)", SEED],
-            "MERGE INTO lake.main.t USING (VALUES (5), (3), (4), (1), (2)) AS v(id)
-             ON t.id = v.id + 10 WHEN NOT MATCHED THEN INSERT (id) VALUES (v.id)",
+    async fn merge_with_several_inlined_insert_actions_matches_official_ducklake() {
+        let (actual, expected) = run_with(
+            &[TABLE, SEED],
+            "MERGE INTO lake.main.t
+             USING (VALUES (4, 40, 'w'), (5, 50, 'v'), (6, 60, 'u'), (7, 70, 'r')) AS s(id, a, b)
+             ON t.id = s.id
+             WHEN NOT MATCHED AND s.id = 4 THEN INSERT (id, b) VALUES (s.id, s.b)
+             WHEN NOT MATCHED AND s.id = 5 THEN DO NOTHING
+             WHEN NOT MATCHED AND s.id = 6 THEN INSERT VALUES (s.id, DEFAULT, s.b)
+             WHEN NOT MATCHED THEN INSERT",
+            &["SET threads = 1"],
         )
         .await;
 
-        assert_eq!(
-            actual.rows,
-            [
-                "0,1,10,x",
-                "1,2,20,y",
-                "2,3,30,z",
-                "3,5,7,NULL",
-                "4,3,7,NULL",
-                "5,4,7,NULL",
-                "6,1,7,NULL",
-                "7,2,7,NULL",
-            ]
-        );
-        assert_eq!(
-            Outcome {
-                rows: Vec::new(),
-                ..actual
-            },
-            Outcome {
-                rows: Vec::new(),
-                ..expected
-            }
-        );
+        assert_eq!(actual, expected);
     }
 }

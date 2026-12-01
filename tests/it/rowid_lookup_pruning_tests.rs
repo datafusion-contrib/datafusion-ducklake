@@ -735,12 +735,19 @@ mod official_history {
                         );
                     }
                 }
-                if at == 0 {
-                    // The first insert's rows: after the merge, the first
-                    // rows of a file merged with the second insert's, read
-                    // at the earlier snapshot. Ten rows of the file, and
-                    // their snapshots, are read.
+                if at == 0 && phase < 2 {
+                    // The first insert's rows, in the file the insert wrote:
+                    // a row's id is its position, so ten rows are read.
                     assert!(cost.rows_decoded <= 20, "{cost:?}");
+                } else if at == 0 {
+                    // After the merge, the first rows of a file merged with
+                    // the second insert's, read at the earlier snapshot. The
+                    // merged file official wrote embeds its rows' ids and
+                    // has no page index: the row groups holding the ten ids
+                    // (the first insert's 20,000 rows, and the rest of the
+                    // row group they end in) are decoded for their ids, and
+                    // the ten rows read.
+                    assert!(cost.rows_decoded <= 20_000 + 2 * 8_192 + 10, "{cost:?}");
                 }
             }
         }

@@ -176,6 +176,13 @@ impl Lake {
     fn head(&self) -> i64 {
         self.provider.get_current_snapshot().unwrap()
     }
+
+    /// The lake's oldest snapshot, the earliest version a change feed window
+    /// can start at.
+    fn first(&self) -> i64 {
+        let ids = self.provider.snapshot_ids_between(0, self.head()).unwrap();
+        *ids.first().expect("a lake has a snapshot")
+    }
 }
 
 /// A SQLite catalog in WAL mode, where a feed pins its read of the pages.
@@ -727,7 +734,7 @@ async fn compare_filtered(lake: &Lake, seed: u64, created: i64) -> usize {
     let (oracle, _) = lake.session();
     let (paged, _) = lake.session_with(3, true);
     let mut compared = 0;
-    for a in 0..=head {
+    for a in lake.first()..=head {
         for b in a.max(created)..=head {
             let mid = (a + b) / 2;
             let common = vec![

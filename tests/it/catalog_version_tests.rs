@@ -37,7 +37,7 @@ async fn rows(url: &str, key: &str) -> Vec<String> {
 async fn stamp(url: &str, version: u64, min_version: Option<u64>) {
     let pool = SqlitePool::connect(url).await.unwrap();
     for key in [LAYOUT_VERSION_KEY, MIN_VERSION_KEY] {
-        sqlx::query("DELETE FROM ducklake_metadata WHERE key = ?")
+        sqlx::query("DELETE FROM ducklake_metadata WHERE key IN (?, 'version')")
             .bind(key)
             .execute(&pool)
             .await
@@ -99,7 +99,7 @@ fn official_ids(temp: &TempDir) -> Vec<i32> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_new_catalog_records_the_layout_version_and_not_officials() {
+async fn a_new_catalog_records_the_layout_version_and_the_ducklake_format() {
     let temp = TempDir::new().unwrap();
     let url = url(&temp);
 
@@ -114,7 +114,7 @@ async fn a_new_catalog_records_the_layout_version_and_not_officials() {
         rows(&url, MIN_VERSION_KEY).await,
         vec![MIN_VERSION.to_string()]
     );
-    assert_eq!(rows(&url, "version").await, Vec::<String>::new());
+    assert_eq!(rows(&url, "version").await, vec!["1.1".to_string()]);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -128,7 +128,7 @@ async fn an_earlier_release_catalog_is_refused_until_migrated_once() {
     }
     execute(
         &url,
-        &format!("DELETE FROM ducklake_metadata WHERE key = '{LAYOUT_VERSION_KEY}'"),
+        &format!("DELETE FROM ducklake_metadata WHERE key IN ('{LAYOUT_VERSION_KEY}', 'version')"),
     )
     .await;
 
@@ -409,7 +409,7 @@ async fn initializing_an_earlier_release_catalog_refuses_and_changes_nothing() {
     }
     execute(
         &url,
-        &format!("DELETE FROM ducklake_metadata WHERE key = '{LAYOUT_VERSION_KEY}'"),
+        &format!("DELETE FROM ducklake_metadata WHERE key IN ('{LAYOUT_VERSION_KEY}', 'version')"),
     )
     .await;
     let before = snapshot_of(&url).await;
@@ -437,7 +437,7 @@ fn a_duckdb_catalog_from_an_earlier_release_is_refused_until_migrated() {
     duckdb::Connection::open(&path)
         .unwrap()
         .execute(
-            "DELETE FROM ducklake_metadata WHERE key = ?",
+            "DELETE FROM ducklake_metadata WHERE key IN (?, 'version')",
             [LAYOUT_VERSION_KEY],
         )
         .unwrap();

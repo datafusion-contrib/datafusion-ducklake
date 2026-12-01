@@ -38,13 +38,18 @@
 //! 5. A condition that evaluates to SQL `NULL` keeps its file
 //!    ([`StatsSqlDialect::keep_when_unknown`]).
 //! 6. Temporal comparisons use the canonical text encoding on some dialects.
-//! 7. A NaN or non-finite constant pushes down nothing.
-//! 8. The float gate follows the column's type, not the constant's.
+//! 7. A non-finite constant pushes down nothing.
+//! 8. A constant of another type than its column pushes down nothing when the
+//!    conversion could round.
 //! 9. Each bound is converted once per file, in the CTE body.
 //! 10. An identity partition key pre-filters the listing by stored text
 //!     ([`StatsSqlDialect::canonical_integer_text`]).
 //! 11. A `FLOAT` constant is compared through the window of doubles that name
 //!     it (`FloatWindow`); a `DOUBLE` constant is spliced with an exponent.
+//! 12. A bucket partition is not pruned.
+//! 13. Only a conjunct on one bare column is lowered; a disjunction over
+//!     several columns and a struct field are left to in-memory pruning.
+//! 14. The dialect decides CTE materialization.
 //!
 //! Keep this list and the doc page exhaustive: a missing entry is worse than no
 //! list.
@@ -58,7 +63,7 @@ use datafusion::common::ScalarValue;
 use datafusion::logical_expr::Operator;
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_expr::expressions::{
-    BinaryExpr, Column, InListExpr, IsNotNullExpr, IsNullExpr, Literal,
+    BinaryExpr, CastExpr, Column, InListExpr, IsNotNullExpr, IsNullExpr, Literal,
 };
 
 use crate::metadata_provider::DuckLakeTableColumn;
@@ -91,6 +96,31 @@ impl StatKind {
     fn is_bound(self) -> bool {
         matches!(self, Self::MinValue | Self::MaxValue)
     }
+
+    /// Whether this stat is one of the two row counts.
+    fn is_count(self) -> bool {
+        matches!(self, Self::NullCount | Self::ValueCount)
+    }
+}
+
+/// SQL reading a statistics row's `value_count` or `null_count`, with a row
+/// whose counts are both zero read as `NULL`.
+///
+/// Every row of a file is a value or a NULL, so two zeros count nothing: they
+/// are what a writer stores when it collected no counts (DuckDB up to 1.5 for
+/// an `INTERVAL` column). Read as zeros they prune the file for `IS NULL`, for
+/// `IS NOT NULL` and, through the `value_count` guard, for every comparison.
+/// Official's `GenerateFileColumnStatsCTEBody` emits the same `CASE`.
+///
+/// `qualifier` is prepended to both column names: empty inside a statistics
+/// CTE body, `stats.` where the listing reads the table under that alias.
+pub(crate) fn known_count_sql(qualifier: &str, stat: StatKind) -> String {
+    debug_assert!(stat.is_count());
+    format!(
+        "CASE WHEN {qualifier}value_count = 0 AND {qualifier}null_count = 0 THEN NULL \
+         ELSE {qualifier}{} END",
+        stat.column_name()
+    )
 }
 
 /// A constant rendered into statistics SQL.
@@ -122,9 +152,8 @@ pub struct StatsLiteral {
     /// [`Self::text`]: the shortest round-trip digits with an exponent, which
     /// every engine reads as a double. The fixed-point spelling `text` holds
     /// (`0.48024702758086213`) is a `DECIMAL` to DuckDB and a numeric to
-    /// PostgreSQL, and DuckDB's `DECIMAL` to `DOUBLE` conversion is not
-    /// correctly rounded past 15 digits, so the constant would read as a
-    /// neighbouring double and miss the bound that names it.
+    /// PostgreSQL, which each engine then has to convert; with an exponent the
+    /// comparison is between two doubles from the start.
     number: Option<String>,
 }
 
@@ -253,8 +282,9 @@ pub enum StatsExpr {
     /// `<count> > 0`, for `null_count` (`IS NULL`) or `value_count`
     /// (`IS NOT NULL`).
     CountPositive(StatKind),
-    /// `contains_nan IS NULL OR contains_nan <> false`. True whenever a float
-    /// column's recorded bounds cannot be trusted; see the module docs.
+    /// `contains_nan IS NULL OR contains_nan <> false`: the file may hold a
+    /// NaN. That is when a float column's recorded bounds cannot be trusted
+    /// (see the module docs), and it is all `x = NaN` asks.
     FloatBoundsUnusable,
 }
 
@@ -269,8 +299,8 @@ pub struct StatsColumnFilter {
     pub referenced_stats: BTreeSet<StatKind>,
     /// Whether `(value_count IS NULL OR value_count > 0)` guards the condition.
     ///
-    /// Official adds it when the filter reads a bound but does not read
-    /// `null_count`. A file of nothing but NULLs has no min/max, and a filter
+    /// Official adds it when the filter reads a bound or `contains_nan` but
+    /// does not read `null_count`. A file of nothing but NULLs has no min/max, and a filter
     /// that cannot be satisfied by a NULL row must not prune it on absent
     /// bounds. When the filter *does* mention `null_count` the guard is dropped,
     /// because such a filter can be satisfied by a NULL row.
@@ -786,11 +816,17 @@ pub struct CteProjection {
 }
 
 impl CteProjection {
-    /// A statistics column projected as it is stored.
+    /// A statistics column projected under its own name: the two bounds and
+    /// `contains_nan` as they are stored, the two counts through
+    /// [`known_count_sql`].
     fn raw(stat: StatKind) -> Self {
         Self {
             name: stat.column_name().to_string(),
-            expr: stat.column_name().to_string(),
+            expr: if stat.is_count() {
+                known_count_sql("", stat)
+            } else {
+                stat.column_name().to_string()
+            },
         }
     }
 
@@ -1125,6 +1161,8 @@ fn render_expr(expr: &StatsExpr, ctx: &RenderContext<'_>) -> Option<String> {
 struct Lowered {
     condition: StatsExpr,
     referenced_stats: BTreeSet<StatKind>,
+    /// The column is a list, struct or map.
+    nested: bool,
     /// How the *column's* values are spelled; see
     /// [`StatsColumnFilter::partition_text`].
     partition_text: Option<PartitionTextMatch>,
@@ -1175,6 +1213,13 @@ pub fn lower_predicate(
         }
     }
 
+    // The file statistics of a nested column do not show its NULL rows, so a
+    // filter reading its `null_count` pushes down nothing. Decided over
+    // everything the predicate says about the column, as official decides it
+    // over the column's whole filter.
+    by_column.retain(|(_, lowered)| {
+        !(lowered.nested && lowered.referenced_stats.contains(&StatKind::NullCount))
+    });
     if by_column.is_empty() {
         return None;
     }
@@ -1183,15 +1228,18 @@ pub fn lower_predicate(
     let columns = by_column
         .into_iter()
         .map(|(column_id, lowered)| {
-            // Official: guard when the filter reads a bound but not
-            // `null_count`. A filter mentioning `null_count` can be satisfied by
-            // a NULL row, and an all-NULL file has no bounds, so guarding it
-            // would prune a file that matches.
+            // Official: guard when the filter reads a bound or `contains_nan`
+            // but not `null_count`. A filter mentioning `null_count` can be
+            // satisfied by a NULL row, and an all-NULL file has no bounds, so
+            // guarding it would prune a file that matches.
             let reads_null_count = lowered.referenced_stats.contains(&StatKind::NullCount);
-            let reads_bound = lowered.referenced_stats.iter().any(|stat| stat.is_bound());
+            let reads_values = lowered
+                .referenced_stats
+                .iter()
+                .any(|stat| stat.is_bound() || *stat == StatKind::ContainsNan);
             StatsColumnFilter {
                 column_id,
-                needs_value_count_guard: !reads_null_count && reads_bound,
+                needs_value_count_guard: !reads_null_count && reads_values,
                 referenced_stats: lowered.referenced_stats,
                 partition_text: lowered.partition_text,
                 condition: lowered.condition,
@@ -1207,9 +1255,9 @@ pub fn lower_predicate(
 
 /// Lower one conjunct, which must concern exactly one column.
 ///
-/// A conjunct spanning several columns — `a > 5 OR b < 3` — cannot become a
-/// per-column zone-map condition and is dropped. Official never encounters one:
-/// DuckDB's optimizer hands it a map already keyed by column.
+/// A conjunct spanning several columns — `a > 5 OR b < 3` — is dropped, and
+/// the in-memory pruning decides it. Official lowers one to a tree of
+/// per-column conditions (divergence 13).
 fn lower_conjunct(
     expr: &Arc<dyn PhysicalExpr>,
     schema: &Schema,
@@ -1237,6 +1285,7 @@ fn lower_conjunct(
         Lowered {
             condition,
             referenced_stats,
+            nested: field.data_type().is_nested(),
             partition_text: partition_text_for(field.data_type()),
         },
     ))
@@ -1246,8 +1295,8 @@ fn lower_conjunct(
 /// the recorded bounds, and so needs the float gate.
 ///
 /// Equality cannot. Arrow orders floats with `total_cmp`, under which a NaN of
-/// either sign compares equal to no finite value, and [`StatsLiteral::new`]
-/// refuses a NaN constant — so every row satisfying `x = C` is a non-NaN row,
+/// either sign compares equal to no finite value, and a NaN constant never
+/// becomes a [`StatsLiteral`] — so every row satisfying `x = C` is a non-NaN row,
 /// and non-NaN rows *are* bounded by the recorded min/max. Official reaches the
 /// same conclusion for its own engine and leaves `COMPARE_EQUAL` ungated, so
 /// skipping the gate here is convergence as well as recovered pruning: gating it
@@ -1411,23 +1460,30 @@ fn lower_node(
         if in_list.negated() {
             return None;
         }
-        subject_column(in_list.expr(), column_index)?;
+        let subject = Subject::of(in_list.expr(), column_index, column_type)?;
         if in_list.list().is_empty() {
             return None;
         }
         let mut parts = Vec::with_capacity(in_list.list().len());
+        let mut stats = BTreeSet::new();
         for element in in_list.list() {
             // A single unusable element — a non-constant, a NULL, or a value with
             // no canonical encoding — abandons the whole list, for the same
             // reason as `OR`.
             let literal = element.downcast_ref::<Literal>()?;
+            let constant = subject.constant(literal.value())?;
+            if is_nan(&constant) {
+                parts.push(nan_comparison(Operator::Eq, column_type, &mut stats)?);
+                continue;
+            }
             parts.push(StatsExpr::LiteralWithinBounds(StatsLiteral::for_column(
-                literal.value(),
+                &constant,
                 column_type,
             )?));
+            stats.insert(StatKind::MinValue);
+            stats.insert(StatKind::MaxValue);
         }
-        referenced_stats.insert(StatKind::MinValue);
-        referenced_stats.insert(StatKind::MaxValue);
+        referenced_stats.extend(stats);
         return Some(if parts.len() == 1 {
             parts.remove(0)
         } else {
@@ -1446,22 +1502,28 @@ fn lower_comparison(
     column_type: &DataType,
     referenced_stats: &mut BTreeSet<StatKind>,
 ) -> Option<StatsExpr> {
-    // The subject must be the bare column. Official accepts only a column
-    // reference (`IsSimpleFilterSubject`), so `CAST(a AS BIGINT) > 5` and
-    // `a > b` push down nothing.
-    let (literal, operator) = if subject_column(binary.left(), column_index).is_some() {
-        (binary.right().downcast_ref::<Literal>()?, operator)
-    } else if subject_column(binary.right(), column_index).is_some() {
-        // Constant on the left: `5 < a` means `a > 5`.
-        (
-            binary.left().downcast_ref::<Literal>()?,
-            flip_operator(operator)?,
-        )
-    } else {
-        return None;
-    };
+    // The subject must be the column (see `Subject`). Official accepts only a
+    // column reference (`IsSimpleFilterSubject`), so `CAST(a AS BIGINT) > 5`
+    // and `a > b` push down nothing.
+    let (subject, literal, operator) =
+        if let Some(subject) = Subject::of(binary.left(), column_index, column_type) {
+            (subject, binary.right().downcast_ref::<Literal>()?, operator)
+        } else if let Some(subject) = Subject::of(binary.right(), column_index, column_type) {
+            // Constant on the left: `5 < a` means `a > 5`.
+            (
+                subject,
+                binary.left().downcast_ref::<Literal>()?,
+                flip_operator(operator)?,
+            )
+        } else {
+            return None;
+        };
 
-    let literal = StatsLiteral::for_column(literal.value(), column_type)?;
+    let constant = subject.constant(literal.value())?;
+    if is_nan(&constant) {
+        return nan_comparison(operator, column_type, referenced_stats);
+    }
+    let literal = StatsLiteral::for_column(&constant, column_type)?;
 
     let (stats, condition): (&[StatKind], StatsExpr) = match operator {
         // A file can hold the value only if it lies within the recorded range.
@@ -1513,6 +1575,85 @@ fn lower_comparison(
 
     referenced_stats.extend(stats.iter().copied());
     Some(condition)
+}
+
+/// How the subject of a comparison reads its column.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Subject {
+    /// The column itself.
+    Bare,
+    /// A `FLOAT` column cast to `DOUBLE`, which is how the planner compares one
+    /// with a `DOUBLE` constant: `f <= 1.5` arrives as
+    /// `CAST(f AS Float64) <= 1.5`. The cast is exact and keeps order, so the
+    /// comparison is the one between the column and the `FLOAT` that widens to
+    /// the constant, when there is one. Official's binder narrows such a
+    /// constant itself and pushes the comparison down.
+    WidenedFloat,
+}
+
+impl Subject {
+    /// How `expr` reads the column at `column_index`, or `None` if it is
+    /// neither of the two forms.
+    fn of(
+        expr: &Arc<dyn PhysicalExpr>,
+        column_index: usize,
+        column_type: &DataType,
+    ) -> Option<Self> {
+        if subject_column(expr, column_index).is_some() {
+            return Some(Self::Bare);
+        }
+        let cast = expr.downcast_ref::<CastExpr>()?;
+        subject_column(cast.expr(), column_index)?;
+        (*column_type == DataType::Float32 && *cast.cast_type() == DataType::Float64)
+            .then_some(Self::WidenedFloat)
+    }
+
+    /// The constant the column itself is compared against, or `None` when no
+    /// value of the column's type stands for `value` exactly.
+    fn constant(self, value: &ScalarValue) -> Option<ScalarValue> {
+        match (self, value) {
+            (Self::Bare, value) => Some(value.clone()),
+            (Self::WidenedFloat, ScalarValue::Float64(Some(wide))) => {
+                // Narrowing is to the nearest `f32`; only a constant that
+                // widens back to the same bits (both zeros included) is one the
+                // column can be compared against directly.
+                #[allow(clippy::cast_possible_truncation)]
+                let narrow = *wide as f32;
+                (wide.is_nan() || f64::from(narrow).to_bits() == wide.to_bits())
+                    .then_some(ScalarValue::Float32(Some(narrow)))
+            },
+            (Self::WidenedFloat, _) => None,
+        }
+    }
+}
+
+/// Whether a constant is a float NaN.
+fn is_nan(value: &ScalarValue) -> bool {
+    match value {
+        ScalarValue::Float16(Some(v)) => v.is_nan(),
+        ScalarValue::Float32(Some(v)) => v.is_nan(),
+        ScalarValue::Float64(Some(v)) => v.is_nan(),
+        _ => false,
+    }
+}
+
+/// Lower a comparison of a float column against NaN.
+///
+/// `x = NaN` holds only of a NaN row, so it keeps a file exactly when the file
+/// may hold one: official renders the comparison `false` and lets its NaN guard
+/// (`contains_nan IS NULL OR contains_nan`) decide, which is the condition
+/// [`StatsExpr::FloatBoundsUnusable`] renders. Every other comparison with NaN
+/// pushes down nothing, here as in official's `GenerateConstantFilterDouble`.
+fn nan_comparison(
+    operator: Operator,
+    column_type: &DataType,
+    referenced_stats: &mut BTreeSet<StatKind>,
+) -> Option<StatsExpr> {
+    if operator != Operator::Eq || !is_float(column_type) {
+        return None;
+    }
+    referenced_stats.insert(StatKind::ContainsNan);
+    Some(StatsExpr::FloatBoundsUnusable)
 }
 
 /// The column an expression is, if it is a bare reference to `column_index`.
@@ -1731,24 +1872,27 @@ mod tests {
         Fixture::new(&[("a", DataType::Int32, 1), ("b", DataType::Int32, 2)])
     }
 
+    /// The statistic a projection carries under the statistic's own name, as
+    /// against a dialect conversion hoisted out of the condition.
+    fn statistic_of(projection: &CteProjection) -> Option<StatKind> {
+        [
+            StatKind::MinValue,
+            StatKind::MaxValue,
+            StatKind::NullCount,
+            StatKind::ValueCount,
+            StatKind::ContainsNan,
+        ]
+        .into_iter()
+        .find(|stat| stat.column_name() == projection.name)
+    }
+
     /// The raw statistics a rendered filter's CTE projects, in emitted order.
     fn raw_projections(filter: &RenderedColumnFilter) -> Vec<&'static str> {
         filter
             .projections
             .iter()
-            .filter(|projection| projection.expr == projection.name)
-            .filter_map(|projection| {
-                [
-                    StatKind::MinValue,
-                    StatKind::MaxValue,
-                    StatKind::NullCount,
-                    StatKind::ValueCount,
-                    StatKind::ContainsNan,
-                ]
-                .into_iter()
-                .find(|stat| stat.column_name() == projection.name)
-                .map(StatKind::column_name)
-            })
+            .filter_map(statistic_of)
+            .map(StatKind::column_name)
             .collect()
     }
 
@@ -1768,7 +1912,7 @@ mod tests {
         let mut projections: Vec<&CteProjection> = filter.projections.iter().collect();
         projections.sort_by_key(|projection| std::cmp::Reverse(projection.name.len()));
         for projection in projections {
-            if projection.expr == projection.name {
+            if statistic_of(projection).is_some() {
                 continue;
             }
             // Only the two bounds are ever converted, and a conversion names the
@@ -1812,7 +1956,9 @@ mod tests {
             vec![
                 "min_value".to_string(),
                 "max_value".to_string(),
-                "value_count".to_string(),
+                "CASE WHEN value_count = 0 AND null_count = 0 THEN NULL ELSE value_count END \
+                 AS value_count"
+                    .to_string(),
                 "TRY_CAST(min_value AS INTEGER) AS min_value_1".to_string(),
                 "TRY_CAST(max_value AS INTEGER) AS max_value_1".to_string(),
             ]
@@ -1876,7 +2022,9 @@ mod tests {
             vec![
                 "min_value".to_string(),
                 "max_value".to_string(),
-                "value_count".to_string(),
+                "CASE WHEN value_count = 0 AND null_count = 0 THEN NULL ELSE value_count END \
+                 AS value_count"
+                    .to_string(),
                 "TRY_CAST(min_value AS INTEGER) AS min_value_1".to_string(),
                 "TRY_CAST(min_value AS BIGINT) AS min_value_2".to_string(),
                 "TRY_CAST(max_value AS INTEGER) AS max_value_1".to_string(),
@@ -1911,7 +2059,13 @@ mod tests {
         let rendered = table.only(&predicate);
         assert_eq!(
             projections(&rendered),
-            vec!["min_value".to_string(), "max_value".to_string(), "value_count".to_string(),]
+            vec![
+                "min_value".to_string(),
+                "max_value".to_string(),
+                "CASE WHEN value_count = 0 AND null_count = 0 THEN NULL ELSE value_count END \
+                 AS value_count"
+                    .to_string(),
+            ]
         );
         assert!(
             rendered
@@ -2929,16 +3083,9 @@ mod tests {
     }
 
     #[test]
-    fn nan_constant_pushes_down_nothing() {
+    fn a_nan_constant_pushes_down_nothing_but_equality() {
         let table = Fixture::new(&[("f", DataType::Float64, 1)]);
-        for op in [
-            Operator::Eq,
-            Operator::NotEq,
-            Operator::Lt,
-            Operator::LtEq,
-            Operator::Gt,
-            Operator::GtEq,
-        ] {
+        for op in [Operator::NotEq, Operator::Lt, Operator::LtEq, Operator::Gt, Operator::GtEq] {
             let predicate = bin(table.column("f"), op, lit(f64::NAN));
             assert!(
                 table.lowers_to_nothing(&predicate),
@@ -2947,6 +3094,10 @@ mod tests {
         }
         let predicate = bin(table.column("f"), Operator::Gt, lit(f32::NAN));
         assert!(table.lowers_to_nothing(&predicate));
+        // Only a float column records whether it holds a NaN.
+        let ints = ints();
+        let predicate = bin(ints.column("a"), Operator::Eq, lit(f64::NAN));
+        assert!(ints.lowers_to_nothing(&predicate));
     }
 
     #[test]
@@ -3023,7 +3174,7 @@ mod tests {
         let table = Fixture::new(&[("f", DataType::Float64, 1)]);
         let predicate = in_list(
             table.column("f"),
-            vec![lit(1.0f64), lit(f64::NAN)],
+            vec![lit(1.0f64), lit(f64::INFINITY)],
             &false,
             &table.schema,
         )
@@ -3242,13 +3393,144 @@ mod tests {
     }
 
     #[test]
-    fn float_equals_nan_lowers_to_nothing() {
-        // Official answers `x = NaN` with `contains_nan` alone. This crate has no
-        // canonical text for NaN, so the comparison is refused outright, which
-        // keeps every file — strictly less pruning, never a lost row.
+    fn float_equals_nan_keeps_the_files_that_may_hold_one() {
+        // Official renders `x = NaN` as `false` and lets its NaN guard decide:
+        // a file is kept when `contains_nan` is true or unknown. Reading
+        // `contains_nan` and no `null_count` brings the `value_count` guard.
         let table = Fixture::new(&[("f", DataType::Float64, 3)]);
         let predicate = bin(table.column("f"), Operator::Eq, lit(f64::NAN));
-        assert!(table.lowers_to_nothing(&predicate));
+        assert_eq!(
+            table.sql(&predicate),
+            "((col_3_stats.data_file_id IS NULL OR \
+             ((col_3_stats.value_count IS NULL OR col_3_stats.value_count > 0) AND \
+             (col_3_stats.contains_nan IS NULL OR \
+             col_3_stats.contains_nan IS NULL OR col_3_stats.contains_nan <> false)))) \
+             IS NOT FALSE"
+        );
+        assert_eq!(
+            table.cte_stats(&predicate),
+            vec!["value_count", "contains_nan"]
+        );
+    }
+
+    #[test]
+    fn an_in_list_holding_nan_keeps_the_files_that_may_hold_one() {
+        let table = Fixture::new(&[("f", DataType::Float64, 3)]);
+        let predicate = in_list(
+            table.column("f"),
+            vec![lit(1.5f64), lit(f64::NAN)],
+            &false,
+            &table.schema,
+        )
+        .unwrap();
+        assert_eq!(
+            table.sql(&predicate),
+            "((col_3_stats.data_file_id IS NULL OR \
+             ((col_3_stats.value_count IS NULL OR col_3_stats.value_count > 0) AND \
+             (col_3_stats.min_value IS NULL OR col_3_stats.max_value IS NULL OR \
+             col_3_stats.contains_nan IS NULL OR \
+             (1.5e0 BETWEEN TRY_CAST(col_3_stats.min_value AS DOUBLE) AND \
+             TRY_CAST(col_3_stats.max_value AS DOUBLE)) OR \
+             (col_3_stats.contains_nan IS NULL OR col_3_stats.contains_nan <> false))))) \
+             IS NOT FALSE"
+        );
+    }
+
+    /// A row of statistics whose counts are both zero records no counts, so the
+    /// CTE reads both as NULL and every guard on them fails open.
+    #[test]
+    fn counts_that_are_both_zero_read_as_unknown() {
+        let table = ints();
+        let unknown = |stat: &str| {
+            format!(
+                "CASE WHEN value_count = 0 AND null_count = 0 THEN NULL ELSE {stat} END AS {stat}"
+            )
+        };
+        let is_null = Arc::new(IsNullExpr::new(table.column("a"))) as Arc<dyn PhysicalExpr>;
+        assert_eq!(
+            projections(&table.only(&is_null)),
+            vec![unknown("null_count")]
+        );
+        let is_not_null = Arc::new(IsNotNullExpr::new(table.column("a"))) as Arc<dyn PhysicalExpr>;
+        assert_eq!(
+            projections(&table.only(&is_not_null)),
+            vec![unknown("value_count")]
+        );
+        // The guard of a comparison reads the same column.
+        let compared = bin(table.column("a"), Operator::Gt, lit(5i32));
+        assert!(projections(&table.only(&compared)).contains(&unknown("value_count")));
+    }
+
+    /// The file statistics of a nested column do not show its NULL rows.
+    #[test]
+    fn a_null_test_on_a_nested_column_pushes_down_nothing() {
+        let list = DataType::List(Arc::new(Field::new("element", DataType::Int32, true)));
+        let table = Fixture::new(&[("l", list, 5), ("a", DataType::Int32, 1)]);
+        let is_null = Arc::new(IsNullExpr::new(table.column("l"))) as Arc<dyn PhysicalExpr>;
+        assert!(table.lowers_to_nothing(&is_null));
+        // Decided over everything the predicate says about the column.
+        let is_not_null = Arc::new(IsNotNullExpr::new(table.column("l"))) as Arc<dyn PhysicalExpr>;
+        assert_eq!(table.only(&is_not_null).column_id, 5);
+        let both = bin(
+            Arc::clone(&is_null),
+            Operator::And,
+            Arc::clone(&is_not_null),
+        );
+        assert!(table.lowers_to_nothing(&both));
+        // Another column's filter is unaffected.
+        let mixed = bin(
+            is_null,
+            Operator::And,
+            bin(table.column("a"), Operator::Gt, lit(5i32)),
+        );
+        assert_eq!(table.only(&mixed).column_id, 1);
+    }
+
+    /// `f <= 1.5` on a `FLOAT` column arrives as `CAST(f AS Float64) <= 1.5`.
+    #[test]
+    fn a_float_column_widened_by_the_planner_lowers_like_the_column() {
+        let table = Fixture::new(&[("f", DataType::Float32, 3)]);
+        let widened = || {
+            Arc::new(CastExpr::new(table.column("f"), DataType::Float64, None))
+                as Arc<dyn PhysicalExpr>
+        };
+        for op in [
+            Operator::Eq,
+            Operator::NotEq,
+            Operator::Lt,
+            Operator::LtEq,
+            Operator::Gt,
+            Operator::GtEq,
+        ] {
+            assert_eq!(
+                table.sql(&bin(widened(), op, lit(1.5f64))),
+                table.sql(&bin(table.column("f"), op, lit(1.5f32))),
+                "{op:?}"
+            );
+            // No `FLOAT` widens to the `DOUBLE` nearest 0.1.
+            assert!(
+                table.lowers_to_nothing(&bin(widened(), op, lit(0.1f64))),
+                "{op:?}"
+            );
+        }
+        assert_eq!(
+            table.sql(&bin(lit(1.5f64), Operator::Lt, widened())),
+            table.sql(&bin(table.column("f"), Operator::Gt, lit(1.5f32))),
+        );
+        assert_eq!(
+            table.sql(&bin(widened(), Operator::Eq, lit(f64::NAN))),
+            table.sql(&bin(table.column("f"), Operator::Eq, lit(f32::NAN))),
+        );
+        // A constant of another type, and a cast to another type, push nothing.
+        assert!(table.lowers_to_nothing(&bin(widened(), Operator::Gt, lit(1i64))));
+        let narrowed = Arc::new(CastExpr::new(table.column("f"), DataType::Int64, None))
+            as Arc<dyn PhysicalExpr>;
+        assert!(table.lowers_to_nothing(&bin(narrowed, Operator::Gt, lit(1i64))));
+        // A `DOUBLE` column cast to `DOUBLE` is not this form either.
+        let doubles = Fixture::new(&[("d", DataType::Float64, 3)]);
+        let same = Arc::new(CastExpr::new(doubles.column("d"), DataType::Float64, None))
+            as Arc<dyn PhysicalExpr>;
+        assert!(doubles.lowers_to_nothing(&bin(same, Operator::Gt, lit(1.5f64))));
     }
 
     /// Three-valued OR, as SQL evaluates it.

@@ -14,7 +14,8 @@
 //!   the file when the variable is unset; platform requirements are dropped.
 //! - `test-env NAME VALUE` defines `${NAME}` (also spelled `{NAME}`); `__TEST_DIR__` / `{TEST_DIR}` become
 //!   the file's temporary directory and `{UUID}` a unique name.
-//! - `loop` / `foreach` bodies are expanded. `concurrentloop` / `concurrentforeach`
+//! - `loop` / `foreach` bodies are expanded, their variable spelled `${var}` or
+//!   `{var}`. `concurrentloop` / `concurrentforeach`
 //!   run their iterations sequentially: the adapter has one DuckDB connection, so
 //!   these files test the end state, not the concurrency.
 //! - `mode skip` ... `mode unskip` regions are dropped.
@@ -53,6 +54,7 @@ const IGNORED_REQUIREMENTS: &[&str] = &[
     "parquet",
     "notwindows",
     "notmingw",
+    "notmusl",
     "64bit",
     "skip_reload",
     "no_alternative_verify",
@@ -224,11 +226,13 @@ fn expand_loops(lines: &[String]) -> Result<Vec<String>, String> {
         }
         let end = end.ok_or_else(|| format!("unterminated loop: {}", lines[i]))?;
         let body = &lines[i + 1..end];
-        let placeholder = format!("${{{variable}}}");
+        // DuckDB's runner accepts the loop variable as `${var}` and as `{var}`.
+        let braced = format!("{{{variable}}}");
+        let placeholder = format!("${braced}");
         for value in values {
             let substituted: Vec<String> = body
                 .iter()
-                .map(|line| line.replace(&placeholder, &value))
+                .map(|line| line.replace(&placeholder, &value).replace(&braced, &value))
                 .collect();
             out.extend(expand_loops(&substituted)?);
         }
@@ -934,7 +938,7 @@ mod tests {
     #[test]
     fn test_loop_expansion() {
         let lines: Vec<String> =
-            ["loop i 0 2", "SELECT ${i}", "foreach t a b", "${t}${i}", "endloop", "endloop"]
+            ["loop i 0 2", "SELECT ${i}", "foreach t a b", "{t}${i}", "endloop", "endloop"]
                 .iter()
                 .map(|s| s.to_string())
                 .collect();

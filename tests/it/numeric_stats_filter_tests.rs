@@ -4,16 +4,15 @@
 //! a constant in its own SQL. For a float column the two sides have to be read
 //! in a domain where they order exactly as the column's values do: a `FLOAT`
 //! bound written `1e+20` names the `f32` closest to 10^20, which is not the
-//! `DOUBLE` that text parses to. Comparing them as doubles skips the file
-//! holding the very row `c = 1e20::FLOAT` asks for (duckdb/ducklake#1604).
+//! `DOUBLE` that text parses to. Comparing them as doubles would skip the file
+//! holding the very row `c = 1e20::FLOAT` asks for.
 //!
 //! Each catalog here holds one value per data file, chosen at the edges where
 //! the domains part: values that print in exponent notation, `±FLT_MAX`,
 //! `±DBL_MAX`, subnormals, signed zeros, integers past 2^53, `DECIMAL`s
 //! wider than a double, and doubles whose shortest text is fixed-point with
 //! more digits than a double holds exactly (`0.48024702758086213`), which
-//! DuckDB parses as a `DECIMAL` whose conversion to `DOUBLE` is not correctly
-//! rounded. Every predicate (a sample by default; set
+//! DuckDB parses as a `DECIMAL`. Every predicate (a sample by default; set
 //! `NUMERIC_STATS_ALL_PREDICATES` for all) runs with the statistics filter
 //! honoured and ignored (the `PushdownToggle` of
 //! `pushdown_row_preservation_tests`), and the two answers must be identical.

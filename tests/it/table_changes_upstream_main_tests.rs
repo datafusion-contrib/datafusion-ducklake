@@ -1,6 +1,5 @@
-//! The change feeds follow official DuckLake's main branch, ahead of the
-//! extension this crate pins, for three cases of its `GetTableDeletions` and
-//! `GetTableInsertions`:
+//! The change feeds follow official DuckLake in three cases of its
+//! `GetTableDeletions` and `GetTableInsertions`:
 //!
 //! - a data file dropped in the snapshot that also wrote a delete file for it
 //!   (a transaction that deletes part of a file, then the rest) reports each
@@ -13,18 +12,18 @@
 //!   report nothing for it: not the files it ends, not the files it writes,
 //!   and not the rows of its outputs a merge later carries.
 //!
-//! The expected rows are those of official's own tests at its main branch:
+//! The expected rows are those of official's own tests:
 //! `test/sql/table_changes/table_changes_delete_rest_of_file.test`,
+//! `table_changes_delete_rest_of_file_flush.test`,
 //! `table_changes_rewrite_data_files.test`,
 //! `table_changes_rewrite_merged_twice.test` and
 //! `test/sql/issues/issue_1571_rewritten_inlined_delete_changes.test`. Each
 //! history is written by official DuckDB into DuckDB, SQLite and PostgreSQL
 //! metadata and read by this crate, and the rewrite histories are also written
 //! by this crate's own writers (SQLite, and PostgreSQL in the multi-catalog
-//! layout). Official's `table_changes_delete_rest_of_file_flush.test` is not
-//! here: the extension the tests run fails its history (a flush of inlined
-//! deletions and two `DELETE`s in one transaction) with an internal error, and
-//! this crate's writers commit no such transaction.
+//! layout). The history of `table_changes_delete_rest_of_file_flush.test` (a
+//! flush of inlined deletions and two `DELETE`s in one transaction) is
+//! official's alone: this crate's writers commit no such transaction.
 //!
 //! One history more checks the feeds this crate reads a page of inlined rows
 //! at a time against official's own feeds over the same catalog.
@@ -129,9 +128,10 @@ impl Official {
         let connection = duckdb_connection();
         connection
             .execute_batch(&format!(
-                "ATTACH '{}' AS dl (DATA_PATH '{}/', DATA_INLINING_ROW_LIMIT {inlining_row_limit})",
+                "ATTACH '{}' AS dl (DATA_PATH '{}/', DATA_INLINING_ROW_LIMIT {inlining_row_limit}{})",
                 metadata.ducklake_uri(),
-                data.display()
+                data.display(),
+                metadata.ducklake_attach_options()
             ))
             .unwrap();
         Self {
@@ -288,6 +288,55 @@ async fn delete_rest_of_file(metadata: &Metadata, data: &Path) {
             &format!("{}|2", s3 + 1),
             &format!("{}|3", s3 + 1),
         ]),
+    );
+}
+
+/// `table_changes_delete_rest_of_file_flush.test`: a transaction that flushes
+/// a data file's inlined deletion, deletes part of the file and then the rest
+/// reports the flushed deletion at its own snapshot and every other row once.
+async fn delete_rest_of_file_flush(metadata: &Metadata, data: &Path) {
+    let s4 = {
+        let official = Official::attach(metadata, data, 0);
+        official.run(
+            "CREATE TABLE dl.f AS SELECT i AS id FROM range(5) t(i);
+             CALL dl.set_option('data_inlining_row_limit', 1, table_name => 'f');
+             DELETE FROM dl.f WHERE id = 0;",
+        );
+        let s4 = official.head();
+        official.run(
+            "BEGIN;
+             CALL ducklake_flush_inlined_data('dl');
+             DELETE FROM dl.f WHERE id IN (1, 2);
+             DELETE FROM dl.f WHERE id >= 3;
+             COMMIT",
+        );
+        s4
+    };
+    let provider = crate_provider(metadata).await;
+    let at_s4 = SessionContext::new();
+    at_s4.register_catalog(
+        "ducklake",
+        Arc::new(DuckLakeCatalog::with_snapshot(provider, s4).unwrap()),
+    );
+    assert_eq!(
+        rows(&at_s4, "SELECT count(*) FROM ducklake.main.f").await,
+        expect(&["4"]),
+    );
+    let ctx = crate_reader(metadata).await;
+    assert_eq!(
+        feed(&ctx, "table_changes", "f", (s4, s4), "rowid, change_type").await,
+        expect(&["0|delete"]),
+    );
+    assert_eq!(
+        feed(
+            &ctx,
+            "table_changes",
+            "f",
+            (s4 + 1, s4 + 1),
+            "rowid, change_type"
+        )
+        .await,
+        expect(&["1|delete", "2|delete", "3|delete", "4|delete"]),
     );
 }
 
@@ -474,10 +523,10 @@ async fn rewritten_inlined_deletes(metadata: &Metadata, data: &Path) {
 }
 
 /// Inlined deletions of two rows of a data file, then a `DELETE` of the rest
-/// (inlining limit 5). Official has no test of this history, and the
-/// extension the tests run does not retire the file whole: the last `DELETE`
-/// writes a delete file of the other 18 rows, its inlined deletions not
-/// counted. The expected rows follow official's main-branch code:
+/// (inlining limit 5). Official has no test of this history, and does not
+/// retire the file whole: the last `DELETE` writes a delete file of the other
+/// 18 rows, its inlined deletions not counted. The expected rows follow
+/// official's code:
 ///
 /// - `GetTableDeletions` (`src/storage/ducklake_metadata_manager.cpp`) reads
 ///   the delete file as an entry of the window when it begins in it, or when
@@ -730,6 +779,7 @@ macro_rules! official_history {
 }
 
 official_history!(delete_rest_of_file);
+official_history!(delete_rest_of_file_flush);
 official_history!(rewrite_data_files);
 official_history!(rewrite_merged_twice);
 official_history!(rewritten_inlined_deletes);
@@ -778,6 +828,13 @@ impl Lake {
 
     fn head(&self) -> i64 {
         self.provider.get_current_snapshot().unwrap()
+    }
+
+    /// The lake's oldest snapshot, the earliest version a change feed window
+    /// can start at.
+    fn first(&self) -> i64 {
+        let ids = self.provider.snapshot_ids_between(0, self.head()).unwrap();
+        *ids.first().expect("a lake has a snapshot")
     }
 
     async fn table(&self, name: &str) -> (SessionContext, DuckLakeTable) {
@@ -914,7 +971,7 @@ async fn crate_rewritten_delete_file_and_inlined_deletes(lake_u: Lake) {
         vec![format!("{d3}|1|13|13")]
     );
     assert_eq!(
-        change_counts(&ctx, "u", (0, rewrite)).await,
+        change_counts(&ctx, "u", (lake_u.first(), rewrite)).await,
         expect(&[
             &format!("{inserted}|insert|20"),
             &format!("{d1}|delete|12"),
@@ -955,7 +1012,7 @@ async fn crate_rewrite_data_files(lake_r: Lake) {
     whole.extend(deletes.iter().cloned());
     whole.sort();
     assert_eq!(
-        feed(&ctx, "table_changes", "t", (0, rewrite), all).await,
+        feed(&ctx, "table_changes", "t", (lake_r.first(), rewrite), all).await,
         whole
     );
     let mut sorted = deletes.to_vec();
@@ -975,7 +1032,14 @@ async fn crate_rewrite_data_files(lake_r: Lake) {
         expect(&["10|100", "11|101", "12|102"]),
     );
     assert_eq!(
-        feed(&ctx, "table_insertions", "t", (0, merge), "count(*)").await,
+        feed(
+            &ctx,
+            "table_insertions",
+            "t",
+            (lake_r.first(), merge),
+            "count(*)"
+        )
+        .await,
         expect(&["13"]),
     );
     assert_eq!(
@@ -983,7 +1047,7 @@ async fn crate_rewrite_data_files(lake_r: Lake) {
             &ctx,
             "table_changes",
             "t",
-            (0, merge),
+            (lake_r.first(), merge),
             "count(*) FILTER (WHERE change_type LIKE 'update%')"
         )
         .await,
@@ -1043,7 +1107,7 @@ async fn crate_rewrite_merged_twice(lake_m: Lake) {
     assert_eq!(lake_m.data_files("t"), 1, "the merge makes one file");
     let (ctx, _) = lake_m.session();
     assert_eq!(
-        change_counts(&ctx, "t", (0, merge)).await,
+        change_counts(&ctx, "t", (lake_m.first(), merge)).await,
         expect(&[
             &format!("{i1}|insert|10"),
             &format!("{i2}|insert|10"),
@@ -1060,8 +1124,7 @@ async fn crate_rewrite_merged_twice(lake_m: Lake) {
 /// A data file retired whole (here by an overwrite) after inlined deletions of
 /// its rows: the retirement deletes every other row of the file, and a window
 /// holding it reports the inlined deletions it holds at their own snapshots
-/// and none made before it (official's `GetTableDeletions` on its main
-/// branch, duckdb/ducklake#1571).
+/// and none made before it (official's `GetTableDeletions`).
 /// (Inlining limit 5.)
 async fn crate_retirement_after_inlined_deletes(lake: Lake) {
     lake.sql("CREATE TABLE lake.main.t (id INTEGER)").await;
@@ -1074,6 +1137,7 @@ async fn crate_retirement_after_inlined_deletes(lake: Lake) {
         .sql("INSERT OVERWRITE lake.main.t VALUES (100), (101)")
         .await;
     let (ctx, _) = lake.session();
+    let first = lake.first();
     assert_eq!(
         deletion_counts(&ctx, "t", (replaced, replaced)).await,
         vec![format!("{replaced}|18|2|19")]
@@ -1092,7 +1156,7 @@ async fn crate_retirement_after_inlined_deletes(lake: Lake) {
             &ctx,
             &format!(
                 "SELECT change_type, count(*), count(DISTINCT rowid) \
-                 FROM ducklake_table_changes('main.t', 0, {replaced}) GROUP BY change_type"
+                 FROM ducklake_table_changes('main.t', {first}, {replaced}) GROUP BY change_type"
             ),
         )
         .await,

@@ -475,6 +475,9 @@ pub struct GlobalColumnStat {
     pub max_value: Option<String>,
     pub contains_null: Option<bool>,
     pub contains_nan: Option<bool>,
+    /// Whether the stored row holds `extra_stats` (a `GEOMETRY` or `VARIANT`
+    /// column's), which this crate keeps and does not compute.
+    pub has_extra_stats: bool,
 }
 
 /// Aggregate per-file column stats into the table-wide roll-up.
@@ -579,6 +582,7 @@ pub fn aggregate_global_column_stats(
             // upper bound (NaN would sort above it), so it must never be
             // claimed while any file's NaN state is unknown.
             contains_nan: (a.nan_present == live_file_count).then_some(a.has_nan),
+            has_extra_stats: false,
         })
         .collect();
     out.sort_by_key(|g| g.column_id);
@@ -603,20 +607,29 @@ pub struct ColumnStats {
     /// Whether some value is not NULL, when `num_values` and `null_count` do
     /// not say.
     pub any_valid: bool,
+    /// Whether the table holds rows these statistics have no bounds for
+    /// (official's `bounds_unknown`): new values set the bounds only once the
+    /// live values are known to be NULL.
+    pub bounds_unknown: bool,
 }
 
 impl ColumnStats {
     /// A stored `ducklake_table_column_stats` row, read as official's
-    /// `FromGlobalStats` reads it: a row with neither bound holds no valid
-    /// value.
-    pub fn from_global(stat: &GlobalColumnStat) -> Self {
+    /// `FromGlobalStats` reads it: a row with neither bound and no
+    /// `extra_stats` holds no valid value in an empty table, and has unknown
+    /// bounds in a table that `has_rows` (a `record_count` above zero, or
+    /// unknown).
+    pub fn from_global(stat: &GlobalColumnStat, has_rows: bool) -> Self {
+        let any_valid =
+            stat.min_value.is_some() || stat.max_value.is_some() || stat.has_extra_stats;
         Self {
             min_value: stat.min_value.clone(),
             max_value: stat.max_value.clone(),
             null_count: stat.contains_null.map(u64::from),
             num_values: None,
             contains_nan: stat.contains_nan,
-            any_valid: stat.min_value.is_some() || stat.max_value.is_some(),
+            any_valid,
+            bounds_unknown: !any_valid && has_rows,
         }
     }
 
@@ -634,19 +647,68 @@ impl ColumnStats {
             num_values,
             contains_nan: stat.contains_nan,
             any_valid: true,
+            bounds_unknown: false,
         }
     }
 
     /// The statistics of rows written inline, which official gathers with a
-    /// NULL count but no value count or NaN flag.
+    /// NULL count, no value count, and a NaN flag for `FLOAT` and `DOUBLE`.
     pub fn from_inlined(stat: &InlinedColumnStat) -> Self {
         Self {
             min_value: stat.min_value.clone(),
             max_value: stat.max_value.clone(),
             null_count: Some(u64::from(stat.contains_null)),
             num_values: None,
-            contains_nan: None,
+            contains_nan: stat.contains_nan,
             any_valid: stat.any_valid,
+            bounds_unknown: false,
+        }
+    }
+
+    /// The statistics of rows whose values of the field are not known, as
+    /// official's `DuckLakeMissingField::AddStats` gives a field that does not
+    /// read as NULL: merged in, they leave the bounds, the NULL flag and the
+    /// NaN flag unknown.
+    pub fn unknown() -> Self {
+        Self {
+            min_value: None,
+            max_value: None,
+            null_count: None,
+            num_values: None,
+            contains_nan: None,
+            any_valid: true,
+            bounds_unknown: false,
+        }
+    }
+
+    /// The statistics of `count` rows that all read `value` (`None` for
+    /// NULL), as official's `FromConstant` builds them for the rows written
+    /// before a column was added.
+    pub fn from_constant(value: Option<&str>, count: u64) -> Self {
+        let bound = value.filter(|_| count > 0).map(str::to_string);
+        Self {
+            min_value: bound.clone(),
+            max_value: bound,
+            null_count: Some(if value.is_none() {
+                count
+            } else {
+                0
+            }),
+            num_values: Some(count),
+            contains_nan: None,
+            any_valid: value.is_some() && count > 0,
+            bounds_unknown: false,
+        }
+    }
+
+    /// The statistics official leaves a column with once a commit dropped the
+    /// table's last live rows (`ApplyDroppedFileStats`): nothing known, and no
+    /// valid value, so data added by the same or a later commit sets the
+    /// bounds.
+    pub fn reset() -> Self {
+        Self {
+            any_valid: false,
+            ..Self::unknown()
         }
     }
 
@@ -660,17 +722,17 @@ impl ColumnStats {
 
     /// Merge `new` in, as official's `DuckLakeColumnStats::MergeStats` does:
     /// counts add up and a flag ORs, each unknown once either side's is;
-    /// values that are all NULL leave the bounds alone; bounds of statistics
-    /// that held no valid value before this merge are replaced by `new`'s; otherwise each bound
-    /// widens, compared as `kind`, and is unknown once either side's is.
+    /// values that are all NULL leave the bounds alone; statistics that held
+    /// only NULLs take `new`'s bounds, unless their bounds are unknown, which
+    /// they then stay; otherwise each bound widens, compared as `kind`, and
+    /// is unknown once either side's is.
     pub fn merge(&mut self, new: &Self, kind: StatKind) {
         use std::cmp::Ordering;
-        // Whether every value so far was NULL, from the counts before this
-        // merge adds `new`'s: upstream main (`had_only_nulls`) gives such
-        // statistics `new`'s bounds. 1.5.5 asks after adding the counts, so a
-        // commit whose first file holds only NULLs loses the bounds of the
-        // files after it.
-        let had_valid = self.has_valid();
+        // Read before the counts of `new` are added.
+        let adopt_bounds = !self.bounds_unknown
+            && self.num_values.is_some()
+            && self.null_count.is_some()
+            && self.num_values == self.null_count;
         self.null_count = match (self.null_count, new.null_count) {
             (Some(a), Some(b)) => Some(a + b),
             _ => None,
@@ -686,7 +748,10 @@ impl ColumnStats {
         if !new.has_valid() {
             return;
         }
-        if !had_valid {
+        if adopt_bounds || !self.has_valid() {
+            if self.bounds_unknown {
+                return;
+            }
             self.min_value = new.min_value.clone();
             self.max_value = new.max_value.clone();
             self.any_valid = true;
@@ -720,130 +785,255 @@ impl ColumnStats {
             max_value: stored(&self.max_value),
             contains_null: self.null_count.map(|nulls| nulls > 0),
             contains_nan: self.contains_nan,
+            has_extra_stats: false,
         }
     }
 }
 
+/// A table's stored statistics as a commit starts from them, the state
+/// official's `InitializeGlobalStats` builds.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StoredTableStats {
+    /// Whether the table had a `ducklake_table_stats` row before this write.
+    pub initialized: bool,
+    /// Whether the table may hold rows: its `record_count` is above zero, or
+    /// unknown (official's `MayHaveRows`).
+    pub has_rows: bool,
+    /// The table's `ducklake_table_column_stats` rows.
+    pub columns: Vec<GlobalColumnStat>,
+}
+
+/// One newly written data file's, or one inlined write's, statistics: each
+/// field id it covers with its statistics.
+pub type NewColumnStats = Vec<(i64, ColumnStats)>;
+
+/// The stored columns whose bounds are unknown and which `new` data would set
+/// bounds for, were the table's live values of them all NULL — the columns
+/// official's `ResolveNullOnlyBounds` checks the live data of. A stored row
+/// cannot tell values that are all NULL from invalidated bounds; the live
+/// data can. The caller removes every column a live row may hold a value of
+/// and passes the rest to [`merge_table_column_stats`] as `null_only`.
+pub fn null_only_candidates(
+    stored: &StoredTableStats,
+    new: &[NewColumnStats],
+) -> std::collections::BTreeSet<i64> {
+    if !stored.initialized {
+        return std::collections::BTreeSet::new();
+    }
+    stored
+        .columns
+        .iter()
+        .filter(|stat| {
+            ColumnStats::from_global(stat, stored.has_rows).bounds_unknown
+                && stat.contains_null != Some(false)
+                && new_data_sets_bounds(stat.column_id, new)
+        })
+        .map(|stat| stat.column_id)
+        .collect()
+}
+
+/// Whether every one of `new` has statistics of the column, with both bounds
+/// wherever it holds a value, and one of them holds a value (official's
+/// `NewDataSetsBounds`).
+fn new_data_sets_bounds(column_id: i64, new: &[NewColumnStats]) -> bool {
+    let mut has_values = false;
+    for source in new {
+        let Some((_, stats)) = source.iter().find(|(id, _)| *id == column_id) else {
+            return false;
+        };
+        if !stats.has_valid() {
+            continue;
+        }
+        has_values = true;
+        if stats.min_value.is_none() || stats.max_value.is_none() {
+            return false;
+        }
+    }
+    has_values
+}
+
 /// Merge the statistics of newly written data into a table's stored
 /// roll-up, as official DuckLake does when it commits new data files or
-/// inlined rows, and return the rows to store.
+/// inlined rows (`GetNewDataFiles`), and return the rows to store.
 ///
-/// `initialized` says whether the table had a `ducklake_table_stats` row
-/// before this write. Without one, official starts from empty statistics and
-/// inserts a row for every field `new` covers. With one, it starts from the
-/// stored rows (see [`ColumnStats::from_global`]) and only updates them: a
-/// field with no stored row — a column added since, or a nested column's
-/// container — keeps none. A field some of `new` has values but no bounds
-/// for, other than for NaN, gets no row: its bounds are unknown, which a row
-/// cannot say. `new` is merged in order. Output is sorted by `column_id`.
+/// A table that is not `initialized` starts from empty statistics and gets a
+/// row for every field `new` covers. One that is starts from its stored rows
+/// (see [`ColumnStats::from_global`]) and only updates them: a field with no
+/// stored row — a nested column's container, or any field once a commit
+/// dropped a file beside live rows — keeps none. `null_only` are the columns
+/// of [`null_only_candidates`] no live row holds a value of; their bounds are
+/// no longer unknown. `new` is merged in order. Output is sorted by
+/// `column_id`.
 pub fn merge_table_column_stats(
-    existing: Vec<GlobalColumnStat>,
-    initialized: bool,
-    new: impl IntoIterator<Item = (i64, ColumnStats)>,
+    stored: StoredTableStats,
+    null_only: &std::collections::BTreeSet<i64>,
+    new: &[NewColumnStats],
     kind: impl Fn(i64) -> StatKind,
 ) -> Vec<GlobalColumnStat> {
     use std::collections::BTreeMap;
 
     let mut merged: BTreeMap<i64, ColumnStats> = BTreeMap::new();
-    if initialized {
-        for stat in &existing {
-            merged.insert(stat.column_id, ColumnStats::from_global(stat));
+    let mut extra = std::collections::BTreeSet::new();
+    if stored.initialized {
+        for stat in &stored.columns {
+            let mut stats = ColumnStats::from_global(stat, stored.has_rows);
+            if null_only.contains(&stat.column_id) {
+                stats.bounds_unknown = false;
+            }
+            if stat.has_extra_stats {
+                extra.insert(stat.column_id);
+            }
+            merged.insert(stat.column_id, stats);
         }
     }
     let mut added = std::collections::BTreeSet::new();
-    let mut touched = std::collections::BTreeSet::new();
-    let mut unknown = std::collections::BTreeSet::new();
-    for (column_id, stats) in new {
-        touched.insert(column_id);
-        // Values whose bounds are not known, which official's writers only
-        // produce for NaN (whose flag keeps a float's bounds unused), would
-        // leave a row with neither bound: one official reads as holding no
-        // valid value, and a later write would then narrow it to its own
-        // bounds. The field gets no row instead.
-        if stats.has_valid()
-            && (stats.min_value.is_none() || stats.max_value.is_none())
-            && stats.contains_nan != Some(true)
-        {
-            unknown.insert(column_id);
-        }
-        match merged.get_mut(&column_id) {
-            Some(current) => current.merge(&stats, kind(column_id)),
+    for (column_id, stats) in new.iter().flatten() {
+        match merged.get_mut(column_id) {
+            Some(current) => current.merge(stats, kind(*column_id)),
             None => {
-                added.insert(column_id);
-                merged.insert(column_id, stats);
+                added.insert(*column_id);
+                merged.insert(*column_id, stats.clone());
             },
         }
     }
-    // A bound holding a NUL byte cannot be stored (see `to_global`), so it
-    // is unknown too, as a Parquet file's NUL bound is; official writes the
-    // row without it, which official then reads as holding no valid value
-    // beyond the other bound. Only a merged bound counts: a file's NUL bound
-    // that another bound supersedes is not stored by official either.
-    let nul = |bound: &Option<String>| bound.as_ref().is_some_and(|text| text.contains('\0'));
     merged
         .into_iter()
-        .filter(|(column_id, _)| !initialized || !added.contains(column_id))
-        .filter(|(column_id, _)| !unknown.contains(column_id))
-        .filter(|(column_id, stats)| {
-            !touched.contains(column_id) || !(nul(&stats.min_value) || nul(&stats.max_value))
+        .filter(|(column_id, _)| !stored.initialized || !added.contains(column_id))
+        .map(|(column_id, stats)| GlobalColumnStat {
+            has_extra_stats: extra.contains(&column_id),
+            ..stats.to_global(column_id)
         })
-        // Nor may the merge itself leave a row with neither bound: a file
-        // whose float values are NaN, or whose writer omitted the bounds for
-        // one, has none, and merged in it leaves the column with none.
-        // Official stores that row, reads it as holding no value, and narrows
-        // it to the next write's bounds; here the field gets no row.
-        .filter(|(column_id, stats)| {
-            !(touched.contains(column_id)
-                && stats.has_valid()
-                && stats.min_value.is_none()
-                && stats.max_value.is_none())
-        })
-        .map(|(column_id, stats)| stats.to_global(column_id))
         .collect()
 }
 
-/// Merge newly committed data files' statistics, `files` in commit order and
-/// each holding its `ducklake_file_column_stats` rows, into a table's stored
-/// roll-up; see [`merge_table_column_stats`].
+/// The statistics of newly committed data files, `files` in commit order and
+/// each holding its `ducklake_file_column_stats` rows, as
+/// [`merge_table_column_stats`] merges them.
 ///
-/// `live_fields` are the field ids of the table's columns. A file that records
-/// no statistics for one of them while another file or the stored roll-up
-/// does, which official's writers never commit, leaves that field's bounds
-/// unknown; a stored row cannot say so — official reads one with neither
-/// bound as holding no valid value — so the field gets no row.
-pub fn merge_file_column_stats(
-    existing: Vec<GlobalColumnStat>,
-    initialized: bool,
+/// A file merges only the fields it records statistics of, as official's
+/// `MergeFileStats` does: one flushed from inlined rows written before a
+/// column was added records none of that column, whose roll-up already counts
+/// those rows (see `added_field_stats`). `unknown_fields` are the field ids
+/// that are different: a file that records no statistics for one of them
+/// while another file or the stored roll-up does holds values this crate
+/// knows nothing of, so it counts as [`ColumnStats::unknown`] there, which
+/// leaves the field's stored row without bounds.
+pub fn new_file_column_stats(
+    stored: &StoredTableStats,
     files: &[Vec<FileColumnStat>],
-    live_fields: &[i64],
-    kind: impl Fn(i64) -> StatKind,
-) -> Vec<GlobalColumnStat> {
+    unknown_fields: &[i64],
+) -> Vec<NewColumnStats> {
     use std::collections::BTreeSet;
 
     let mut covered: BTreeSet<i64> = files.iter().flatten().map(|stat| stat.column_id).collect();
-    if initialized {
-        covered.extend(existing.iter().map(|stat| stat.column_id));
+    if stored.initialized {
+        covered.extend(stored.columns.iter().map(|stat| stat.column_id));
     }
-    let unknown: BTreeSet<i64> = covered
-        .into_iter()
-        .filter(|id| live_fields.contains(id))
-        .filter(|id| {
-            files
+    covered.retain(|id| unknown_fields.contains(id));
+    files
+        .iter()
+        .map(|file| {
+            let mut stats: NewColumnStats = file
                 .iter()
-                .any(|file| !file.iter().any(|stat| stat.column_id == *id))
+                .map(|stat| (stat.column_id, ColumnStats::from_file(stat)))
+                .collect();
+            for id in &covered {
+                if !file.iter().any(|stat| stat.column_id == *id) {
+                    stats.push((*id, ColumnStats::unknown()));
+                }
+            }
+            stats
         })
-        .collect();
-    let mut merged = merge_table_column_stats(
-        existing,
-        initialized,
-        files
-            .iter()
-            .flatten()
-            .map(|stat| (stat.column_id, ColumnStats::from_file(stat))),
-        kind,
-    );
-    merged.retain(|stat| !unknown.contains(&stat.column_id));
-    merged
+        .collect()
+}
+
+/// Merge newly committed data files' statistics into a table's stored
+/// roll-up; see [`new_file_column_stats`] and [`merge_table_column_stats`].
+pub fn merge_file_column_stats(
+    stored: StoredTableStats,
+    null_only: &std::collections::BTreeSet<i64>,
+    files: &[Vec<FileColumnStat>],
+    unknown_fields: &[i64],
+    kind: impl Fn(i64) -> StatKind,
+) -> Vec<GlobalColumnStat> {
+    let new = new_file_column_stats(&stored, files, unknown_fields);
+    merge_table_column_stats(stored, null_only, &new, kind)
+}
+
+/// The rows official leaves in `ducklake_table_column_stats` once a commit
+/// dropped data files (`ApplyDroppedFileStats`): none while the table still
+/// holds rows, whose bounds the dropped files no longer vouch for, and every
+/// stored row reset to [`ColumnStats::reset`] once it holds none.
+pub fn column_stats_after_dropped_files(
+    stored: &[GlobalColumnStat],
+    live_rows_remain: bool,
+) -> Vec<GlobalColumnStat> {
+    if live_rows_remain {
+        return Vec::new();
+    }
+    stored
+        .iter()
+        .map(|stat| ColumnStats::reset().to_global(stat.column_id))
+        .collect()
+}
+
+/// A `FLOAT` column's stored bound once the column is widened to `DOUBLE`:
+/// the text of the double its float value widens to
+/// (`1.1` → `1.100000023841858`), as official's `WriteFloatWidenedStats`
+/// rewrites it (`CAST(CAST(CAST(bound AS REAL) AS DOUBLE) AS VARCHAR)`).
+/// `None` for text that is no float.
+pub fn widen_float_bound(bound: &str) -> Option<String> {
+    let value = f64::from(bound.trim().parse::<f32>().ok()?);
+    if value.is_nan() {
+        return Some(nan_text(value.is_sign_negative()));
+    }
+    encode_f64(value)
+}
+
+/// Whether `bound` is a bound a `FLOAT` file wrote that reads as another value
+/// in a `DOUBLE` column (official's `FloatBoundSql`): it is the text of a
+/// float, and that float widens to a double other than the one the text reads
+/// as.
+pub(crate) fn float_bound_reads_differently_as_double(bound: &str) -> bool {
+    match (bound.parse::<f32>(), bound.parse::<f64>()) {
+        (Ok(float), Ok(double)) => {
+            encode_f32(float).as_deref() == Some(bound) && f64::from(float) != double
+        },
+        _ => false,
+    }
+}
+
+/// Whether timestamp `bound` has more fractional digits than `digits`
+/// (official's `FinerTimestampBoundSql`).
+pub(crate) fn timestamp_bound_is_finer(bound: &str, digits: usize) -> bool {
+    let bytes = bound.as_bytes();
+    (0..bytes.len())
+        .find(|&at| bytes[at] == b'.' && bytes.get(at + 1).is_some_and(u8::is_ascii_digit))
+        .is_some_and(|at| {
+            bytes[at + 1..]
+                .iter()
+                .take_while(|byte| byte.is_ascii_digit())
+                .count()
+                > digits
+        })
+}
+
+/// Whether a widened `FLOAT` column's initial default, which the catalog
+/// stores as text, reads as its `FLOAT` value widened to `DOUBLE` (official's
+/// `DefaultSurvivesFloatWidening`). When it does not, rows written before the
+/// column hold a value the widened bounds do not cover, and official clears
+/// the bounds.
+pub fn default_survives_float_widening(initial_default: Option<&str>) -> bool {
+    let Some(text) = initial_default else {
+        return true;
+    };
+    match (text.trim().parse::<f32>(), text.trim().parse::<f64>()) {
+        (Ok(float), Ok(double)) => {
+            let widened = f64::from(float);
+            widened == double || (widened.is_nan() && double.is_nan())
+        },
+        _ => false,
+    }
 }
 
 /// The statistics of one column or nested leaf field over rows written inline,
@@ -861,6 +1051,9 @@ pub struct InlinedColumnStat {
     /// [`inline_stat_text`]).
     pub min_value: Option<String>,
     pub max_value: Option<String>,
+    /// Whether a value is NaN, for a `FLOAT` or `DOUBLE` field; `None` for
+    /// every other type.
+    pub contains_nan: Option<bool>,
 }
 
 /// A value written inline as official's inlined statistics spell it: DuckDB's
@@ -1006,6 +1199,8 @@ struct LeafStat {
     kind: StatKind,
     any_valid: bool,
     contains_null: bool,
+    /// `Some` for a `FLOAT` or `DOUBLE` field.
+    contains_nan: Option<bool>,
     min: Option<String>,
     max: Option<String>,
     bounds_known: bool,
@@ -1047,6 +1242,7 @@ impl LeafStat {
             contains_null: self.contains_null,
             min_value,
             max_value,
+            contains_nan: self.contains_nan,
         }
     }
 }
@@ -1124,6 +1320,8 @@ fn gather_field(
                 kind: StatKind::of_ducklake_type(ducklake_type),
                 any_valid: false,
                 contains_null: false,
+                contains_nan: matches!(array.data_type(), DataType::Float32 | DataType::Float64)
+                    .then_some(false),
                 min: None,
                 max: None,
                 bounds_known: true,
@@ -1143,6 +1341,13 @@ fn gather_field(
                     leaf.contains_null = true;
                     continue;
                 }
+                if matches!(
+                    &value,
+                    ScalarValue::Float32(Some(v)) if v.is_nan()
+                ) || matches!(&value, ScalarValue::Float64(Some(v)) if v.is_nan())
+                {
+                    leaf.contains_nan = Some(true);
+                }
                 leaf.add(inline_stat_text(&value, ducklake_type));
             }
         },
@@ -1154,19 +1359,26 @@ fn gather_field(
 /// as official DuckLake does on an inlined write; see
 /// [`merge_table_column_stats`].
 pub fn merge_inlined_column_stats(
-    existing: Vec<GlobalColumnStat>,
-    inlined: Vec<InlinedColumnStat>,
-    initialized: bool,
+    stored: StoredTableStats,
+    null_only: &std::collections::BTreeSet<i64>,
+    inlined: &[InlinedColumnStat],
     kind: impl Fn(i64) -> StatKind,
 ) -> Vec<GlobalColumnStat> {
     merge_table_column_stats(
-        existing,
-        initialized,
-        inlined
-            .iter()
-            .map(|stat| (stat.column_id, ColumnStats::from_inlined(stat))),
+        stored,
+        null_only,
+        &[new_inlined_column_stats(inlined)],
         kind,
     )
+}
+
+/// The statistics of one inlined write, as [`merge_table_column_stats`] merges
+/// them.
+pub fn new_inlined_column_stats(inlined: &[InlinedColumnStat]) -> NewColumnStats {
+    inlined
+        .iter()
+        .map(|stat| (stat.column_id, ColumnStats::from_inlined(stat)))
+        .collect()
 }
 
 // --------------------------------------------------------------------------
@@ -1571,6 +1783,33 @@ pub fn is_canonical_timestamptz(text: &str) -> bool {
 }
 
 #[cfg(test)]
+mod format_1_1_bound_tests {
+    use super::*;
+
+    #[test]
+    fn float_bounds_that_read_differently_as_double() {
+        assert!(float_bound_reads_differently_as_double("0.1"));
+        assert!(float_bound_reads_differently_as_double("1.1"));
+        // Exactly representable, so it widens to the double the text reads as.
+        assert!(!float_bound_reads_differently_as_double("1.5"));
+        // Not the text of a float: a double's digits.
+        assert!(!float_bound_reads_differently_as_double(
+            "1.100000023841858"
+        ));
+        assert!(!float_bound_reads_differently_as_double("abc"));
+        assert!(!float_bound_reads_differently_as_double("nan"));
+    }
+
+    #[test]
+    fn timestamp_bounds_finer_than_the_column() {
+        assert!(timestamp_bound_is_finer("2024-01-01 00:00:00.123456789", 6));
+        assert!(!timestamp_bound_is_finer("2024-01-01 00:00:00.123456", 6));
+        assert!(timestamp_bound_is_finer("2024-01-01 00:00:00.1", 0));
+        assert!(!timestamp_bound_is_finer("2024-01-01 00:00:00", 0));
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::Arc;
@@ -1889,6 +2128,7 @@ mod tests {
                 max_value: Some("10".to_string()),
                 contains_null: Some(true),
                 contains_nan: None, // per-file contains_nan always None ⇒ unknown
+                has_extra_stats: false,
             }]
         );
     }
@@ -1909,6 +2149,7 @@ mod tests {
                 max_value: None,
                 contains_null: None,
                 contains_nan: None,
+                has_extra_stats: false,
             }]
         );
     }
@@ -1938,7 +2179,31 @@ mod tests {
             max_value: bounds.map(|b| b.1.to_string()),
             contains_null: null,
             contains_nan: Some(false),
+            has_extra_stats: false,
         }
+    }
+
+    /// The statistics of a table that has them, with `columns` stored; it
+    /// holds rows.
+    fn table(columns: Vec<GlobalColumnStat>) -> StoredTableStats {
+        StoredTableStats {
+            initialized: true,
+            has_rows: true,
+            columns,
+        }
+    }
+
+    /// A table without statistics.
+    fn new_table() -> StoredTableStats {
+        StoredTableStats {
+            initialized: false,
+            has_rows: false,
+            columns: Vec::new(),
+        }
+    }
+
+    fn none() -> std::collections::BTreeSet<i64> {
+        std::collections::BTreeSet::new()
     }
 
     fn inlined(values: Vec<Option<i32>>) -> Vec<InlinedColumnStat> {
@@ -1953,15 +2218,17 @@ mod tests {
     }
 
     /// Official's `MergeStats` on an inlined write: bounds widen numerically,
-    /// `contains_nan` becomes unknown, an all-NULL write keeps the bounds, and
-    /// a column without a stored row gets none once the table has statistics.
+    /// the NaN flag of a column that is no float becomes unknown, an all-NULL
+    /// write keeps the bounds, and a column without a stored row gets none
+    /// once the table has statistics.
     #[test]
     fn inlined_stats_merge_as_official() {
-        let merged = merge_inlined_column_stats(
-            vec![stored(1, Some(false), Some(("5", "9")))],
-            inlined(vec![Some(10), Some(-2)]),
-            true,
-            |_| StatKind::Numeric,
+        let merge = |stored: StoredTableStats, values: Vec<Option<i32>>| {
+            merge_inlined_column_stats(stored, &none(), &inlined(values), |_| StatKind::Numeric)
+        };
+        let merged = merge(
+            table(vec![stored(1, Some(false), Some(("5", "9")))]),
+            vec![Some(10), Some(-2)],
         );
         assert_eq!(
             merged,
@@ -1971,57 +2238,72 @@ mod tests {
                 max_value: Some("10".to_string()),
                 contains_null: Some(false),
                 contains_nan: None,
+                has_extra_stats: false,
             }]
         );
 
-        let merged = merge_inlined_column_stats(
-            vec![stored(1, Some(false), Some(("5", "9")))],
-            inlined(vec![None]),
-            true,
-            |_| StatKind::Numeric,
+        let merged = merge(
+            table(vec![stored(1, Some(false), Some(("5", "9")))]),
+            vec![None],
         );
         assert_eq!(merged[0].min_value.as_deref(), Some("5"));
         assert_eq!(merged[0].max_value.as_deref(), Some("9"));
         assert_eq!(merged[0].contains_null, Some(true));
 
-        // A stored row with neither bound is official's "no valid value", so
-        // it takes the inlined bounds whatever its NULL flag says.
+        // A stored row with neither bound has unknown bounds while the table
+        // holds rows, and keeps them unknown.
         for null in [Some(true), Some(false), None] {
-            let merged = merge_inlined_column_stats(
-                vec![stored(1, null, None)],
-                inlined(vec![Some(3)]),
-                true,
-                |_| StatKind::Numeric,
-            );
-            assert_eq!(merged[0].min_value.as_deref(), Some("3"));
-            assert_eq!(merged[0].max_value.as_deref(), Some("3"));
+            let merged = merge(table(vec![stored(1, null, None)]), vec![Some(3)]);
+            assert_eq!(merged[0].min_value, None);
+            assert_eq!(merged[0].max_value, None);
         }
+        // In an empty table it holds no valid value, and takes the inlined
+        // bounds.
+        let merged = merge(
+            StoredTableStats {
+                has_rows: false,
+                ..table(vec![stored(1, Some(true), None)])
+            },
+            vec![Some(3)],
+        );
+        assert_eq!(merged[0].min_value.as_deref(), Some("3"));
+        assert_eq!(merged[0].max_value.as_deref(), Some("3"));
+        // So does one whose live values are known to be all NULL.
+        let stats = table(vec![stored(1, Some(true), None)]);
+        let new = [new_inlined_column_stats(&inlined(vec![Some(3)]))];
+        let candidates = null_only_candidates(&stats, &new);
+        assert_eq!(candidates.into_iter().collect::<Vec<_>>(), vec![1]);
+        let merged = merge_table_column_stats(stats, &[1].into(), &new, |_| StatKind::Numeric);
+        assert_eq!(merged[0].min_value.as_deref(), Some("3"));
+        assert_eq!(merged[0].max_value.as_deref(), Some("3"));
+        // A row that says the column holds no NULL is not checked: its
+        // values are not all NULL.
+        let stats = table(vec![stored(1, Some(false), None)]);
+        assert!(null_only_candidates(&stats, &new).is_empty());
+        // Nor is one the new data sets no bounds for.
+        let stats = table(vec![stored(1, Some(true), None)]);
+        let nulls = [new_inlined_column_stats(&inlined(vec![None]))];
+        assert!(null_only_candidates(&stats, &nulls).is_empty());
+
         // One unknown bound beside a known one stays unknown.
-        let merged = merge_inlined_column_stats(
-            vec![GlobalColumnStat {
+        let merged = merge(
+            table(vec![GlobalColumnStat {
                 max_value: None,
                 ..stored(1, Some(false), Some(("5", "9")))
-            }],
-            inlined(vec![Some(3)]),
-            true,
-            |_| StatKind::Numeric,
+            }]),
+            vec![Some(3)],
         );
         assert_eq!(merged[0].min_value.as_deref(), Some("3"));
         assert_eq!(merged[0].max_value, None);
 
-        let merged = merge_inlined_column_stats(
-            vec![stored(2, Some(false), Some(("a", "b")))],
-            inlined(vec![Some(3)]),
-            true,
-            |_| StatKind::Numeric,
+        let merged = merge(
+            table(vec![stored(2, Some(false), Some(("a", "b")))]),
+            vec![Some(3)],
         );
         assert_eq!(merged.len(), 1);
         assert_eq!(merged[0].column_id, 2);
 
-        let merged =
-            merge_inlined_column_stats(Vec::new(), inlined(vec![Some(3), None]), false, |_| {
-                StatKind::Numeric
-            });
+        let merged = merge(new_table(), vec![Some(3), None]);
         assert_eq!(
             merged,
             vec![GlobalColumnStat {
@@ -2030,8 +2312,103 @@ mod tests {
                 max_value: Some("3".to_string()),
                 contains_null: Some(true),
                 contains_nan: None,
+                has_extra_stats: false,
             }]
         );
+    }
+
+    /// Inlined `FLOAT` and `DOUBLE` values report whether one is NaN, which
+    /// stays in the bounds, as official's `GetVectorStats` gathers them.
+    #[test]
+    fn inlined_floats_report_nan() {
+        let batch = arrow::record_batch::RecordBatch::try_new(
+            Arc::new(arrow::datatypes::Schema::new(vec![
+                arrow::datatypes::Field::new("d", arrow::datatypes::DataType::Float64, true),
+                arrow::datatypes::Field::new("f", arrow::datatypes::DataType::Float32, true),
+            ])),
+            vec![
+                Arc::new(arrow::array::Float64Array::from(vec![
+                    Some(1.0),
+                    Some(f64::NAN),
+                    None,
+                ])),
+                Arc::new(arrow::array::Float32Array::from(vec![
+                    Some(1.0),
+                    Some(2.0),
+                    None,
+                ])),
+            ],
+        )
+        .unwrap();
+        let fields = [(1, "float64".to_string()), (2, "float32".to_string())];
+        let stats = inlined_column_stats(&[batch], &fields, |_| None).unwrap();
+        assert_eq!(stats[0].contains_nan, Some(true));
+        assert_eq!(stats[0].max_value.as_deref(), Some("nan"));
+        assert_eq!(stats[1].contains_nan, Some(false));
+        let merged =
+            merge_inlined_column_stats(new_table(), &none(), &stats, |_| StatKind::Numeric);
+        assert_eq!(merged[0].contains_nan, Some(true));
+        assert_eq!(merged[1].contains_nan, Some(false));
+    }
+
+    /// Golden `CAST(CAST(CAST(bound AS REAL) AS DOUBLE) AS VARCHAR)` text
+    /// from DuckDB 2.0.1, which official writes over a `FLOAT` column's bounds
+    /// when the column is widened to `DOUBLE`.
+    #[test]
+    fn widened_float_bounds_match_duckdb() {
+        for (bound, widened) in [
+            ("1.1", "1.100000023841858"),
+            ("3.4028235e+38", "3.4028234663852886e+38"),
+            ("-inf", "-inf"),
+            ("nan", "nan"),
+            ("1e-07", "1.0000000116860974e-07"),
+            ("2.5", "2.5"),
+        ] {
+            assert_eq!(
+                widen_float_bound(bound).as_deref(),
+                Some(widened),
+                "{bound}"
+            );
+        }
+        assert_eq!(widen_float_bound("abc"), None);
+        assert!(default_survives_float_widening(None));
+        assert!(default_survives_float_widening(Some("2.5")));
+        assert!(!default_survives_float_widening(Some("1.1")));
+    }
+
+    /// Official's `ApplyDroppedFileStats`: dropped files beside live rows
+    /// leave no column statistics, and ones that leave no row reset them.
+    #[test]
+    fn dropped_files_clear_or_reset_column_stats() {
+        let rows = vec![stored(1, Some(false), Some(("5", "9")))];
+        assert!(column_stats_after_dropped_files(&rows, true).is_empty());
+        let reset = column_stats_after_dropped_files(&rows, false);
+        assert_eq!(
+            reset,
+            vec![GlobalColumnStat {
+                column_id: 1,
+                min_value: None,
+                max_value: None,
+                contains_null: None,
+                contains_nan: None,
+                has_extra_stats: false,
+            }]
+        );
+        // The rows of an emptied table take the next write's bounds; its
+        // NULL and NaN flags stay unknown.
+        let merged = merge_inlined_column_stats(
+            StoredTableStats {
+                has_rows: false,
+                ..table(reset)
+            },
+            &none(),
+            &inlined(vec![Some(7)]),
+            |_| StatKind::Numeric,
+        );
+        assert_eq!(merged[0].min_value.as_deref(), Some("7"));
+        assert_eq!(merged[0].max_value.as_deref(), Some("7"));
+        assert_eq!(merged[0].contains_null, None);
+        assert_eq!(merged[0].contains_nan, None);
     }
 
     /// A file whose column is all NULL contributes no bounds and does not
@@ -2154,8 +2531,8 @@ mod tests {
     }
 
     /// Official's `MergeStats` for committed files: an all-NULL file leaves
-    /// the bounds alone, a row with neither bound takes the next file's, and
-    /// once the table has statistics only its stored rows are updated.
+    /// the bounds alone, a row with neither bound stays unknown, and once the
+    /// table has statistics only its stored rows are updated.
     #[test]
     fn file_stats_merge_as_official() {
         let file = |column_id: i64, bounds: Option<(&str, &str)>, values: i64, nulls: i64| {
@@ -2171,8 +2548,8 @@ mod tests {
         let numeric = |_| StatKind::Numeric;
         // Inlined 1..3 stored, then a file of 20 NULLs: bounds kept.
         let merged = merge_file_column_stats(
-            vec![stored(1, Some(false), Some(("1", "3")))],
-            true,
+            table(vec![stored(1, Some(false), Some(("1", "3")))]),
+            &none(),
             &[vec![file(1, None, 0, 20)]],
             &[1],
             numeric,
@@ -2180,11 +2557,22 @@ mod tests {
         assert_eq!(merged[0].min_value.as_deref(), Some("1"));
         assert_eq!(merged[0].max_value.as_deref(), Some("3"));
         assert_eq!(merged[0].contains_null, Some(true));
-        // A stored row with neither bound takes the file's.
+        // A stored row with neither bound stays unknown, unless the live
+        // values are known to be all NULL.
+        let files = [vec![file(1, Some(("4", "9")), 2, 0)]];
         let merged = merge_file_column_stats(
-            vec![stored(1, Some(true), None)],
-            true,
-            &[vec![file(1, Some(("4", "9")), 2, 0)]],
+            table(vec![stored(1, Some(true), None)]),
+            &none(),
+            &files,
+            &[1],
+            numeric,
+        );
+        assert_eq!(merged[0].min_value, None);
+        assert_eq!(merged[0].max_value, None);
+        let merged = merge_file_column_stats(
+            table(vec![stored(1, Some(true), None)]),
+            &[1].into(),
+            &files,
             &[1],
             numeric,
         );
@@ -2192,8 +2580,8 @@ mod tests {
         assert_eq!(merged[0].max_value.as_deref(), Some("9"));
         // Fields without a stored row get none once the table has statistics.
         let merged = merge_file_column_stats(
-            vec![stored(1, Some(false), Some(("1", "3")))],
-            true,
+            table(vec![stored(1, Some(false), Some(("1", "3")))]),
+            &none(),
             &[vec![file(1, Some(("2", "2")), 1, 0), file(2, Some(("7", "7")), 1, 0)]],
             &[1, 2],
             numeric,
@@ -2201,26 +2589,36 @@ mod tests {
         assert_eq!(merged.len(), 1);
         // Without statistics every field the files cover gets a row.
         let merged = merge_file_column_stats(
-            Vec::new(),
-            false,
+            new_table(),
+            &none(),
             &[vec![file(1, Some(("2", "2")), 1, 0), file(2, Some(("7", "7")), 1, 0)]],
             &[1, 2],
             numeric,
         );
         assert_eq!(merged.len(), 2);
-        // A file without statistics for a live field leaves it with no row.
+        // A file without statistics for a live field leaves its row unknown.
         let merged = merge_file_column_stats(
-            vec![stored(1, Some(false), Some(("1", "3")))],
-            true,
+            table(vec![stored(1, Some(false), Some(("1", "3")))]),
+            &none(),
             &[vec![file(1, Some(("2", "2")), 1, 0)], Vec::new()],
             &[1],
             numeric,
         );
-        assert!(merged.is_empty());
+        assert_eq!(
+            merged,
+            vec![GlobalColumnStat {
+                column_id: 1,
+                min_value: None,
+                max_value: None,
+                contains_null: None,
+                contains_nan: None,
+                has_extra_stats: false,
+            }]
+        );
         // A NaN-bearing file's bounds still widen; its flag ORs in.
         let merged = merge_file_column_stats(
-            vec![stored(1, Some(false), Some(("1.0", "3.0")))],
-            true,
+            table(vec![stored(1, Some(false), Some(("1.0", "3.0")))]),
+            &none(),
             &[vec![FileColumnStat {
                 contains_nan: Some(true),
                 ..file(1, Some(("7.0", "7.0")), 2, 0)
@@ -2232,7 +2630,7 @@ mod tests {
         assert_eq!(merged[0].contains_nan, Some(true));
     }
 
-    /// Golden `CAST(value AS VARCHAR)` text from DuckDB 1.5.5, which official
+    /// Golden `CAST(value AS VARCHAR)` text from DuckDB 2.0.1, which official
     /// writes as the bounds of inlined rows.
     #[test]
     fn inline_stat_text_matches_duckdb() {
@@ -2386,8 +2784,20 @@ mod tests {
 mod merge_regression_tests {
     use super::*;
 
+    fn new_table() -> StoredTableStats {
+        StoredTableStats {
+            initialized: false,
+            has_rows: false,
+            columns: Vec::new(),
+        }
+    }
+
+    fn none() -> std::collections::BTreeSet<i64> {
+        std::collections::BTreeSet::new()
+    }
+
     /// A commit whose first file holds only NULLs of a column keeps the
-    /// bounds the later files bring, as upstream main's `MergeStats` does.
+    /// bounds the later files bring, as official's `MergeStats` adopts them.
     #[test]
     fn a_null_file_before_values_keeps_their_bounds() {
         let file = |min: Option<&str>, nulls: i64, values: i64| {
@@ -2401,8 +2811,8 @@ mod merge_regression_tests {
             }]
         };
         let merged = merge_file_column_stats(
-            Vec::new(),
-            false,
+            new_table(),
+            &none(),
             &[file(None, 1, 0), file(Some("4"), 0, 1)],
             &[2],
             |_| StatKind::of_ducklake_type("int64"),
@@ -2413,38 +2823,12 @@ mod merge_regression_tests {
         assert_eq!(merged[0].contains_null, Some(true));
     }
 
-    /// A NaN-only file merged beside statistics without a NaN flag leaves no
-    /// row with neither bound, which official would read as holding no value.
+    /// A file without float bounds (NaN only) beside files with values
+    /// leaves the column's row without bounds, in either order, as official
+    /// 2.0.1 stores it (`0|1|NULL|NULL`); with rows in the table, a row
+    /// without bounds reads as unknown.
     #[test]
-    fn a_nan_only_write_beside_unflagged_stats_leaves_no_row() {
-        let nan_only = ColumnStats {
-            min_value: None,
-            max_value: None,
-            null_count: Some(0),
-            num_values: Some(1),
-            contains_nan: Some(true),
-            any_valid: true,
-        };
-        let inlined = ColumnStats {
-            min_value: None,
-            max_value: None,
-            null_count: Some(1),
-            num_values: None,
-            contains_nan: None,
-            any_valid: false,
-        };
-        let merged =
-            merge_table_column_stats(Vec::new(), false, [(4, nan_only), (4, inlined)], |_| {
-                StatKind::of_ducklake_type("float")
-            });
-        assert!(merged.is_empty(), "{merged:?}");
-    }
-
-    /// A file without float bounds (NaN only, or bounds its writer omitted
-    /// for a NaN) beside files with values leaves the column no row, in
-    /// either order: its values may lie outside the others' bounds.
-    #[test]
-    fn a_boundless_nan_file_leaves_no_row() {
+    fn a_boundless_nan_file_leaves_a_row_without_bounds() {
         let file = |bounds: Option<(&str, &str)>, nan: bool| {
             vec![FileColumnStat {
                 column_id: 4,
@@ -2460,16 +2844,20 @@ mod merge_regression_tests {
             [file(Some(("1.0", "2.0")), false), file(None, true)],
             [file(None, true), file(Some(("1.0", "2.0")), false)],
         ] {
-            let merged = merge_file_column_stats(Vec::new(), false, &files, &[4], float);
-            assert!(merged.is_empty(), "{merged:?}");
+            let merged = merge_file_column_stats(new_table(), &none(), &files, &[4], float);
+            assert_eq!(merged.len(), 1, "{merged:?}");
+            assert_eq!(merged[0].min_value, None);
+            assert_eq!(merged[0].max_value, None);
+            assert_eq!(merged[0].contains_null, Some(false));
+            assert_eq!(merged[0].contains_nan, Some(true));
         }
     }
 
-    /// A file's bound holding a NUL byte that another file's bound
-    /// supersedes leaves the merged bounds stored, as official stores them; a
-    /// merged bound holding one leaves the field without a row.
+    /// A merged bound holding a NUL byte is stored as NULL beside the other
+    /// bound, as official 2.0.1 stores it (`NULL|x`); one another file's
+    /// bound supersedes leaves both stored.
     #[test]
-    fn a_superseded_nul_bound_keeps_the_row() {
+    fn a_nul_bound_is_stored_as_null() {
         let file = |min: &str, max: &str| {
             vec![FileColumnStat {
                 column_id: 3,
@@ -2482,8 +2870,8 @@ mod merge_regression_tests {
         };
         let text = |_| StatKind::of_ducklake_type("varchar");
         let merged = merge_file_column_stats(
-            Vec::new(),
-            false,
+            new_table(),
+            &none(),
             &[file("%_", "x"), file("a\0b", "c")],
             &[3],
             text,
@@ -2492,12 +2880,14 @@ mod merge_regression_tests {
         assert_eq!(merged[0].min_value.as_deref(), Some("%_"));
         assert_eq!(merged[0].max_value.as_deref(), Some("x"));
         let merged = merge_file_column_stats(
-            Vec::new(),
-            false,
+            new_table(),
+            &none(),
             &[file("b", "x"), file("a\0b", "c")],
             &[3],
             text,
         );
-        assert!(merged.is_empty(), "{merged:?}");
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].min_value, None);
+        assert_eq!(merged[0].max_value.as_deref(), Some("x"));
     }
 }
