@@ -190,6 +190,78 @@ async fn make_writer(t: &TempDir) -> SqliteMetadataWriter {
     w
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn added_blob_defaults_match_inlined_and_parquet_rows() {
+    let temp = TempDir::new().unwrap();
+    let writer = Arc::new(make_writer(&temp).await);
+    let inserted = DuckLakeTableWriter::new(writer.clone(), object_store())
+        .unwrap()
+        .append_table("main", "t", &[batch(vec![1], vec![10])])
+        .await
+        .unwrap();
+    assert_eq!(inserted.files_written, 0);
+    let parquet = DuckLakeTableWriter::new(writer.clone(), object_store())
+        .unwrap()
+        .with_options(&DuckLakeWriteOptions::default().with_data_inlining_row_limit(0))
+        .append_table("main", "t", &[batch(vec![2], vec![20])])
+        .await
+        .unwrap();
+    assert_eq!(parquet.files_written, 1);
+
+    let columns = vec![
+        ColumnDef::from_arrow("id", &DataType::Int32, false).unwrap(),
+        ColumnDef::from_arrow("val", &DataType::Int32, false).unwrap(),
+        ColumnDef::new("literal", "blob", true)
+            .unwrap()
+            .with_default("deadbeef")
+            .unwrap(),
+        ColumnDef::new("escaped", "blob", true)
+            .unwrap()
+            .with_default(r"\xDE\xAD\xBE\xEF")
+            .unwrap(),
+    ];
+    let setup = writer
+        .begin_write_transaction("main", "t", &columns, WriteMode::Append)
+        .unwrap();
+    writer
+        .publish_snapshot(
+            setup.table_id,
+            "main",
+            "t",
+            setup.snapshot_id,
+            WriteMode::Append,
+            setup.base_snapshot_id,
+            &columns,
+            &setup.column_ids,
+        )
+        .unwrap();
+
+    let provider = SqliteMetadataProvider::new(&ro_url(&temp)).await.unwrap();
+    let catalog = DuckLakeCatalog::new(provider).unwrap();
+    let ctx = SessionContext::new();
+    ctx.register_catalog("ducklake", Arc::new(catalog));
+    let batches = ctx
+        .sql("SELECT id, literal, escaped FROM ducklake.main.t ORDER BY id")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 2);
+    for batch in &batches {
+        for row in 0..batch.num_rows() {
+            assert_eq!(
+                ScalarValue::try_from_array(batch.column(1), row).unwrap(),
+                ScalarValue::BinaryView(Some(b"deadbeef".to_vec()))
+            );
+            assert_eq!(
+                ScalarValue::try_from_array(batch.column(2), row).unwrap(),
+                ScalarValue::BinaryView(Some(vec![0xde, 0xad, 0xbe, 0xef]))
+            );
+        }
+    }
+}
+
 fn create_empty_table(writer: &SqliteMetadataWriter, table_name: &str) {
     let columns = vec![
         ColumnDef::from_arrow("id", &DataType::Int32, false).unwrap(),
