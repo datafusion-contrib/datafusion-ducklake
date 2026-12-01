@@ -7884,6 +7884,71 @@ async fn drop_catalog_reclaims_children_and_spares_other_catalogs() {
     );
 }
 
+/// Expiry keeps an expired snapshot's change row, as official does. Dropping
+/// its catalog deletes it, and another catalog's change rows, expired or live,
+/// stay.
+#[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(all(feature = "skip-tests-with-docker", target_os = "macos"), ignore)]
+async fn drop_catalog_deletes_its_expired_snapshots_change_rows() {
+    use datafusion_ducklake::maintenance::ExpireCriteria;
+
+    let (pool, _c) = spin_up_postgres().await.unwrap();
+    let mgr = MulticatalogManager::new(pool.clone());
+    let mut snapshots = Vec::new();
+    for name in ["pg_doomed", "pg_keeper"] {
+        let cat = mgr.create_catalog(name).await.unwrap();
+        let w = PostgresMetadataWriter::with_pool(pool.clone(), cat)
+            .await
+            .unwrap();
+        w.set_data_path("/data").unwrap();
+        let (_tid, s1, s2, s3) = three_generations(&w, "public", "t");
+        let expired = mgr
+            .expire_snapshots_in_catalog(name, ExpireCriteria::Versions(vec![s1, s2]))
+            .await
+            .unwrap();
+        assert_eq!(expired.len(), 2, "{name}");
+        snapshots.push([s1, s2, s3]);
+    }
+    let changes = |ids: [i64; 3]| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM ducklake_snapshot_changes WHERE snapshot_id = ANY($1)",
+            )
+            .bind(ids.to_vec())
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        }
+    };
+    assert_eq!(
+        changes(snapshots[0]).await,
+        3,
+        "expiry kept the change rows"
+    );
+    assert_eq!(changes(snapshots[1]).await, 3);
+
+    assert!(mgr.drop_catalog("pg_doomed").await.unwrap());
+
+    assert_eq!(
+        changes(snapshots[0]).await,
+        0,
+        "drop_catalog left change rows of its expired snapshots"
+    );
+    assert_eq!(
+        changes(snapshots[1]).await,
+        3,
+        "drop_catalog deleted another catalog's change rows"
+    );
+    let recorded: Vec<i64> = sqlx::query_scalar(
+        "SELECT snapshot_id FROM ducklake_catalog_expired_snapshot ORDER BY snapshot_id",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(recorded, snapshots[1][..2].to_vec());
+}
+
 // ---------------------------------------------------------------------------
 // File ownership: relative rows own, absolute rows reference.
 //

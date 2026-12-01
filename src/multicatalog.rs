@@ -552,17 +552,23 @@ impl MulticatalogManager {
         .execute(&mut *tx)
         .await?;
 
-        // Snapshots are catalog-scoped only via the snapshot map; they
-        // carry no catalog_id of their own, so the map is the only path
-        // to locate them.
+        // Snapshots carry no catalog_id of their own. The map finds the
+        // catalog's live snapshots, and `ducklake_catalog_expired_snapshot`
+        // its expired ones, whose change rows expiry keeps.
         sqlx::query(
             "DELETE FROM ducklake_snapshot_changes WHERE snapshot_id IN (
                 SELECT snapshot_id FROM ducklake_catalog_snapshot_map WHERE catalog_id = $1
+                UNION ALL
+                SELECT snapshot_id FROM ducklake_catalog_expired_snapshot WHERE catalog_id = $1
             )",
         )
         .bind(catalog_id)
         .execute(&mut *tx)
         .await?;
+        sqlx::query("DELETE FROM ducklake_catalog_expired_snapshot WHERE catalog_id = $1")
+            .bind(catalog_id)
+            .execute(&mut *tx)
+            .await?;
 
         sqlx::query(
             "DELETE FROM ducklake_snapshot WHERE snapshot_id IN (
@@ -814,8 +820,9 @@ impl MulticatalogManager {
     /// inlined data and inlined delete tables are dropped with its registry rows in the
     /// same transaction, and a live table's inlined rows that no surviving snapshot of
     /// this catalog can read are deleted, as official deletes them. The expired
-    /// snapshots' `ducklake_snapshot_changes` rows stay, as official keeps them.
-    /// Returns the expired snapshots.
+    /// snapshots' `ducklake_snapshot_changes` rows stay, as official keeps them,
+    /// and `ducklake_catalog_expired_snapshot` records their catalog, so
+    /// [`Self::drop_catalog`] deletes them. Returns the expired snapshots.
     ///
     /// # Concurrency
     ///
@@ -942,7 +949,17 @@ impl MulticatalogManager {
             .await?;
         // Their `ducklake_snapshot_changes` rows stay, as official keeps them
         // (DeleteSnapshots): a transaction that started before an expired
-        // snapshot still conflicts with what it changed.
+        // snapshot still conflicts with what it changed. The catalog that owns
+        // them is recorded, so `drop_catalog` deletes them.
+        sqlx::query(
+            "INSERT INTO ducklake_catalog_expired_snapshot (catalog_id, snapshot_id)
+             SELECT $1, unnest($2::BIGINT[])
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(catalog_id)
+        .bind(&expire_ids)
+        .execute(&mut *tx)
+        .await?;
 
         // 3. Tables in this catalog no longer covered by any surviving snapshot and with
         //    no surviving live version.
