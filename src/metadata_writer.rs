@@ -995,6 +995,12 @@ pub(crate) fn in_catalog_shape(table: &str) -> bool {
 
 /// Report that `migration` (`migrate` or `migrate_to_ducklake_format`) of a
 /// `backend` catalog starts, from the catalog state `from`.
+#[cfg(any(
+    feature = "metadata-sqlite",
+    feature = "metadata-duckdb",
+    feature = "metadata-mysql",
+    feature = "metadata-postgres"
+))]
 pub(crate) fn log_migration_start(
     backend: &'static str,
     migration: &'static str,
@@ -1004,6 +1010,12 @@ pub(crate) fn log_migration_start(
 }
 
 /// Report that `migration` found nothing to do in a catalog in state `state`.
+#[cfg(any(
+    feature = "metadata-sqlite",
+    feature = "metadata-duckdb",
+    feature = "metadata-mysql",
+    feature = "metadata-postgres"
+))]
 pub(crate) fn log_migration_not_needed(
     backend: &'static str,
     migration: &'static str,
