@@ -6928,7 +6928,7 @@ fn build_schema_with_field_ids(schema: &Schema, column_ids: &[i64]) -> Result<Sc
             },
             data_type => data_type.clone(),
         };
-        let mut metadata: HashMap<String, String> = field.metadata().clone();
+        let mut metadata = field.metadata().clone();
         metadata.insert("PARQUET:field_id".to_string(), field_id.to_string());
         Ok(Field::new(field.name(), data_type, field.is_nullable()).with_metadata(metadata))
     }

@@ -157,6 +157,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **BREAKING**: DataFusion 56, arrow/parquet 60 and object_store 0.14; consumers must move to
+  the same major versions. The minimum supported Rust version is now 1.95, DataFusion 56's.
+- Data files now record IEEE 754 total order for FLOAT/DOUBLE columns, plus a `nan_count` and
+  NaN min/max for an all-NaN chunk (parquet 60). DuckDB 2.0.1 reads them correctly. A reader on
+  parquet-rs 59 or older, including the previous release of this crate after a rollback, treats
+  those columns' min/max as undefined and loses float row-group pruning on them. Results do not
+  change.
+- Row-selection reads (rowid lookups, keyed mutations and updates) load the page index only when
+  `datafusion.execution.parquet.enable_page_index` is on, as DataFusion 56 does. They used to load
+  it regardless. With it off they read whole column chunks: same rows, more I/O.
+- `ColumnRenameExec::remap_filter_to_input` returns columns with the child's index, not the
+  output's, and `None` when the child lacks the column. The plan nodes now implement
+  `limit_behavior` instead of the deprecated `supports_limit_pushdown`, which therefore returns
+  `false` on them: a wrapper that forwards it rather than `limit_behavior` stops limits above itself.
 - **BREAKING**: DuckDB `1.5.5` → `2.0.1` (`duckdb` crate `1.20001.0`), following the DuckLake
   extension it ships. An older DuckDB cannot open a catalog file DuckDB 2.0.1 created.
 - **BREAKING**: single-catalog layout version 3, minimum version 3: snapshot and deletion times

@@ -44,7 +44,7 @@ use datafusion::logical_expr::{Expr as DFExpr, JoinType, cast, lit, when};
 use datafusion::prelude::{DataFrame, SessionContext, col};
 use datafusion::sql::sqlparser::ast::{
     AssignmentTarget, Expr, Ident, Merge, MergeAction, MergeClauseKind, MergeInsertExpr,
-    MergeInsertKind, ObjectName, TableFactor,
+    MergeInsertKind, MergeUpdateKind, ObjectName, TableFactor,
 };
 
 use crate::catalog::DuckLakeCatalog;
@@ -59,9 +59,6 @@ use crate::update_exec::{InsertedRows, RowVersionCommit, commit_row_versions};
 /// The assignment target the SQL hook gives a bare `UPDATE`
 /// (`SET "<sentinel>" = "<sentinel>"`), which assigns every column by position.
 pub(crate) const MERGE_UPDATE_ALL_SENTINEL: &str = "__ducklake_merge_all__";
-/// The column the SQL hook gives a `DO NOTHING` action: an `UPDATE` assigning
-/// it, or an `INSERT` naming it, does nothing.
-pub(crate) const MERGE_DO_NOTHING_SENTINEL: &str = "__ducklake_merge_nothing__";
 /// Each source row's position in the source, so a target row matched by
 /// several source rows takes the first one's values.
 const SOURCE_ROW_COLUMN: &str = "__ducklake_merge_source_row";
@@ -447,8 +444,13 @@ fn classify_clauses(merge: &Merge) -> DataFusionResult<Clauses> {
                             .to_string(),
                     ));
                 }
-                let mut assignments = Vec::with_capacity(update.assignments.len());
-                for assignment in &update.assignments {
+                let MergeUpdateKind::Set(update_assignments) = &update.kind else {
+                    return Err(DataFusionError::NotImplemented(
+                        "MERGE UPDATE SET * is not supported; name the columns".to_string(),
+                    ));
+                };
+                let mut assignments = Vec::with_capacity(update_assignments.len());
+                for assignment in update_assignments {
                     let AssignmentTarget::ColumnName(name) = &assignment.target else {
                         return Err(DataFusionError::NotImplemented(
                             "tuple assignments are not supported in MERGE UPDATE".to_string(),
@@ -462,7 +464,6 @@ fn classify_clauses(merge: &Merge) -> DataFusionResult<Clauses> {
                     assignments.push((column, assignment.value.clone()));
                 }
                 match assignments.as_slice() {
-                    [(column, _)] if column == MERGE_DO_NOTHING_SENTINEL => Action::Nothing,
                     [(column, _)] if column == MERGE_UPDATE_ALL_SENTINEL => Action::Update(None),
                     _ => Action::Update(Some(assignments)),
                 }
@@ -470,21 +471,16 @@ fn classify_clauses(merge: &Merge) -> DataFusionResult<Clauses> {
             MergeAction::Delete {
                 ..
             } => Action::Delete,
+            MergeAction::DoNothing {
+                ..
+            } => Action::Nothing,
             MergeAction::Insert(insert) => {
                 if insert.insert_predicate.is_some() {
                     return Err(DataFusionError::NotImplemented(
                         "MERGE INSERT WHERE is not supported; use WHEN NOT MATCHED AND".to_string(),
                     ));
                 }
-                let nothing = matches!(
-                    insert.columns.as_slice(),
-                    [name] if object_last_name(name).as_deref() == Some(MERGE_DO_NOTHING_SENTINEL)
-                );
-                if nothing {
-                    Action::Nothing
-                } else {
-                    Action::Insert(Box::new(insert.clone()))
-                }
+                Action::Insert(Box::new(insert.clone()))
             },
         };
         let kind = &clause.clause_kind;
@@ -839,6 +835,11 @@ fn insert_values(
                 .collect());
         },
         MergeInsertKind::Values(values) => values,
+        MergeInsertKind::Wildcard => {
+            return Err(DataFusionError::NotImplemented(
+                "MERGE INSERT * is not supported; use INSERT ROW or VALUES".to_string(),
+            ));
+        },
     };
     let [row] = values.rows.as_slice() else {
         return Err(DataFusionError::NotImplemented(

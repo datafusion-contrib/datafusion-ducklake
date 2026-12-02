@@ -1073,7 +1073,7 @@ pub(crate) fn normalize_list_element_names(schema: &Schema) -> Schema {
                 .as_ref()
                 .clone()
                 .with_data_type(normalize(field.data_type()))
-                .with_metadata(Default::default());
+                .with_metadata(datafusion::arrow::datatypes::Metadata::default());
             if field.name().starts_with(ABSENT_FIELD_PREFIX) {
                 Arc::new(field)
             } else {

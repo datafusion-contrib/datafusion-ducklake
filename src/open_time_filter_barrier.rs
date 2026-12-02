@@ -27,8 +27,8 @@ use datafusion::physical_plan::filter_pushdown::{
 };
 use datafusion::physical_plan::sort_pushdown::SortOrderPushdownResult;
 use datafusion::physical_plan::{
-    ChildStats, DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties, Statistics,
-    StatisticsArgs,
+    ChildStats, DisplayAs, DisplayFormatType, ExecutionPlan, LimitBehavior, PlanProperties,
+    Statistics, StatisticsArgs,
 };
 
 use crate::field_id_adapter::reader_keeps_predicate;
@@ -86,8 +86,11 @@ impl ExecutionPlan for OpenTimeFilterBarrierExec {
         vec![true]
     }
 
-    fn supports_limit_pushdown(&self) -> bool {
-        true
+    /// This node outputs exactly its input rows, so a limit can move below it.
+    /// `MoveToInput` would let sort pushdown move a `TopK` below this node,
+    /// past what it guards, so the scan would see the ordering.
+    fn limit_behavior(&self) -> LimitBehavior {
+        LimitBehavior::CopyToChildren
     }
 
     fn with_new_children(

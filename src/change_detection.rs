@@ -443,7 +443,7 @@ impl<'a> ChangeFeed<'a> {
 /// Whether `feed` yields a row, reading only its leading `snapshot_id` column
 /// and stopping at the first row.
 async fn has_row(state: &dyn Session, feed: &dyn TableProvider) -> Result<bool> {
-    let plan = feed.scan(state, Some(&vec![0]), &[], Some(1)).await?;
+    let plan = feed.scan(state, Some(&[0]), &[], Some(1)).await?;
     let mut stream = execute_stream(plan, state.task_ctx())?;
     while let Some(batch) = stream.next().await {
         if batch?.num_rows() > 0 {

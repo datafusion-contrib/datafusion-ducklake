@@ -549,7 +549,7 @@ async fn topn_is_correct_when_a_file_carries_deletes() {
 
 /// Projecting `rowid` puts the row-lineage node between the sort and the scan,
 /// and the ordering must still reach the scan through it. A single-file table
-/// keeps any `UnionExec` — which DataFusion 55 gives no `try_pushdown_sort` —
+/// keeps any `UnionExec` — which DataFusion 56 gives no `try_pushdown_sort` —
 /// out of the way.
 #[tokio::test(flavor = "multi_thread")]
 async fn topn_prunes_with_rowid() {

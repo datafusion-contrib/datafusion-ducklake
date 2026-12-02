@@ -66,7 +66,7 @@ use datafusion::sql::sqlparser::parser::{Parser, ParserError};
 use datafusion::sql::sqlparser::tokenizer::{Token, Tokenizer, Whitespace};
 
 use crate::catalog::DuckLakeCatalog;
-use crate::merge::{MERGE_DO_NOTHING_SENTINEL, MERGE_UPDATE_ALL_SENTINEL};
+use crate::merge::MERGE_UPDATE_ALL_SENTINEL;
 use crate::metadata_provider::{MetadataProvider, TagObjectType, TagTarget};
 use crate::metadata_writer::{
     CatalogNode, ColumnDef, MetadataWriter, WriteMode, catalog_column_defs,
@@ -327,9 +327,8 @@ const OR_REPLACE_UNSUPPORTED: &str =
 /// Parse `sql` as a DuckLake `MERGE INTO`, or `Ok(None)` when it is not one.
 ///
 /// Official DuckLake's shorthand actions are rewritten to forms the parser
-/// accepts: a bare `UPDATE` to an assignment of [`MERGE_UPDATE_ALL_SENTINEL`],
-/// a bare `INSERT` to `INSERT ROW`, and `DO NOTHING` to an action naming
-/// [`MERGE_DO_NOTHING_SENTINEL`].
+/// accepts: a bare `UPDATE` to an assignment of [`MERGE_UPDATE_ALL_SENTINEL`]
+/// and a bare `INSERT` to `INSERT ROW`. The parser reads `DO NOTHING` itself.
 fn parse_ducklake_merge(sql: &str) -> DataFusionResult<Option<Merge>> {
     let dialect = GenericDialect {};
     // A statement that does not tokenize here, or does not start with MERGE,
@@ -389,17 +388,8 @@ fn normalize_merge_shorthand(tokens: &mut Vec<Token>) {
     };
     // (replaced token range, replacement)
     let mut edits: Vec<(std::ops::Range<usize>, Vec<Token>)> = Vec::new();
-    let mut not_matched = false;
     for position in 0..significant.len() {
         let token = &tokens[significant[position]];
-        if is_keyword(token, Keyword::WHEN) {
-            // `WHEN NOT MATCHED [BY TARGET]` inserts; `BY SOURCE` does not.
-            let word = |offset: usize| significant.get(position + offset).map(|i| &tokens[*i]);
-            not_matched = word(1).is_some_and(|t| is_keyword(t, Keyword::NOT))
-                && !(word(3).is_some_and(|t| is_keyword(t, Keyword::BY))
-                    && word(4).is_some_and(|t| is_keyword(t, Keyword::SOURCE)));
-            continue;
-        }
         if !is_keyword(token, Keyword::THEN) {
             continue;
         }
@@ -415,33 +405,6 @@ fn normalize_merge_shorthand(tokens: &mut Vec<Token>) {
                     vec![space(), Token::make_keyword("ROW")],
                 ));
             }
-            continue;
-        }
-        let is_word = |index: usize, text: &str| {
-            matches!(&tokens[index], Token::Word(word)
-                if word.quote_style.is_none() && word.value.eq_ignore_ascii_case(text))
-        };
-        if let Some(&nothing) = significant.get(position + 2)
-            && is_word(action, "DO")
-            && is_word(nothing, "NOTHING")
-            && ends_clause(position + 3)
-        {
-            let replacement = if not_matched {
-                vec![
-                    Token::make_keyword("INSERT"),
-                    space(),
-                    Token::LParen,
-                    sentinel(MERGE_DO_NOTHING_SENTINEL),
-                    Token::RParen,
-                    space(),
-                    Token::make_keyword("ROW"),
-                ]
-            } else {
-                let mut update = vec![Token::make_keyword("UPDATE")];
-                update.extend(assign(MERGE_DO_NOTHING_SENTINEL));
-                update
-            };
-            edits.push((action..nothing + 1, replacement));
         }
     }
     for (range, replacement) in edits.into_iter().rev() {

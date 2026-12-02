@@ -28,7 +28,8 @@ use datafusion::physical_plan::filter_pushdown::{
 use datafusion::physical_plan::sort_pushdown::SortOrderPushdownResult;
 use datafusion::physical_plan::statistics::{ChildStats, StatisticsArgs};
 use datafusion::physical_plan::{
-    DisplayAs, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties, PlanProperties,
+    DisplayAs, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties, LimitBehavior,
+    PlanProperties,
 };
 use futures::Stream;
 
@@ -164,10 +165,8 @@ impl ColumnRenameExec {
     /// child's column space, or `None` when any key does not land on a
     /// type-preserving input column.
     ///
-    /// Unlike [`Self::remap_filter_to_input`], this rewrites the column
-    /// **index** as well as the name. A pushed-down filter is re-resolved
-    /// against the child schema by name
-    /// ([`ChildFilterDescription::from_child`]); a pushed-down sort key is not
+    /// Like [`Self::remap_filter_to_input`], this rewrites the column
+    /// **index** as well as the name. A pushed-down sort key is not
     /// re-resolved at all, so an index left in output space would silently sort
     /// the child on whichever column happens to sit at that position.
     ///
@@ -225,11 +224,11 @@ impl ColumnRenameExec {
 
     /// Remap a predicate over the catalog schema to the physical child schema.
     ///
-    /// Rewrites column **names** only. Column indices are left as they are
-    /// because [`ChildFilterDescription::from_child`] re-resolves every column
-    /// against the child schema by name; the output and input indices differ
-    /// whenever this node drops or reorders columns, so rewriting them here
-    /// would be both redundant and wrong.
+    /// Rewrites each column's name **and** index into the child's space.
+    /// [`ChildFilterDescription::from_child`] resolves a column by position and
+    /// accepts it only when the child field there has the column's name, and
+    /// the output and input indices differ whenever this node drops or reorders
+    /// columns.
     ///
     /// Available only for a type-preserving projection: pushing predicates
     /// through casts can change errors and comparison semantics, and a filter
@@ -243,6 +242,7 @@ impl ColumnRenameExec {
         }
 
         let output_schema = Arc::clone(&self.output_schema);
+        let input_schema = self.input.schema();
         let mut valid = true;
         let transformed = filter.transform_down(|expr| {
             let Some(column) = expr.downcast_ref::<Column>() else {
@@ -263,7 +263,16 @@ impl ColumnRenameExec {
                 .get(column.name())
                 .map(String::as_str)
                 .unwrap_or(column.name());
-            Ok(Transformed::yes(Arc::new(Column::new(input_name, index))))
+            match input_schema.index_of(input_name) {
+                Ok(input_index) => Ok(Transformed::yes(Arc::new(Column::new(
+                    input_name,
+                    input_index,
+                )))),
+                Err(_) => {
+                    valid = false;
+                    Ok(Transformed::complete(expr))
+                },
+            }
         })?;
 
         Ok(valid.then_some(transformed.data))
@@ -352,8 +361,16 @@ impl ExecutionPlan for ColumnRenameExec {
         Ok(Arc::new(exec))
     }
 
-    fn supports_limit_pushdown(&self) -> bool {
-        self.is_pure_type_preserving_rename()
+    /// A pure rename outputs exactly its input rows, so a limit can move below
+    /// it. `MoveToInput` would let
+    /// sort pushdown move a `TopK` below this node with its keys in this node's
+    /// column names.
+    fn limit_behavior(&self) -> LimitBehavior {
+        if self.is_pure_type_preserving_rename() {
+            LimitBehavior::CopyToChildren
+        } else {
+            LimitBehavior::Stops
+        }
     }
 
     /// As the node below would have it: a leaf scan gains from repartitioning,
@@ -794,7 +811,7 @@ mod tests {
         let filter: Arc<dyn PhysicalExpr> = Arc::new(Column::new("new_col", 0));
 
         assert!(exec.is_pure_type_preserving_rename());
-        assert!(exec.supports_limit_pushdown());
+        assert_eq!(exec.limit_behavior(), LimitBehavior::CopyToChildren);
         let remapped = exec
             .remap_filter_to_input(Arc::clone(&filter))
             .unwrap()
@@ -815,6 +832,50 @@ mod tests {
         let column = pushed[0][0].predicate.downcast_ref::<Column>().unwrap();
         assert_eq!(column.name(), "old_col");
         assert_eq!(column.index(), 0);
+    }
+
+    /// A filter is pushed with the child's index, not this node's: the node
+    /// drops and reorders columns, so the two differ for every column here.
+    #[test]
+    fn pushed_filters_take_the_childs_column_index() {
+        let input_schema = Arc::new(Schema::new(vec![
+            Field::new("dropped", DataType::Int32, false),
+            Field::new("b", DataType::Int32, false),
+            Field::new("old_c", DataType::Int32, false),
+        ]));
+        let output_schema = Arc::new(Schema::new(vec![
+            Field::new("new_c", DataType::Int32, false),
+            Field::new("b", DataType::Int32, false),
+        ]));
+        let input: Arc<dyn ExecutionPlan> = Arc::new(EmptyExec::new(input_schema));
+        let exec = ColumnRenameExec::new(
+            input,
+            output_schema,
+            HashMap::from([("old_c".to_string(), "new_c".to_string())]),
+        );
+
+        let remapped = |name: &str, index: usize| {
+            let filter: Arc<dyn PhysicalExpr> = Arc::new(Column::new(name, index));
+            let remapped = exec.remap_filter_to_input(filter).unwrap().unwrap();
+            let column = remapped.downcast_ref::<Column>().unwrap().clone();
+            (column.name().to_string(), column.index())
+        };
+        assert_eq!(remapped("new_c", 0), ("old_c".to_string(), 2));
+        assert_eq!(remapped("b", 1), ("b".to_string(), 1));
+
+        let filters: Vec<Arc<dyn PhysicalExpr>> =
+            vec![Arc::new(Column::new("new_c", 0)), Arc::new(Column::new("b", 1))];
+        let description = exec
+            .gather_filters_for_pushdown(FilterPushdownPhase::Pre, filters, &ConfigOptions::new())
+            .unwrap();
+        let pushed = description.parent_filters();
+        let at = |i: usize| {
+            assert!(matches!(pushed[0][i].discriminant, PushedDown::Yes));
+            let column = pushed[0][i].predicate.downcast_ref::<Column>().unwrap();
+            (column.name().to_string(), column.index())
+        };
+        assert_eq!(at(0), ("old_c".to_string(), 2));
+        assert_eq!(at(1), ("b".to_string(), 1));
     }
 
     /// Every container the read path builds, with a nested child that differs
@@ -905,7 +966,7 @@ mod tests {
                 exec.is_pure_type_preserving_rename(),
                 "{input_type:?} -> {output_type:?} differs by field metadata alone"
             );
-            assert!(exec.supports_limit_pushdown());
+            assert_eq!(exec.limit_behavior(), LimitBehavior::CopyToChildren);
             let description = exec
                 .gather_filters_for_pushdown(
                     FilterPushdownPhase::Pre,
@@ -1056,7 +1117,7 @@ mod tests {
         let filter: Arc<dyn PhysicalExpr> = Arc::new(Column::new("new_col", 0));
 
         assert!(!exec.is_pure_type_preserving_rename());
-        assert!(!exec.supports_limit_pushdown());
+        assert_eq!(exec.limit_behavior(), LimitBehavior::Stops);
         assert!(
             exec.remap_filter_to_input(Arc::clone(&filter))
                 .unwrap()

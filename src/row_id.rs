@@ -367,8 +367,11 @@ impl ExecutionPlan for RowIdExec {
         parent_filters: Vec<Arc<dyn PhysicalExpr>>,
         _config: &ConfigOptions,
     ) -> DataFusionResult<FilterDescription> {
-        let allowed = (0..self.input.schema().fields().len()).collect();
-        let child = ChildFilterDescription::from_child_with_allowed_indices(
+        // `rowid`, the last column, is absent from the mapping and so stays here.
+        let allowed = (0..self.input.schema().fields().len())
+            .map(|index| (index, index))
+            .collect();
+        let child = ChildFilterDescription::from_child_with_column_mapping(
             &parent_filters,
             allowed,
             &self.input,

@@ -34,7 +34,8 @@ use datafusion::physical_plan::sort_pushdown::SortOrderPushdownResult;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{
     ChildStats, ColumnStatistics, DisplayAs, DisplayFormatType, ExecutionPlan,
-    ExecutionPlanProperties, Partitioning, PlanProperties, Statistics, StatisticsArgs,
+    ExecutionPlanProperties, LimitBehavior, Partitioning, PlanProperties, Statistics,
+    StatisticsArgs,
 };
 use futures::StreamExt;
 
@@ -158,8 +159,11 @@ impl ExecutionPlan for RowLineageExec {
         vec![false]
     }
 
-    fn supports_limit_pushdown(&self) -> bool {
-        true
+    /// This node outputs exactly its input rows, so a limit can move below it.
+    /// `MoveToInput` would let sort pushdown move a `TopK` below this node,
+    /// past what it guards, so the scan would see the ordering.
+    fn limit_behavior(&self) -> LimitBehavior {
+        LimitBehavior::CopyToChildren
     }
 
     fn with_new_children(
@@ -178,9 +182,11 @@ impl ExecutionPlan for RowLineageExec {
     }
 
     /// Forwards a filter only when it references no `rowid`: the scan below
-    /// has no such column. [`ChildFilterDescription::from_child`] resolves
-    /// columns by name, so a filter on `rowid` is reported unsupported and stays
-    /// above.
+    /// has no such column. [`ChildFilterDescription::from_child`] resolves a
+    /// column at its own position and only when the child's field there has
+    /// its name; the data columns keep their input positions, and `rowid` does
+    /// not match the field below it, so a filter on `rowid` is reported
+    /// unsupported and stays above.
     fn gather_filters_for_pushdown(
         &self,
         _phase: FilterPushdownPhase,
