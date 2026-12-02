@@ -499,8 +499,7 @@ async fn run_cell(
                     "{cell}: DuckDB `{sql}` (listed as known failing, now passes)"
                 )),
                 (false, true) => known.push(format!(
-                    "{cell}: DuckDB answers `{sql}` with {got:?}, official {want:?} \
-                     (Parquet footer statistics leave NaN out)"
+                    "{cell}: DuckDB answers `{sql}` with {got:?}, official {want:?}"
                 )),
                 (false, false) => failures.push(format!(
                     "{cell}: DuckDB answers `{sql}` with {got:?} over the crate's catalog, \

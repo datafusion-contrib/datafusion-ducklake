@@ -827,7 +827,7 @@ fn compute(
         // leaves.
         let contains_nan = contains_nan_flags.get(leaf).copied().flatten();
 
-        // The footer's float bounds leave NaN out, as official's do; the file
+        // The catalog's float bounds leave NaN out, as official's do; the file
         // records the NaN in `contains_nan`, which a reader must check before
         // trusting a float bound.
         //
