@@ -289,12 +289,15 @@ impl ExecutionPlan for LazyDeleteFilterExec {
         parent_filters: Vec<Arc<dyn PhysicalExpr>>,
         _config: &ConfigOptions,
     ) -> DataFusionResult<FilterDescription> {
-        Ok(
-            FilterDescription::new().with_child(ChildFilterDescription::from_child(
+        // Output column `i` is input column `kept[i]`.
+        let mapping = self.kept.iter().copied().enumerate().collect();
+        Ok(FilterDescription::new().with_child(
+            ChildFilterDescription::from_child_with_column_mapping(
                 &parent_filters,
+                mapping,
                 &self.input,
-            )?),
-        )
+            )?,
+        ))
     }
 
     /// An ordering over the kept columns is served by the input, where they sit

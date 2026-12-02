@@ -5,8 +5,8 @@ members = [".", "benchmark"]
 name = "datafusion-ducklake"
 version = "0.9.0"
 edition = "2024"
-# Floor set by sqlx 0.9, which requires 1.94.
-rust-version = "1.94.0"
+# Floor set by DataFusion 56, which requires 1.95.
+rust-version = "1.95.0"
 authors = ["zac@hotdata.dev", "shefeek@hotdata.dev", "anoop@hotdata.dev"]
 description = "DuckLake query engine for rust, built with datafusion."
 license = "Apache-2.0"
@@ -22,14 +22,14 @@ exclude = ["datafusion-ducklake.iml", "target", "tests/test_data"]
 autotests = false
 
 [dependencies]
-datafusion = { version = "55", default-features = false, features = ["parquet", "recursive_protection", "sql"] }
-datafusion-datasource = { version = "55", default-features = false }
+datafusion = { version = "56", default-features = false, features = ["parquet", "recursive_protection", "sql"] }
+datafusion-datasource = { version = "56", default-features = false }
 # For `DFParquetMetadata` (footer reads through the scan's `FileMetadataCache`),
 # which `datafusion` does not re-export. Keep the version in lockstep with `datafusion`.
-datafusion-datasource-parquet = { version = "55", default-features = false }
-arrow = "59.2"
-parquet = { version = "59.2", features = ["async"] }
-object_store = { version = "0.13", default-features = false }
+datafusion-datasource-parquet = { version = "56", default-features = false }
+arrow = "60.1"
+parquet = { version = "60.1", features = ["async"] }
+object_store = { version = "0.14.2", default-features = false }
 url = "2.5"
 percent-encoding = "2"
 async-trait = "0.1"
@@ -55,8 +55,8 @@ duckdb = { version = "1.20001.0", optional = true }
 sqlx = { version = "0.9", features = ["runtime-tokio"], optional = true }
 
 [dev-dependencies]
-datafusion = "55"
-object_store = { version = "0.13", features = ["aws", "fs"] }
+datafusion = "56"
+object_store = { version = "0.14.2", features = ["aws", "fs"] }
 bytes = "1"
 testcontainers = "0.23"
 testcontainers-modules = { version = "0.11", features = ["postgres", "mysql"] }
@@ -71,7 +71,7 @@ sqllogictest = "0.23"
 # s3s speaks the S3 REST API and verifies SigV4, s3s-fs backs it with a temp
 # directory, and hyper-util serves it on a loopback port. s3s needs Rust 1.96,
 # which is why rust-toolchain.toml is ahead of `rust-version`: the library
-# itself still builds on 1.94.
+# itself still builds on 1.95.
 s3s = "0.17"
 s3s-fs = "0.17"
 hyper-util = { version = "0.1", features = ["server-auto", "tokio"] }

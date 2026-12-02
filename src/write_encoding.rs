@@ -288,7 +288,9 @@ pub(crate) fn sliced_memory_size(batch: &RecordBatch) -> usize {
         .map(|column| {
             let data = column.to_data();
             match data.get_slice_memory_size() {
-                Ok(bytes) => bytes + view_value_bytes(&data),
+                Ok(bytes) => {
+                    bytes.saturating_sub(view_data_buffer_bytes(&data)) + view_value_bytes(&data)
+                },
                 // The whole allocation, data buffers included.
                 Err(_) => column.get_array_memory_size(),
             }
@@ -296,12 +298,36 @@ pub(crate) fn sliced_memory_size(batch: &RecordBatch) -> usize {
         .sum()
 }
 
+/// Bytes the data buffers of every view array in `data` hold, at any depth.
+///
+/// `get_slice_memory_size` counts a `Utf8View` or `BinaryView` array as its
+/// 16-byte views plus the whole of every data buffer it shares, since a slice
+/// keeps them all. A slice of a large batch would then count its parent's text.
+/// [`sliced_memory_size`] takes these out and counts [`view_value_bytes`]
+/// instead.
+fn view_data_buffer_bytes(data: &ArrayData) -> usize {
+    let own = match data.data_type() {
+        // The first buffer holds the views; the rest hold the values.
+        DataType::Utf8View | DataType::BinaryView => data
+            .buffers()
+            .iter()
+            .skip(1)
+            .map(|buffer| buffer.capacity())
+            .sum(),
+        _ => 0,
+    };
+    own + data
+        .child_data()
+        .iter()
+        .map(view_data_buffer_bytes)
+        .sum::<usize>()
+}
+
 /// Bytes the values of `data`'s own rows hold in the data buffers of every view
 /// array in it, at any depth.
 ///
-/// `get_slice_memory_size` counts a `Utf8View` or `BinaryView` array as its
-/// 16-byte views alone. A value longer than 12 bytes lives in the array's data
-/// buffers instead, so text that DataFusion decodes as views would otherwise
+/// A value longer than 12 bytes lives in a view array's data buffers, not in
+/// its 16-byte view, so text that DataFusion decodes as views would otherwise
 /// count as 16 bytes a row, however wide it is.
 fn view_value_bytes(data: &ArrayData) -> usize {
     let own = match data.data_type() {
@@ -766,10 +792,9 @@ mod tests {
     ///
     /// A compaction merge reads its sources through DataFusion, which decodes
     /// strings as `Utf8View`. A view array keeps its values longer than 12
-    /// bytes in separate data buffers, which `get_slice_memory_size` does not
-    /// count: it counts only the 16-byte views. Measured that way, 40 KiB rows
-    /// look like 16-byte rows, the cap is never reached, and the writer buffers
-    /// every batch of the file until `into_inner`.
+    /// bytes in separate data buffers. Measured by its 16-byte views alone,
+    /// 40 KiB rows look like 16-byte rows, the cap is never reached, and the
+    /// writer buffers every batch of the file until `into_inner`.
     #[test]
     fn the_byte_cap_ends_the_sample_for_string_view_columns() {
         let writer = write_wide_rows(DataType::Utf8View, |values| {

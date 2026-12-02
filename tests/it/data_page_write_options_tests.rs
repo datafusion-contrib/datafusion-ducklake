@@ -27,7 +27,6 @@ use datafusion_ducklake::{
     MergeOptions, MetadataWriter, RewriteOptions, SqliteMetadataProvider, SqliteMetadataWriter,
 };
 use object_store::local::LocalFileSystem;
-use parquet::file::page_index::column_index::ColumnIndexMetaData;
 use parquet::file::properties::{DEFAULT_DATA_PAGE_ROW_COUNT_LIMIT, DEFAULT_PAGE_SIZE};
 use parquet::file::reader::{FileReader, SerializedFileReader};
 use parquet::file::serialized_reader::ReadOptionsBuilder;
@@ -148,16 +147,28 @@ fn pages(path: &Path) -> Vec<ChunkPages> {
     )
     .unwrap();
     let metadata = reader.metadata();
-    let offsets = metadata
-        .offset_index()
-        .unwrap_or_else(|| panic!("{}: no offset index", path.display()));
-    let column_index = metadata
-        .column_index()
-        .unwrap_or_else(|| panic!("{}: no column index", path.display()));
+    let page_index = metadata
+        .page_index()
+        .unwrap_or_else(|| panic!("{}: no page index", path.display()));
+    assert!(
+        page_index.has_offset_indexes(),
+        "{}: no offset index",
+        path.display()
+    );
+    assert!(
+        page_index.has_column_indexes(),
+        "{}: no column index",
+        path.display()
+    );
     let mut chunks = Vec::new();
     for (group, row_group) in metadata.row_groups().iter().enumerate() {
         for (column, chunk) in row_group.columns().iter().enumerate() {
-            let locations = offsets[group][column].page_locations();
+            let locations = page_index
+                .offset_index(group, column)
+                .unwrap_or_else(|| {
+                    panic!("{}: no offset index for {group}/{column}", path.display())
+                })
+                .page_locations();
             let starts: Vec<i64> = locations.iter().map(|page| page.first_row_index).collect();
             let rows = starts
                 .iter()
@@ -171,7 +182,7 @@ fn pages(path: &Path) -> Vec<ChunkPages> {
                     .iter()
                     .map(|page| i64::from(page.compressed_page_size))
                     .collect(),
-                has_column_index: !matches!(column_index[group][column], ColumnIndexMetaData::NONE),
+                has_column_index: page_index.column_index(group, column).is_some(),
             });
         }
     }

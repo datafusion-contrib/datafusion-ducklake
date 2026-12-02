@@ -1135,7 +1135,7 @@ fn write_top_level_tagged(path: &std::path::Path, rows: &RecordBatch, field_ids:
             field
                 .as_ref()
                 .clone()
-                .with_metadata([("PARQUET:field_id".to_string(), id.to_string())].into())
+                .with_metadata([("PARQUET:field_id".to_string(), id.to_string())])
         })
         .collect();
     let schema = Arc::new(Schema::new(fields));

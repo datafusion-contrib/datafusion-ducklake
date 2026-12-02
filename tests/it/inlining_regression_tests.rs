@@ -1224,11 +1224,8 @@ async fn keyed_mutations_match_nested_keys_without_field_ids() {
         .await;
     // Two staged batches whose struct fields differ only in their metadata.
     let tagged: arrow::datatypes::Fields = vec![
-        Field::new("a", DataType::Int64, true).with_metadata(
-            [("PARQUET:field_id".to_string(), "99".to_string())]
-                .into_iter()
-                .collect(),
-        ),
+        Field::new("a", DataType::Int64, true)
+            .with_metadata([("PARQUET:field_id".to_string(), "99".to_string())]),
     ]
     .into();
     let tagged_rows = named(vec![
@@ -3326,13 +3323,11 @@ async fn embedded_partial_file_without_snapshots_fails_closed() {
     let temp = tempfile::TempDir::new().unwrap();
     let (_, _, url, first) = official_partial_file(temp.path(), |batch| {
         let k_field = batch.schema().field(0).clone();
-        let row_id = Field::new("_ducklake_internal_row_id", DataType::Int64, true).with_metadata(
-            [(
+        let row_id =
+            Field::new("_ducklake_internal_row_id", DataType::Int64, true).with_metadata([(
                 "PARQUET:field_id".to_string(),
                 datafusion_ducklake::row_id::ROW_ID_PARQUET_FIELD_ID.to_string(),
-            )]
-            .into(),
-        );
+            )]);
         RecordBatch::try_new(
             Arc::new(Schema::new(vec![k_field, row_id])),
             vec![

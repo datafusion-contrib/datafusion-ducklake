@@ -2290,22 +2290,6 @@ mod known {
         }
     }
 
-    /// The Parquet footers this crate writes leave NaN out of a float
-    /// column's min/max, so DuckDB prunes NaN rows of them (a separate open
-    /// issue), and record a largest value of `-0.0` as `0.0`, as the Parquet
-    /// specification has writers do: a float column that ever held NaN or
-    /// `-0.0`. Affects DuckDB's reads over this crate's catalog only.
-    pub(super) fn float_special(history: &History, step: usize, column: &Col) -> bool {
-        column.ty.is_float()
-            && written(history, step, &column.name)
-                .iter()
-                .any(|v| match v {
-                    V::F(f) => f.is_nan() || (*f == 0.0 && f.is_sign_negative()),
-                    V::R(f) => f.is_nan() || (*f == 0.0 && f.is_sign_negative()),
-                    _ => false,
-                })
-    }
-
     /// Which modelled upstream bug explains official's table-wide statistics
     /// of `column` no longer covering the values it holds after `step`.
     pub(super) fn lost_bounds(
@@ -3576,14 +3560,11 @@ impl Run<'_> {
                 self.ran("duckdb_reads");
                 continue;
             }
-            let column = query.column.as_ref();
-            if (query.template.contains("WHERE") || query.template.contains("min("))
-                && let Some(column) = column
-                && known::float_special(self.history, step, column)
-            {
-                self.skip("duckdb_reads", "crate footer NaN/-0.0");
-                continue;
-            }
+            // NaN and signed zeros in a float column need no allowance here:
+            // the crate's Parquet footers record a float column's `nan_count`
+            // and its zeros' signs in exact min/max, and DuckDB keeps a row
+            // group whose `nan_count` is non-zero for a predicate its min/max
+            // would exclude.
             return Err(Mismatch {
                 kind: "duckdb_reads",
                 step,
@@ -5773,7 +5754,9 @@ async fn regression_modelled_upstream_divergences() {
                 Step::Insert(vec![(2, vec![V::S("x".into())])]),
             ],
         },
-        // -0.0 beside 0.0, and NaN, in Parquet files.
+        // -0.0 beside 0.0, and NaN, in Parquet files. Official's statistics
+        // of a NaN-only write are modelled; DuckDB's reads over the crate's
+        // files compare in full (see the `duckdb_reads` check).
         History {
             columns: vec![col("c0", Ty::Double), col("c1", Ty::Double)],
             limit: Some(0),
@@ -5856,7 +5839,7 @@ async fn regression_modelled_upstream_divergences() {
         &[],
         &[],
         &[],
-        &["official stats: NaN-only write", "crate footer NaN/-0.0"],
+        &["official stats: NaN-only write"],
         &["#1377 rewrite recomputes"],
         &[],
         &["#1377 rewrite recomputes"],
@@ -6926,8 +6909,6 @@ fn known_models_fire_only_on_their_shapes() {
     assert!(!known::negative_zero(&zeros, 1, &d));
     assert!(known::negative_zero(&zeros, 2, &d));
     assert!(!known::negative_zero(&zeros, 2, &e));
-    assert!(known::float_special(&zeros, 1, &d));
-    assert!(!known::float_special(&zeros, 1, &e));
 
     // A NUL byte in a PostgreSQL partition value.
     let s0 = col("s0", Ty::Varchar);

@@ -573,7 +573,7 @@ impl TableChangesTable {
     /// Analyze projection and split into table columns and CDC columns.
     /// CDC columns lead the table columns in the order `snapshot_id`, `rowid`,
     /// `change_type` (official DuckLake order).
-    fn analyze_projection(&self, projection: Option<&Vec<usize>>) -> ProjectionInfo {
+    fn analyze_projection(&self, projection: Option<&[usize]>) -> ProjectionInfo {
         let num_table_cols = self.table_schema.fields().len();
 
         match projection {
@@ -1113,7 +1113,7 @@ impl TableChangesTable {
         rewrites: &BTreeSet<i64>,
         inlined: InlinedChanges,
         layouts: &[Arc<ParquetFileLayout>],
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         charge: &PlanCharge,
         feed_filter: Option<&FeedFilter>,
         pruned: &HashSet<i64>,
@@ -1327,7 +1327,7 @@ impl TableProvider for TableChangesTable {
     async fn scan(
         &self,
         state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[datafusion::prelude::Expr],
         _limit: Option<usize>,
     ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
@@ -2429,7 +2429,7 @@ impl TableProvider for TableInsertionsTable {
     async fn scan(
         &self,
         state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[datafusion::prelude::Expr],
         limit: Option<usize>,
     ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {

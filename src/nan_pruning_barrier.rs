@@ -16,7 +16,7 @@
 //! `FilterExec` above (all table filters are declared `Inexact`), so results
 //! remain correct — the scan just reads more row groups for those predicates.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use datafusion::common::config::ConfigOptions;
@@ -30,8 +30,8 @@ use datafusion::physical_plan::filter_pushdown::{
 };
 use datafusion::physical_plan::sort_pushdown::SortOrderPushdownResult;
 use datafusion::physical_plan::{
-    ChildStats, DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties, Statistics,
-    StatisticsArgs,
+    ChildStats, DisplayAs, DisplayFormatType, ExecutionPlan, LimitBehavior, PlanProperties,
+    Statistics, StatisticsArgs,
 };
 
 /// Pass-through node that blocks filter pushdown for predicates referencing
@@ -100,8 +100,11 @@ impl ExecutionPlan for NanPruningBarrierExec {
         vec![true]
     }
 
-    fn supports_limit_pushdown(&self) -> bool {
-        true
+    /// This node outputs exactly its input rows, so a limit can move below it.
+    /// `MoveToInput` would let sort pushdown move a `TopK` below this node,
+    /// past what it guards, so the scan would see the ordering.
+    fn limit_behavior(&self) -> LimitBehavior {
+        LimitBehavior::CopyToChildren
     }
 
     fn with_new_children(
@@ -127,16 +130,18 @@ impl ExecutionPlan for NanPruningBarrierExec {
     ) -> DataFusionResult<FilterDescription> {
         // Allow a predicate through only when every column it references is
         // NaN-safe; the rest are reported unsupported and stay above us.
-        let allowed: HashSet<usize> = self
+        // This node's columns sit at the child's positions, so each allowed
+        // column maps to itself.
+        let allowed: HashMap<usize, usize> = self
             .input
             .schema()
             .fields()
             .iter()
             .enumerate()
             .filter(|(_, field)| !self.unsafe_columns.contains(field.name()))
-            .map(|(index, _)| index)
+            .map(|(index, _)| (index, index))
             .collect();
-        let child = ChildFilterDescription::from_child_with_allowed_indices(
+        let child = ChildFilterDescription::from_child_with_column_mapping(
             &parent_filters,
             allowed,
             &self.input,

@@ -255,7 +255,7 @@ impl ExecutionPlan for DeleteFilterExec {
     /// exec, so there is never more than one file below this node and nothing to
     /// reorder *between* files. What forwarding buys is the within-file half —
     /// row-group ordering and early termination. Several such files are combined
-    /// under a union, which DataFusion 55 does not propagate a sort through, so
+    /// under a union, which DataFusion 56 does not propagate a sort through, so
     /// file-level skipping does not reach this path at all.
     fn try_pushdown_sort(
         &self,

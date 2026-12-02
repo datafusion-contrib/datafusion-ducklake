@@ -87,7 +87,7 @@ pub(crate) fn keyed_rows_schema(table_schema: &SchemaRef, table_indices: &[usize
 /// names `rowid`. The feed's columns are `[snapshot_id, rowid, change_type?,
 /// table columns...]`, `cdc_cols` being the number before the table columns.
 pub(crate) fn projected_table_indices(
-    projection: Option<&Vec<usize>>,
+    projection: Option<&[usize]>,
     cdc_cols: usize,
     table_len: usize,
 ) -> (Vec<usize>, bool) {
@@ -112,7 +112,7 @@ pub(crate) fn projected_table_indices(
 /// carries.
 pub(crate) fn project_feed(
     input: Arc<dyn ExecutionPlan>,
-    projection: Option<&Vec<usize>>,
+    projection: Option<&[usize]>,
     output_schema: &SchemaRef,
     cdc_cols: usize,
     table_indices: &[usize],
@@ -771,7 +771,7 @@ impl TableProvider for TableDeletionsTable {
     async fn scan(
         &self,
         state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         _filters: &[datafusion::prelude::Expr],
         _limit: Option<usize>,
     ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {

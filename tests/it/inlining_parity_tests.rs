@@ -499,9 +499,7 @@ async fn crate_parquet_float_nan_and_all_null_files() {
             "SELECT id FROM t WHERE d = -3.0 ORDER BY id",
             "SELECT id FROM t WHERE d > 50 AND NOT isnan(d) ORDER BY id",
             "SELECT id FROM t WHERE f = 8.0 ORDER BY id",
-            // No `isnan(d)` filter: DuckDB skips a row group of a file this
-            // crate wrote that holds NaN, whose footer has bounds and no NaN
-            // count (see COMPATIBILITY.md).
+            "SELECT id FROM t WHERE isnan(d) ORDER BY id",
             "SELECT id, d, f FROM t ORDER BY id",
         ],
     )

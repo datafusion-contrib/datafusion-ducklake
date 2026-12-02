@@ -1237,11 +1237,13 @@ catalog or stored in Parquet; each handles both as official DuckLake's SQL does.
 - **`skip_stats_columns` is not supported.** Official's table option stops recording bounds for
   the columns it names. `set_option` refuses it here, and a write to a table official set it on
   records the bounds anyway.
-- **DuckDB 2.0.1 misreads `isnan()` on files this crate wrote.** A Parquet file written here
-  records footer bounds that leave NaN out and no NaN count, as arrow-rs writes them. DuckDB
-  2.0.1 then skips a row group that holds NaN for an `isnan(column)` filter and returns no row
-  of it, read directly or through DuckLake. DuckDB's own files omit the bounds and record the
-  NaN count. Reads through this crate are not affected.
+- **Float footer statistics are not DuckDB's.** A Parquet file written here declares IEEE 754
+  total order for FLOAT/DOUBLE columns and keeps min/max for a chunk that holds NaN (NaN
+  bounds for an all-NaN chunk). DuckDB's writer declares type-defined order and omits min/max
+  when a chunk holds NaN. Both record the `nan_count`, which is what DuckDB checks before it
+  prunes on float bounds, so DuckDB reads these files correctly. parquet-rs 60 writes the
+  column order unconditionally and has no option to omit float bounds, so converging needs
+  writer support upstream (#448). The catalog's float statistics match official's.
 - **`CatalogReadMemo` is not DuckLake behavior.** Official DuckLake lists a scan's files again
   in every transaction, at the snapshot that the transaction pinned. The opt-in memo keeps a
   table's listing, inlined deletions and inlined rows across queries. It serves them only while

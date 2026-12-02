@@ -1339,11 +1339,11 @@ impl TableProvider for FlushInlinedDataTable {
     async fn scan(
         &self,
         _state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         _filters: &[Expr],
         _limit: Option<usize>,
     ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
-        let projection = projection.cloned();
+        let projection = projection.map(<[usize]>::to_vec);
         let schema = match &projection {
             Some(indices) => Arc::new(flush_inlined_data_schema().project(indices)?),
             None => flush_inlined_data_schema(),

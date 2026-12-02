@@ -1282,14 +1282,11 @@ pub(crate) fn embedded_row_id_guesses(
     let mut row_group_start = 0i64;
     for (index, row_group) in metadata.row_groups().iter().enumerate() {
         let rows = row_group.num_rows();
-        let pages = metadata
-            .column_index()
-            .and_then(|index_of| index_of.get(index)?.get(leaf))
-            .zip(
-                metadata
-                    .offset_index()
-                    .and_then(|offsets| offsets.get(index)?.get(leaf)),
-            );
+        let pages = metadata.page_index().and_then(|page_index| {
+            page_index
+                .column_index(index, leaf)
+                .zip(page_index.offset_index(index, leaf))
+        });
         if let Some((ColumnIndexMetaData::INT64(stats), offsets)) = pages {
             let locations = offsets.page_locations();
             for (page, location) in locations.iter().enumerate() {
@@ -1385,14 +1382,11 @@ fn int64_leaf_selection(
             push(false, rows);
             continue;
         }
-        let pages = metadata
-            .column_index()
-            .and_then(|index_of| index_of.get(index)?.get(leaf))
-            .zip(
-                metadata
-                    .offset_index()
-                    .and_then(|offsets| offsets.get(index)?.get(leaf)),
-            );
+        let pages = metadata.page_index().and_then(|page_index| {
+            page_index
+                .column_index(index, leaf)
+                .zip(page_index.offset_index(index, leaf))
+        });
         let Some((ColumnIndexMetaData::INT64(stats), offsets)) = pages else {
             push(true, rows);
             continue;
@@ -3419,12 +3413,10 @@ impl DuckLakeTable {
         // `file_path` column names the one data file every row deletes from.
         let projection = selection.as_ref().map(|_| vec![1, 2]);
         if let Some(selection) = selection {
-            source = source.with_parquet_file_reader_factory(Arc::new(
-                crate::rowid_lookup::PageIndexReaderFactory(cached_parquet_reader_factory(
-                    state,
-                    self.object_store_url.as_ref(),
-                )?),
-            ));
+            source = source.with_parquet_file_reader_factory(cached_parquet_reader_factory(
+                state,
+                self.object_store_url.as_ref(),
+            )?);
             pf = pf.with_extension(
                 datafusion::datasource::physical_plan::parquet::ParquetRowSelection::new(selection),
             );
@@ -3787,12 +3779,10 @@ impl DuckLakeTable {
         if let Some(selection) = selection {
             // The offset index tells the reader which pages hold the selected
             // rows, so only those are fetched and decoded.
-            source = source.with_parquet_file_reader_factory(Arc::new(
-                crate::rowid_lookup::PageIndexReaderFactory(cached_parquet_reader_factory(
-                    state,
-                    self.object_store_url.as_ref(),
-                )?),
-            ));
+            source = source.with_parquet_file_reader_factory(cached_parquet_reader_factory(
+                state,
+                self.object_store_url.as_ref(),
+            )?);
             file = file.with_extension(
                 datafusion::datasource::physical_plan::parquet::ParquetRowSelection::new(selection),
             );
@@ -3947,12 +3937,10 @@ impl DuckLakeTable {
             // Sized from the footer, so the selection covers exactly the
             // file's physical rows.
             let rows = file_cfg.row_count;
-            source = source.with_parquet_file_reader_factory(Arc::new(
-                crate::rowid_lookup::PageIndexReaderFactory(cached_parquet_reader_factory(
-                    state,
-                    self.object_store_url.as_ref(),
-                )?),
-            ));
+            source = source.with_parquet_file_reader_factory(cached_parquet_reader_factory(
+                state,
+                self.object_store_url.as_ref(),
+            )?);
             file = file.with_extension(
                 datafusion::datasource::physical_plan::parquet::ParquetRowSelection::new(
                     crate::rowid_lookup::positions_selection(among, rows),
@@ -4100,12 +4088,10 @@ impl DuckLakeTable {
         proj.push(pos_table_idx);
         let source = self
             .create_parquet_source(state, table_schema)?
-            .with_parquet_file_reader_factory(Arc::new(
-                crate::rowid_lookup::PageIndexReaderFactory(cached_parquet_reader_factory(
-                    state,
-                    self.object_store_url.as_ref(),
-                )?),
-            ));
+            .with_parquet_file_reader_factory(cached_parquet_reader_factory(
+                state,
+                self.object_store_url.as_ref(),
+            )?);
         let file = self.partitioned_file(&table_file.file)?.with_extension(
             datafusion::datasource::physical_plan::parquet::ParquetRowSelection::new(selection),
         );
@@ -4129,7 +4115,7 @@ impl DuckLakeTable {
             let defaults = if resolved_by_field_id {
                 HashMap::new()
             } else {
-                self.mapped_nested_defaults(&read_schema, Some(&columns.to_vec()))?
+                self.mapped_nested_defaults(&read_schema, Some(columns))?
             };
             plan = Arc::new(
                 ColumnRenameExec::new_with_constants(plan, output_schema, name_mapping, constants)
@@ -4334,7 +4320,7 @@ impl DuckLakeTable {
         files: &[&DuckLakeTableFile],
         file_statistics: &HashMap<i64, Arc<Statistics>>,
         summary_statistics: &HashMap<i64, Arc<Statistics>>,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         limit: Option<usize>,
     ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
         // A name-mapped file reads under the schema its mapping describes, which
@@ -4431,7 +4417,7 @@ impl DuckLakeTable {
             }
 
             if let Some(proj) = projection {
-                builder = builder.with_projection_indices(Some(proj.clone()))?;
+                builder = builder.with_projection_indices(Some(proj.to_vec()))?;
             }
 
             let parquet_exec: Arc<dyn ExecutionPlan> =
@@ -4477,10 +4463,10 @@ impl DuckLakeTable {
     fn mapped_nested_defaults(
         &self,
         read_schema: &Schema,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
     ) -> DataFusionResult<HashMap<String, Arc<DefaultFill>>> {
         let indices: Vec<usize> = match projection {
-            Some(indices) => indices.clone(),
+            Some(indices) => indices.to_vec(),
             None => (0..self.physical_schema.fields().len()).collect(),
         };
         let mut defaults = HashMap::new();
@@ -4845,7 +4831,7 @@ impl DuckLakeTable {
         files: &[&DuckLakeTableFile],
         inlined_deletes: &HashMap<i64, HashSet<i64>>,
         file_statistics: &HashMap<i64, Arc<Statistics>>,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
     ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
         const FIELD_ID_GROUP_KEY: &str = "\u{0}field-id";
         let mut groups: Vec<(SchemaMapping, Vec<&DuckLakeTableFile>, bool)> = Vec::new();
@@ -4882,7 +4868,7 @@ impl DuckLakeTable {
             None => self.schema.clone(),
         };
         let physical_projection: Vec<usize> = match projection {
-            Some(indices) => indices.clone(),
+            Some(indices) => indices.to_vec(),
             None => (0..self.physical_schema.fields().len()).collect(),
         };
         let collect_statistics = state.config_options().execution.collect_statistics;
@@ -6074,8 +6060,9 @@ impl DuckLakeTable {
     }
 
     /// [`Self::build_update_scan_with_snapshot`], reading only the rows of
-    /// `selection` when one is given: the scan loads the file's page index and
-    /// fetches just the pages holding those rows.
+    /// `selection` when one is given: with the session's `enable_page_index`
+    /// on (the default), the scan loads the file's page index and fetches just
+    /// the pages holding those rows.
     #[cfg(feature = "write")]
     pub(crate) async fn build_update_scan_selecting(
         &self,
@@ -6176,12 +6163,10 @@ impl DuckLakeTable {
             file = file.with_extension(
                 datafusion::datasource::physical_plan::parquet::ParquetRowSelection::new(selection),
             );
-            source = source.with_parquet_file_reader_factory(Arc::new(
-                crate::rowid_lookup::PageIndexReaderFactory(cached_parquet_reader_factory(
-                    state,
-                    self.object_store_url.as_ref(),
-                )?),
-            ));
+            source = source.with_parquet_file_reader_factory(cached_parquet_reader_factory(
+                state,
+                self.object_store_url.as_ref(),
+            )?);
         }
         let scan: Arc<dyn ExecutionPlan> = DataSourceExec::from_data_source(
             self.scan_config_builder(Arc::new(source))
@@ -6687,7 +6672,7 @@ impl TableProvider for DuckLakeTable {
     async fn scan(
         &self,
         state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         // Filters drive plan-time file pruning below: iterative conjunct pruning drops
         // files whose catalog statistics prove they cannot match. They are also
         // pushed down to the parquet scanner by DataFusion's optimizer for row
@@ -6773,7 +6758,7 @@ impl TableProvider for DuckLakeTable {
             if rowid_in_proj {
                 let rowid_idx = rowid_idx.unwrap();
                 let user_proj: Vec<usize> = projection
-                    .cloned()
+                    .map(<[usize]>::to_vec)
                     .unwrap_or_else(|| (0..self.schema.fields().len()).collect());
                 let (needs_filter, rest): (Vec<_>, Vec<_>) = table_files
                     .into_iter()
@@ -6856,7 +6841,7 @@ impl TableProvider for DuckLakeTable {
                 .partition(|table_file| table_file.file.mapping_id.is_some());
             if !field_id.is_empty() {
                 let user_proj: Vec<usize> = projection
-                    .cloned()
+                    .map(<[usize]>::to_vec)
                     .unwrap_or_else(|| (0..self.physical_schema.fields().len()).collect());
                 execs.push(self.build_exec_for_partial_files(
                     state,
@@ -6887,7 +6872,7 @@ impl TableProvider for DuckLakeTable {
         if rowid_in_proj {
             let rowid_idx = rowid_idx.unwrap();
             let user_proj: Vec<usize> = projection
-                .cloned()
+                .map(<[usize]>::to_vec)
                 .unwrap_or_else(|| (0..self.schema.fields().len()).collect());
             // Inlined rows carry their stable row ids as data, so they join the
             // row-lineage plan as one more branch with `rowid` filled in.
@@ -6913,7 +6898,7 @@ impl TableProvider for DuckLakeTable {
             let exec = MemorySourceConfig::try_new_exec(
                 &[inlined.batches],
                 self.physical_schema.clone(),
-                projection.cloned(),
+                projection.map(<[usize]>::to_vec),
             )?;
             execs.push(exec);
         }
@@ -10258,13 +10243,16 @@ mod tests {
             &[&[Some(10), Some(11), Some(12), Some(13)], &[Some(20), Some(22), Some(23), Some(24)]],
             &[&[Some(33), Some(32), Some(31), Some(30)], &[Some(40), None, Some(42), Some(43)]],
         ]);
-        let pages = metadata.offset_index().expect("an offset index");
-        assert_eq!(pages.len(), 2, "two row groups");
-        assert!(
+        let pages = metadata.page_index().expect("a page index");
+        assert_eq!(metadata.num_row_groups(), 2, "two row groups");
+        assert!((0..2).all(|row_group| {
             pages
-                .iter()
-                .all(|row_group| row_group[0].page_locations().len() == 2)
-        );
+                .offset_index(row_group, 0)
+                .expect("an offset index")
+                .page_locations()
+                .len()
+                == 2
+        }));
 
         let guesses = embedded_row_id_guesses(&metadata, &[9, 10, 13, 14, 20, 22, 30, 33, 42]);
 
