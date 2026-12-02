@@ -1889,6 +1889,22 @@ async fn column_stats_cross_batch_boundary() {
     use sqlx::Row;
 
     let (writer, pool, _conn, _tmp, _container) = setup().await.unwrap();
+    // A statement trigger sees each completed insertion, including the scalar
+    // fallback, without relying on a server extension or writer internals.
+    sqlx::raw_sql(
+        "CREATE TABLE stat_batch_sizes (row_count BIGINT);
+         CREATE FUNCTION record_stat_batch() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+         BEGIN
+             INSERT INTO stat_batch_sizes SELECT COUNT(*) FROM inserted_stats;
+             RETURN NULL;
+         END $$;
+         CREATE TRIGGER record_stat_batch AFTER INSERT ON ducklake_file_column_stats
+         REFERENCING NEW TABLE AS inserted_stats
+         FOR EACH STATEMENT EXECUTE FUNCTION record_stat_batch()",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
     let columns: Vec<_> = (0..1026)
         .map(|i| {
             let data_type = if i == 1025 {
@@ -1969,6 +1985,15 @@ async fn column_stats_cross_batch_boundary() {
         );
         assert_eq!(row.get::<Option<String>, _>("extra_stats"), None);
     }
+
+    let batches: Vec<i64> =
+        sqlx::query_scalar("SELECT row_count FROM stat_batch_sizes ORDER BY row_count DESC")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    // The count cap splits the first 1,025 stats; the byte cap keeps the final
+    // oversized bound scalar instead of combining it with the preceding stat.
+    assert_eq!(batches, vec![1024, 1, 1]);
 
     file.column_stats[1024].column_id = file.column_stats[0].column_id;
     let begin = writer
