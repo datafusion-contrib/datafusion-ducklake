@@ -401,7 +401,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   concurrent insert, alter or compaction of the table, as official's flush does.
 - `migrate` adds the columns this release writes to SQLite catalogs from 0.5 and earlier and
   multicatalog stores from 0.6 and earlier; run it before writing to one.
-
 - Standard PostgreSQL writes batch a file's column statistics during catalog registration.
 
 ### Deprecated
