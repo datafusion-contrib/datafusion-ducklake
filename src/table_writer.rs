@@ -1177,7 +1177,7 @@ impl DuckLakeTableWriter {
     /// type-defined order and omits min/max for a chunk holding NaN. parquet-rs
     /// declares IEEE 754 total order and keeps the bounds, and has no setting
     /// for either. Both record the `nan_count` DuckDB checks before pruning, so
-    /// DuckDB reads these files correctly; see COMPATIBILITY.md.
+    /// DuckDB reads these files correctly; see COMPATIBILITY.md and #448.
     fn base_writer_props(&self) -> WriterProperties {
         let mut builder = WriterProperties::builder()
             .set_writer_version(self.writer_version)

@@ -1243,7 +1243,7 @@ catalog or stored in Parquet; each handles both as official DuckLake's SQL does.
   when a chunk holds NaN. Both record the `nan_count`, which is what DuckDB checks before it
   prunes on float bounds, so DuckDB reads these files correctly. parquet-rs 60 writes the
   column order unconditionally and has no option to omit float bounds, so converging needs
-  writer support upstream. The catalog's float statistics match official's.
+  writer support upstream (#448). The catalog's float statistics match official's.
 - **`CatalogReadMemo` is not DuckLake behavior.** Official DuckLake lists a scan's files again
   in every transaction, at the snapshot that the transaction pinned. The opt-in memo keeps a
   table's listing, inlined deletions and inlined rows across queries. It serves them only while
