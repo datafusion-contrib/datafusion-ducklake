@@ -1408,7 +1408,7 @@ pub(crate) fn inlined_missing_scalar(
     else {
         return Ok(ScalarValue::try_from(data_type)?);
     };
-    crate::types::parse_ducklake_scalar(value, data_type).ok_or_else(|| {
+    crate::types::parse_ducklake_default_scalar(value, data_type).ok_or_else(|| {
         crate::DuckLakeError::InvalidConfig(format!(
             "Cannot decode initial_default '{value}' for inlined column '{}' as {data_type}",
             column.column_name,
@@ -4704,6 +4704,31 @@ mod tests {
                 ("rows".to_string(), "global-rows".to_string()),
             ])
         );
+    }
+
+    #[test]
+    fn inlined_missing_blob_defaults_preserve_bytes() {
+        for data_type in [DataType::Binary, DataType::LargeBinary, DataType::BinaryView] {
+            for (default, bytes) in [
+                ("deadbeef", b"deadbeef".as_slice()),
+                ("0102", b"0102".as_slice()),
+                ("hello", b"hello".as_slice()),
+                (r"\xDE\xAD\xBE\xEF", &[0xde, 0xad, 0xbe, 0xef]),
+                (r"a\x00b\xFF", &[b'a', 0, b'b', 0xff]),
+                ("", b"".as_slice()),
+            ] {
+                let mut column = column("payload", "blob");
+                column.initial_default = Some(default.to_string());
+                let expected = ScalarValue::Binary(Some(bytes.to_vec()))
+                    .cast_to(&data_type)
+                    .unwrap();
+                assert_eq!(
+                    inlined_missing_scalar(&column, &data_type).ok(),
+                    Some(expected),
+                    "default {default:?} as {data_type}"
+                );
+            }
+        }
     }
 
     #[test]

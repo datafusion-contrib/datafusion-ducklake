@@ -409,6 +409,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Inlined rows predating a BLOB column read its default bytes without corruption or decode errors.
 - `purge_orphaned_metadata_postgres` no longer deletes the change records of expired snapshots.
 - Multicatalog: a `DELETE` or `UPDATE` planned before a merge or flush of its table and run after
   it conflicts, as on the other layouts.
