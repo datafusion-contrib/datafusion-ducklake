@@ -1880,7 +1880,7 @@ async fn building_a_table_reads_no_file_column_stats() {
     );
 }
 
-/// A trailing scalar chunk must keep every field of the preceding array chunks,
+/// Trailing scalar chunks must keep every field of the preceding array chunks,
 /// and duplicate detection must cover the whole file, not just each chunk.
 #[tokio::test(flavor = "multi_thread")]
 #[cfg_attr(all(feature = "skip-tests-with-docker", target_os = "macos"), ignore)]
@@ -1889,13 +1889,20 @@ async fn column_stats_cross_batch_boundary() {
     use sqlx::Row;
 
     let (writer, pool, _conn, _tmp, _container) = setup().await.unwrap();
-    let columns: Vec<_> = (0..1025)
-        .map(|i| ColumnDef::new(format!("v{i}"), "double", true).unwrap())
+    let columns: Vec<_> = (0..1026)
+        .map(|i| {
+            let data_type = if i == 1025 {
+                "varchar"
+            } else {
+                "double"
+            };
+            ColumnDef::new(format!("v{i}"), data_type, true).unwrap()
+        })
         .collect();
     let begin = writer
         .begin_write_transaction("main", "stats", &columns, WriteMode::Append)
         .unwrap();
-    let stats: Vec<_> = begin
+    let mut stats: Vec<_> = begin
         .column_ids
         .iter()
         .enumerate()
@@ -1917,6 +1924,11 @@ async fn column_stats_cross_batch_boundary() {
             column_size_bytes: (i % 7 != 0).then_some((i * 3) as i64),
         })
         .collect();
+    // The last value exceeds the array byte cap, after a full count-bounded
+    // chunk and a short scalar chunk. It must still make progress unchanged.
+    stats[1025].min_value = Some("x".repeat(65537));
+    stats[1025].max_value = Some("z".repeat(65537));
+    stats[1025].contains_nan = None;
     let mut file = DataFileInfo::new("stats.parquet", 4096, 2000).with_column_stats(stats.clone());
     writer
         .register_data_file(

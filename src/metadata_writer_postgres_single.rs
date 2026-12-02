@@ -1952,7 +1952,6 @@ async fn insert_file_column_stats(
     data_file_id: i64,
     column_stats: &[ColumnStat],
 ) -> Result<()> {
-    crate::metadata_writer::reject_duplicate_column_stats(column_stats)?;
     // Bound both the parallel arrays and their text payload. A single large bound
     // still uses the scalar insert, so batching cannot make an accepted value too
     // large for a PostgreSQL array parameter.
@@ -1977,6 +1976,11 @@ async fn insert_file_column_stats(
             })
             .count()
             .max(1);
+        // One array batch validates the whole file itself. Otherwise reject
+        // cross-batch duplicates before inserting any of the file's statistics.
+        if remaining.len() == column_stats.len() && count < remaining.len() {
+            crate::metadata_writer::reject_duplicate_column_stats(column_stats)?;
+        }
         let (stats, rest) = remaining.split_at(count);
         remaining = rest;
         if stats.len() > 1 {
