@@ -11,13 +11,12 @@
 //! - the table-wide and per-file statistics of `d` and `f` (`contains_nan`
 //!   and the bounds)
 //!
-//! must equal official's. One kind of cell is known to differ, from the
-//! Parquet footer statistics arrow-rs writes, which are out of scope here:
-//! DuckDB over a Parquet file this crate wrote may prune its NaN rows, as the
-//! footer leaves NaN out of min/max ([`KNOWN`] lists those queries). The run
-//! reports those cells rather than failing. The catalog's per-file bounds keep
-//! the sign of the zero written first, as DuckDB's writer does, so they are
-//! compared exactly.
+//! must equal official's. A query listed in [`KNOWN`] is reported rather than
+//! failed when DuckDB answers it differently over a Parquet file this crate
+//! wrote; the list is empty, because the footer records a `nan_count` that
+//! DuckDB checks before it prunes on float bounds. The catalog's per-file
+//! bounds keep the sign of the zero written first, as DuckDB's writer does, so
+//! they are compared exactly.
 
 #![cfg(all(feature = "write", feature = "metadata-duckdb"))]
 
@@ -109,13 +108,8 @@ const QUERIES: [&str; 10] = [
 ];
 
 /// Queries DuckDB is known to answer differently over Parquet files this crate
-/// wrote: NaN rows the footer statistics leave out of min/max.
-const KNOWN: [&str; 4] = [
-    "SELECT count(*) FROM lake.main.t WHERE d > 2",
-    "SELECT count(*) FROM lake.main.t WHERE f > 2",
-    "SELECT count(*) FROM lake.main.t WHERE d = 'NaN'",
-    "SELECT count(*) FROM lake.main.t WHERE f = 'NaN'",
-];
+/// wrote.
+const KNOWN: [&str; 0] = [];
 
 #[derive(Clone)]
 enum Step {

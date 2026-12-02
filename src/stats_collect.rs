@@ -30,11 +30,11 @@ use crate::stats_encode;
 /// Returns `None` for non-floating arrays (NaN is not applicable), so a column's
 /// `contains_nan` stays `NULL` = unknown for those.
 ///
-/// The standard Parquet footer records no NaN flag, so — unlike min/max/null
-/// which we harvest from the footer — this is computed directly from the Arrow
-/// data at write time (the batch is already in memory, so it is a cheap CPU pass
-/// with no extra I/O). Lets a reader (e.g. DuckDB) prune float columns, which it
-/// otherwise skips when `contains_nan` is unknown.
+/// It is computed directly from the Arrow data at write time, like the float
+/// bounds, rather than from the footer's `nan_count` (the batch is already in
+/// memory, so it is a cheap CPU pass with no extra I/O). Lets a reader (e.g.
+/// DuckDB) prune float columns, which it otherwise skips when `contains_nan` is
+/// unknown.
 pub fn array_contains_nan(array: &dyn Array) -> Option<bool> {
     match array.data_type() {
         DataType::Float32 => {
@@ -823,8 +823,8 @@ fn compute(
             _ => (None, None),
         };
 
-        // Computed from the Arrow data at write time (the footer has no NaN
-        // flag); None for non-float leaves.
+        // Computed from the Arrow data at write time; None for non-float
+        // leaves.
         let contains_nan = contains_nan_flags.get(leaf).copied().flatten();
 
         // The footer's float bounds leave NaN out, as official's do; the file
