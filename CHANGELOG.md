@@ -7,13 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-03
+
 ### Added
 
-- `MetadataProvider::newest_snapshot_id`: the newest snapshot of the store; defaults to the
-  current snapshot. Wrappers should forward it.
+- `MetadataProvider::newest_snapshot_id`: the newest snapshot of the store; wrappers should
+  forward it.
 - `migrate_to_ducklake_format` on each single-catalog writer converts a catalog to DuckLake 1.1
-  with the steps of official's own migration. It is opt-in, and the only way to convert a
-  catalog an earlier release created: official's `AUTOMATIC_MIGRATION` leaves those as they are.
+  as official's migration does; opt-in, and the only way to convert an earlier release's catalog.
 - `new_with_init_format` on each single-catalog writer creates a catalog in DuckLake `1.0` or
   `1.1` (`DuckLakeFormat`); `new_with_init` creates `1.1`.
 - `migrate` and `migrate_to_ducklake_format` report what they changed through `tracing`.
@@ -30,56 +31,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   consistent read's catalog state and outlives it (#394); the default pins nothing.
 - `InsertedRowsExec::file_scans` / `estimated_scan_bytes` and the same on `DeletedRowsExec`: the
   Parquet scans these change-feed nodes run without exposing them as children, and their bytes.
-- `DuckLakeWriteOptions::encode_parallelism` and `DuckLakeTableWriter::with_encode_parallelism`:
-  encode a write's row groups on a pool of several threads, shared by every file, partition and
-  lane of the write, and append them to their files in write order. Official's writer (DuckDB's
-  Parquet `COPY`) also prepares row groups on several threads, but appends them in the order they
-  finish, as an insert does not preserve insertion order; write order is one it can produce.
-  Defaults to 1, which writes as before. The files hold the same rows, in the same order, as a
-  single-threaded write but are not byte for byte the same: row groups close at the row cap or
-  once their input reaches the byte cap (official also cuts by buffered input), each row group
-  chooses its own dictionaries and bloom filters, and files roll over at row-group boundaries.
-  Statistics match a single-threaded write's except that column sizes follow the encoding, files
-  that roll at other rows carry their own rows' statistics, and a string or blob bound cut short of
-  a value's 256th byte can be looser, or missing. Files written with content-defined chunking, and
-  encrypted files, are still encoded on the thread that writes.
-  At most `2 × threads` row groups are out at once across the write, plus one for each other file
-  sequence, open partition file or lane holding rows. A row group that fails to encode or append
-  fails the write for good: every later write and the finish return an error, and nothing commits.
-  That holds for every file of a partitioned write, including a partition file that fails while it
-  is closed to make room for another partition's.
+- `DuckLakeWriteOptions::encode_parallelism` and `DuckLakeTableWriter::with_encode_parallelism`
+  encode a write's row groups on several threads, keeping write order; the default, 1, is unchanged.
 - `EncodePool`, `DuckLakeWriteOptions::encode_pool` and `DuckLakeTableWriter::with_encode_pool`:
   one pool of encoding threads and one memory budget that a caller shares across its writes.
-- `WrittenLeafStats::merge_ordered`: fold in the stats of rows written after the ones covered, as
-  one pass over all of them would, except that a string or blob bound truncated short of a value's
-  256th byte combines as the later rows' own bound.
-- `TableWriteSession::lanes`, `TableWriteSession::join_lanes` and `WriteLane`: split a write
-  into lanes that write their own data files at once on different threads, and commit them all
-  in one snapshot, in join order. This is official's per-thread output: an unpartitioned write
-  honours the table's `per_thread_output` option, and splits into one lane while that is off (the
-  default). A partitioned write always splits into one lane, as official never writes a
-  partitioned insert per thread. A split write within the inlining limit is inlined, its rows
-  counted across every lane, as official's are across its threads.
+- `WrittenLeafStats::merge_ordered` folds in the stats of rows written after the ones covered.
+- `TableWriteSession::lanes`, `join_lanes` and `WriteLane` split a write into lanes that write
+  files on separate threads and commit in one snapshot, honouring official's `per_thread_output`.
 - `MetadataProvider::get_inlined_file_deletes_of_files_between`: the inlined deletions of the
-  given data files between two snapshots. The default filters
-  `get_inlined_file_deletes_between`; every built-in provider reads only those files.
+  given data files between two snapshots.
 - `DuckLakeTable::update_rowids`: give the live rows with given `rowid`s new values, keeping
   each `rowid`, in one snapshot, as official's `UPDATE` does.
 - `read_columns_by_rowid_with` and `RowIdReadOptions`: a rowid read that charges the batches it
   holds and its result to a DataFusion `MemoryReservation`; `RowsByRowId::rows_decoded`.
-- `DuckLakeWriteOptions::data_page_row_count_limit`, `data_page_size_limit`, `write_batch_size`,
-  and per-column `column_options` (`ColumnWriteOptions`: page size, codec, dictionary, encoding):
-  Parquet writer settings for every data file a write produces. A library extension.
-- `DuckLakeTable::read_columns_by_rowid` and `RowsByRowId`: the columns a projection names of the
-  live rows with given `rowid`s at the table's snapshot, inlined or in data files, under the
-  table's current schema (renamed, widened and added columns read as a scan reads them), each row
-  with its `rowid`, in the order the ids were first requested. Only the pages of the projected
-  columns holding the rows are read, a few files at once. A library extension; official has none.
+- `DuckLakeWriteOptions::data_page_row_count_limit`, `data_page_size_limit`, `write_batch_size`
+  and per-column `column_options` (`ColumnWriteOptions`): Parquet writer settings for a write.
+- `DuckLakeTable::read_columns_by_rowid` and `RowsByRowId` read projected columns of the live rows
+  with given `rowid`s, touching only the pages that hold them. A library extension.
 - `DuckLakeTable::partition_live_row_counts` and `MetadataProvider::get_partition_count_facts`:
-  the live row count of each requested value of a non-float identity partition key from catalog
-  metadata, exact or unknown with the reason (any visible inlined row, and below the head an
-  undated delete file, make it unknown), on SQLite and PostgreSQL catalogs. A library
-  extension; official has none.
+  live row counts per identity partition value from catalog metadata (SQLite, PostgreSQL).
 - `migrate` on every writer, `migrate_multicatalog_schema`, `DuckLakeError::MigrationRequired`:
   opt-in migration of catalogs this crate created, by its own layout version (#372, #374).
 - A minimum version beside the layout version, checked by writers, read providers and
@@ -159,50 +129,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **BREAKING**: DataFusion 56, arrow/parquet 60 and object_store 0.14; consumers must move to
   the same major versions. The minimum supported Rust version is now 1.95, DataFusion 56's.
-- Data files now record IEEE 754 total order for FLOAT/DOUBLE columns, plus a `nan_count` and
-  NaN min/max for an all-NaN chunk (parquet 60). DuckDB 2.0.1 reads them correctly, and now
-  finds NaN rows that an `isnan()` or `= 'NaN'` filter used to skip in files this crate wrote.
-  A reader on parquet-rs 59 or older, including the previous release of this crate after a
-  rollback, ignores the column order and prunes on the bounds as before; the NaN bounds sort
-  as DataFusion compares them, so results do not change.
-- Row-selection reads (rowid lookups, keyed mutations and updates) load the page index only when
-  `datafusion.execution.parquet.enable_page_index` is on, as DataFusion 56 does. They used to load
-  it regardless. With it off they read whole column chunks: same rows, more I/O.
-- **BREAKING**: `ColumnRenameExec::remap_filter_to_input` returns columns with the child's index, not the
-  output's, and `None` when the child lacks the column. The plan nodes now implement
-  `limit_behavior` instead of the deprecated `supports_limit_pushdown`, which therefore returns
-  `false` on them: a wrapper that forwards it rather than `limit_behavior` stops limits above itself.
+- Data files record IEEE 754 total order and NaN counts for FLOAT/DOUBLE columns (parquet 60), so
+  DuckDB 2.0.1 finds NaN rows an `isnan()` or `= 'NaN'` filter used to skip.
+- Rowid lookups, keyed mutations and updates load the page index only when
+  `datafusion.execution.parquet.enable_page_index` is on, as DataFusion 56 does.
+- **BREAKING**: `ColumnRenameExec::remap_filter_to_input` returns the child's column index, or
+  `None` when the child lacks it. Plan nodes implement `limit_behavior`; wrappers should forward it.
 - **BREAKING**: DuckDB `1.5.5` → `2.0.1` (`duckdb` crate `1.20001.0`), following the DuckLake
   extension it ships. An older DuckDB cannot open a catalog file DuckDB 2.0.1 created.
-- **BREAKING**: single-catalog layout version 3, minimum version 3: snapshot and deletion times
-  are declared as official declares them, inlined `timestamptz` columns of a DuckDB-file catalog
-  are `TIMESTAMPTZ`, `ducklake_schema_versions` loses its unique constraint, table statistics
-  cover inlined rows, and every snapshot records its id watermarks, so official can time travel
-  to it. Stop every older release, then run the writer's `migrate` once; there is no rollback,
-  and release 0.9 does not check the version, so it must not open the catalog again.
-- **BREAKING**: the PostgreSQL multicatalog layout has the DuckLake 1.1 shape (multicatalog layout
-  version 3, minimum 3). Stop every reader and writer, then run `migrate_multicatalog_schema`
-  once; there is no rollback, and release 0.9 does not check the version.
+- **BREAKING**: single-catalog layout version 3 (minimum 3) matches official's column types and
+  snapshot records. Stop every older release, then run `migrate` once; 0.9 must not open it again.
+- **BREAKING**: the PostgreSQL multicatalog layout has the DuckLake 1.1 shape (layout version 3).
+  Stop every reader and writer, then run `migrate_multicatalog_schema` once; there is no rollback.
 - **BREAKING**: a multicatalog read provider refuses a store that needs migrating with
   `MigrationRequired`.
-- **BREAKING**: a new single-catalog catalog has the DuckLake 1.1 shape and records
-  `version = 1.1`, as one official creates, so DuckDB 1.5 cannot attach it; create a `1.0` one
-  with `new_with_init_format`. Existing catalogs stay `1.0` and writable.
+- **BREAKING**: a new single-catalog catalog is DuckLake 1.1, which DuckDB 1.5 cannot attach;
+  `new_with_init_format` creates a 1.0 one. Existing catalogs stay 1.0 and writable.
 - **BREAKING** (behaviour): a `1.0` catalog refuses a new `TIMESTAMPTZ_NS` column, as official
   does. Convert the catalog with `migrate_to_ducklake_format` to create one.
 - **BREAKING** (behaviour): writers commit nothing to a catalog that holds a nested schema.
 - **BREAKING** (behaviour): time travel to a timestamp later than the current time is refused
   (`with_snapshot_at`, the change feeds), as official refuses it.
-- **BREAKING** (behaviour): the change feeds refuse an integer bound that names no snapshot
-  (past the head, expired or negative) with official's `No snapshot found at version N`; a window
-  that ends before it starts is empty when both exist. A catalog this crate created has no
-  snapshot 0. Multicatalog stores refuse only a negative id or one past the newest snapshot.
-- **BREAKING** (behaviour): in a DuckLake 1.1 catalog a new top-level column whose name starts
-  with `_ducklake_` is refused with inlining on or off, as official refuses it; a 1.0 catalog
-  keeps the earlier rule. `set_columns` applies the rule too.
-- **BREAKING** (behaviour): deletions conflict per data file, as official's do: a `DELETE` or
-  `UPDATE` conflicts with any other transaction's deletion from, or compaction of, a data file
-  it deletes from, whichever rows each deletes; changes to the table's other files do not.
+- **BREAKING** (behaviour): the change feeds refuse an integer bound that names no snapshot,
+  with official's `No snapshot found at version N`.
+- **BREAKING** (behaviour): a DuckLake 1.1 catalog refuses a new top-level column whose name
+  starts with `_ducklake_`, as official does.
+- **BREAKING** (behaviour): `DELETE` and `UPDATE` conflict per data file, as official's do: with
+  any concurrent deletion from, or compaction of, a file they delete from.
 - **BREAKING** (behaviour): a delete of every row of a file that has no deletions ends the file.
 - **BREAKING** (behaviour): `set_option` reads option values as DuckDB 2.0.1 does, and
   `rewrite_delete_threshold` refuses `NaN`.
@@ -215,48 +168,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `list_snapshots`, `list_snapshot_changes` and `ExpiredSnapshot::snapshot_time` give UTC
   `YYYY-MM-DD HH:MM:SS.ffffff` on every backend.
 - Inlined struct text that names a field twice fails to read, as DuckDB 2.0.1's cast fails.
-- **BREAKING**: in `stats_encode`, `ColumnStats::from_global` takes `has_rows`,
-  `GlobalColumnStat` gains `has_extra_stats`, `ColumnStats` gains `bounds_unknown`,
-  `InlinedColumnStat` gains `contains_nan`, and the three `merge_*_column_stats` functions take
-  the stored statistics.
-- **BREAKING** for `MetadataWriter` implementors and wrappers: forward the new
-  `reserves_ducklake_prefix`.
+- **BREAKING**: `stats_encode` types gain fields (`has_extra_stats`, `bounds_unknown`,
+  `contains_nan`); `ColumnStats::from_global` and `merge_*_column_stats` gain arguments.
 - `ducklake_table_insertions` and the rows `ducklake_table_changes` reports skip the data files
   and row groups a filter rules out, with unchanged answers; official prunes no feed's files.
 - The change feeds read a window's inlined rows in pages of the session's `batch_size`; a plan
   streaming them holds a catalog connection until it finishes, and executes only once (#394).
-- The change feeds stream their rows instead of collecting the window first, and pair updates
-  with hash joins whose memory is charged to the memory pool. **BREAKING**: `InsertedRowsExec`
-  replaces `TableChangesExec`. The window's inlined rows and inlined deletions, read from the
-  catalog at planning, are charged to the pool too as each read returns, for as long as the
-  plan holds them, and each data file's delete positions before they are allocated rather than
-  once read. A window whose rows exceed the pool streams through it; inlined data or pairing
-  keys beyond the pool fail with a resources error. The plan the feed returns runs without the
-  physical optimizer too.
-- **BREAKING** (behaviour): the change feeds (`ducklake_table_changes`,
-  `ducklake_table_insertions`, `ducklake_table_deletions`, and change detection, which reads
-  them) follow official DuckLake's main branch, ahead of the extension this crate pins, in three
-  cases. A rewrite (`rewrite_data_files`, `ducklake_rewrite_data_files`) changes no row and
-  reports nothing: not the files it ends, not the files it writes, nor the rows of its outputs a
-  later merge carries; the pinned extension reports the rewritten rows as `UPDATE` pairs or
-  inserts. A data file retired whole reports its inlined deletions in the window at their own
-  snapshots, its other rows at the retirement, and not the rows deleted inlined before the
-  window; the pinned extension reports only the inlined deletions, or every row again
-  (duckdb/ducklake#1571). A data file dropped in the snapshot that also wrote a delete file for
-  it reports each row once, where the pinned extension reports the delete file's rows twice.
-  The earlier inlined deletions are read for the retired files alone, through the new
-  `MetadataProvider::get_inlined_file_deletes_of_files_between` (a default filters
-  `get_inlined_file_deletes_between`). **BREAKING**: `DeleteFileChange` has a `data_file_id`;
-  a third-party provider must fill it with the data file's catalog id, or a retired file's
-  earlier inlined deletions are not subtracted.
-- A merge of rowid-adjacent files reads the next source partitions while it writes the current
-  one, as many as `MergeOptions::read_ahead_partitions` (default 2), so object-store reads
-  overlap the writer's encoding again. Each partition read ahead holds at most two decoded
-  batches, charged to the memory pool; once the pool refuses one, the merge reads sequentially.
-  `0` restores the strictly sequential read. The output order is unchanged. **BREAKING** for a
-  `MergeOptions` literal that names every field. Against an S3-compatible store with 30 ms of
-  first-byte latency and a 100 MiB/s per-connection cap, a merge of three 448 MiB files of wide
-  text takes 14.1 s instead of 21.7 s.
+- The change feeds stream their rows and charge their memory to the memory pool.
+  **BREAKING**: `InsertedRowsExec` replaces `TableChangesExec`.
+- **BREAKING** (behaviour): the change feeds follow official's main branch for rewrites, files
+  retired whole and files dropped with a delete file (duckdb/ducklake#1571).
+- **BREAKING**: `DeleteFileChange` gains `data_file_id`; third-party providers must fill it.
+- A merge of rowid-adjacent files reads ahead `MergeOptions::read_ahead_partitions` source
+  partitions (default 2) while it writes. **BREAKING** for `MergeOptions` literals.
 - A PostgreSQL commit reads a table's file statistics in one pass. Its cost no longer grows with
   the square of the table's file count (#297).
 - Building a table no longer sums every file's column sizes; table-level column `byte_size` in
@@ -296,41 +220,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **BREAKING** (behaviour): an insert whose sort key names a column the table lacks fails with
   official's binder error, empty or inlined; so does `set_sort_spec`. Fix the sort order first.
 - **BREAKING** (behaviour): a write dropping a column a sort key references is refused, as
-  official refuses `DROP COLUMN`, and so is any drop under a key this crate cannot parse.
-  Reset or change the sort order first.
+  official refuses `DROP COLUMN`. Reset or change the sort order first.
 - **BREAKING** (behaviour): every write path reads the stored `sort_on_insert`, which outranks
-  a writer's or catalog's own option, as official has no session override of it. Store
-  `false` at table, schema or catalog scope to stop sorting.
+  the writer's own option. Store `false` to stop sorting.
 - **BREAKING**: `SortField::column` takes a bare column name and quotes it as DuckDB writes a
   key (`"My Col"`). Pass names unquoted; a quoted one is quoted again.
 - **BREAKING**: the `set_*_setting` methods cast, store and refuse options as official's
   `ducklake_set_option` does. Give sizes a unit (`512MB`) and `hive_file_pattern` an integer.
 - **BREAKING** (behaviour): a stored `sort_on_insert` or `hive_file_pattern` is on only for
-  exactly `true`, as official reads it. Run the writer's `migrate` once to rewrite the
-  `TRUE`-like values earlier releases stored to `true`.
-- **BREAKING** for `MetadataWriter` wrappers: forward the new inlining-limit methods,
-  `table_setting`, `set_schema_setting` and `register_existing_data_files_with_tags`.
-  Call the inner writer on the calling thread, which carries a table writer's limit.
+  exactly `true`. Run `migrate` once to rewrite older `TRUE`-like values.
 - **BREAKING**: `PromotedFile` gains `partial_max` and is `#[non_exhaustive]`; build it with
   `PromotedFile::new`.
 - A `DuckLakeTable` whose PostgreSQL catalog holds no inlined rows for it reads its inlined
   data once per snapshot, not on every scan.
 - **BREAKING**: `DuckLakeError` gains `CommitRefused` (`write-postgres`), a commit guard's
   refusal; nothing was committed. Add an arm to exhaustive matches.
-- **BREAKING** for `MetadataProvider` implementors and wrappers: the new methods' defaults fail
-  with `Unsupported` on inlined data. Implement or forward them (see Added).
-- **BREAKING** for `MetadataWriter` implementors and wrappers: implement or forward
-  `catalog_encrypted`, `head_snapshot`, `next_snapshot_id` and `reserved_inlining_column`.
-- **BREAKING** for `MetadataWriter` implementors and wrappers: implement or forward
-  `supports_inlined_row_mutations`, `maintenance` and `commit_inlined_flush`.
-- **BREAKING** for `MetadataWriter` implementors and wrappers: implement or forward
-  `drop_empty_superseded_inlined_tables` and `table_types_support_inlining`.
-- **BREAKING** for rollback to 0.9: this release's first inlined write to a SQLite table
-  rewrites its inlined floats, 0.9's included, as text, which 0.9 cannot read.
-- **BREAKING** for rollback to 0.9: 0.9 fails to read a flushed file at a snapshot after one
-  of its rows was deleted, before its last row.
-- **BREAKING** for rollback to 0.9: 0.9 refuses `UPDATE` and `rowid` scans on a table holding
-  inlined rows, which writers now produce by default. Flush inlined data before rolling back.
+- **BREAKING** for `MetadataProvider` implementors and wrappers: implement or forward the new
+  methods (see Added); their defaults fail with `Unsupported` on inlined data.
+- **BREAKING** for `MetadataWriter` implementors and wrappers: implement or forward the new
+  methods (see Added) and `reserves_ducklake_prefix`, `catalog_encrypted`, `head_snapshot`,
+  `next_snapshot_id`, `reserved_inlining_column`, `supports_inlined_row_mutations` and
+  `table_types_support_inlining`.
+- **BREAKING** for rollback to 0.9: 0.9 cannot read SQLite inlined floats stored as text or some
+  flushed files after a deletion, nor `UPDATE` inlined rows. Flush inlined data first.
 - **BREAKING**: `DeleteFileInfo` gains a private field; build it with `DeleteFileInfo::new`.
 - **BREAKING**: `DuckLakeError` gains `CommitOutcomeUnknown` (`metadata-postgres`,
   `metadata-mysql`): a failed `COMMIT` that may have applied. Add an arm to exhaustive matches.
@@ -357,12 +269,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   deletes (#368).
 - **BREAKING**: SQL and direct `MetadataWriter` writes default `data_inlining_row_limit` to
   `10`, as official (#270). Set the option to `0` to opt out.
-- **BREAKING**: under a positive `data_inlining_row_limit`, the default, a write refuses a
-  column named like an inlined system column (`row_id`, `begin_snapshot`), as official (#270).
-  Write such a table with a writer limit of `0`, or store `0` at its schema or catalog scope.
+- **BREAKING**: under a positive `data_inlining_row_limit`, the default, a write refuses a column
+  named like an inlined system column, such as `row_id` (#270). Use a limit of `0`.
 - **BREAKING**: a Parquet write to a catalog with `encrypted` set fails with `Unsupported`
-  instead of writing unencrypted; inlined writes succeed. To write Parquet, set `encrypted` to
-  `false`; no data migration is needed.
+  instead of writing unencrypted. Set `encrypted` to `false` to write Parquet.
 - `DELETE` and `UPDATE` end a data file they empty and replace a live delete file with one that
   records each deletion's snapshot, as official DuckLake does.
 - A `DELETE` or `UPDATE` that rewrites a delete file commits after concurrent commits to other
@@ -370,12 +280,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `DELETE` and `UPDATE` fail with a conflict when the table was inserted into, altered or
   dropped since they read it, as official DuckLake's conflict check does.
 - **BREAKING**: appends, inlined inserts and `set_delete_file` fail on the concurrent changes
-  official's conflict check refuses since an `Append`'s `base_snapshot`; concurrent appends
-  still commit. Pass `WriteSetupResult::base_snapshot_id`.
+  official's conflict check refuses. Pass `WriteSetupResult::base_snapshot_id`.
 - A SQL `INSERT` checks for conflicts from the snapshot it was planned at.
-- `ducklake_table_stats.record_count` and `file_size_bytes` follow official's: they count every
-  row inserted and go down when files are dropped. `DuckLakeTable::statistics()` reports the
-  table-wide row count and bounds as inexact.
+- `ducklake_table_stats` counts rows and bytes as official's does, and `DuckLakeTable::statistics()`
+  reports table-wide row counts and bounds as inexact.
 - SQLite catalogs store inlined floats as text and declare inlined `UBIGINT` columns `VARCHAR`,
   as official does.
 - File statistics spell `BOOLEAN` bounds `0`/`1`, blob in hex and `TIME` as text, and cover a
@@ -388,9 +296,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   dates and NUL-byte strings included; a flush writes one file per partition.
 - PostgreSQL inlined data tables store `TIMETZ` as `TIME WITH TIME ZONE`; existing `BYTEA`
   columns still read.
-- **BREAKING**: `stats_encode::FileColumnStat` gains `value_count` and
-  `aggregate_global_column_stats` takes `kind: impl Fn(i64) -> StatKind`. Add
-  `value_count: None` and pass a closure such as `|_| StatKind::of_ducklake_type("int64")`.
+- **BREAKING**: `stats_encode::FileColumnStat` gains `value_count`, and
+  `aggregate_global_column_stats` takes a `kind: impl Fn(i64) -> StatKind` closure.
 - A snapshot's `changes_made` lists `inserted_into_table` before `deleted_from_table` and
   `inlined_insert` before `inlined_delete`, as official DuckLake does.
 - **BREAKING**: `stats_collect::collect_column_stats` and `compute_column_stats` take
@@ -421,26 +328,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A `TIMESTAMPTZ` bound recorded without a UTC offset, from before the column had a zone, no
   longer prunes files; official leaves it unknown.
 - `x = NaN` on a float column lists only the files that may hold NaN, as official does.
-- A data file's column statistics read from its Parquet footer no longer take a bound or count
-  from the other row groups when one row group lacks it, as official records them: a row group
-  with values but no min or max leaves the file without that bound, and a row group with no null
-  count, or a file with more NULLs than values, leaves it without counts. A row group of NULLs only
-  still leaves the file the other row groups' bounds, where official records none.
-  Files registered earlier keep their recorded statistics.
-- A merge of rowid-adjacent files reads its sources' partitions one after another instead of
-  merging them by source order. The merge held one decoded batch of every partition in memory it
-  could not spill, so wide rows failed with "Resources exhausted" under a pool that holds a few
-  batches; the output order is unchanged.
-- A data file's first row group counts the values of `Utf8View` and `BinaryView` columns, at any
-  depth, toward `max_row_group_bytes`. Only their 16-byte views were counted, so a write of wide
-  text never reached the byte cap and held every batch of the file in memory until it closed.
-  Counting a column's distinct values in that row group also stops converting its batches to
-  rows once the column is over the dictionary limit.
-- PostgreSQL: `register_existing_data_files` and `MulticatalogManager::fork_table` resolve a
-  partition key's column by its field id. A nested column (a list, a struct) before the key
-  made them check the key's value against another column's type, refusing a valid fork
-  (`... on a Int32 column`) or skipping the check. Promoted columns that lack a partition
-  key's column are now refused, where that key's value went unchecked.
+- File statistics read from a Parquet footer no longer take a bound or count from other row
+  groups when one row group lacks it, as official records them.
+- A merge of rowid-adjacent files with wide rows no longer fails with "Resources exhausted".
+- Writes count `Utf8View` and `BinaryView` values toward `max_row_group_bytes`, so wide text no
+  longer holds a whole file in memory.
+- PostgreSQL `register_existing_data_files` and `fork_table` resolve a partition key by field id,
+  no longer refusing a valid fork whose key follows a nested column.
+- Multicatalog PostgreSQL reads a page of a table's file listing in milliseconds again. (#373)
+- Multicatalog `drop_catalog` deletes the change rows of the catalog's expired snapshots. (#444)
 - PostgreSQL: a filtered scan reads only the file statistics it needs (#403). Layout version 2:
   run `migrate` on every backend; on PostgreSQL it blocks statistics writes while it indexes.
 - `merge_adjacent_files` keeps every row's `rowid` (sorted tables, flushed and `UPDATE`
@@ -1130,7 +1026,8 @@ Initial release.
 - Filter pushdown to Parquet
 - Query-scoped snapshot isolation
 
-[Unreleased]: https://github.com/hotdata-dev/datafusion-ducklake/compare/v0.9.0...HEAD
+[Unreleased]: https://github.com/hotdata-dev/datafusion-ducklake/compare/v0.10.0...HEAD
+[0.10.0]: https://github.com/hotdata-dev/datafusion-ducklake/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/hotdata-dev/datafusion-ducklake/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/hotdata-dev/datafusion-ducklake/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/hotdata-dev/datafusion-ducklake/compare/v0.6.0...v0.7.0

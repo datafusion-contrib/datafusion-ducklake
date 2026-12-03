@@ -43,7 +43,7 @@ crate to build, so it is not a default:
 ```toml
 # Cargo.toml — read (and write) DuckDB-backed catalogs
 [dependencies.datafusion-ducklake]
-version = "0.9"
+version = "0.10"
 features = ["duckdb-bundled"]   # add "write-duckdb" to write them
 ```
 
@@ -51,7 +51,7 @@ features = ["duckdb-bundled"]   # add "write-duckdb" to write them
 # Cargo.toml — read PostgreSQL catalogs
 # (to write them too, use features = ["write-postgres"])
 [dependencies.datafusion-ducklake]
-version = "0.9"
+version = "0.10"
 default-features = false
 features = ["metadata-postgres", "tls-rustls-aws-lc-rs"]
 ```
@@ -409,6 +409,9 @@ A few highlights worth knowing up front:
   `migrate_to_official_layout`, after which only 0.10 or later should write it, so
   upgrade every writer of the catalog before migrating. On PostgreSQL, drop any view on the
   catalog tables first; the migration refuses a table a view depends on.
+- A new single-catalog catalog has the DuckLake 1.1 format (`new_with_init_format` creates a
+  1.0 one). Existing catalogs keep their format; `migrate_to_ducklake_format` converts one to
+  1.1, as official's own migration does.
 - Object stores: local filesystem, S3-compatible (S3, MinIO), and any other `object_store`
   backend registered in the `RuntimeEnv` under the `data_path` scheme (`gs://`, `az://`, ...).
 - A catalog from `DuckLakeCatalog::new` or `with_writer` reads the latest snapshot at each
