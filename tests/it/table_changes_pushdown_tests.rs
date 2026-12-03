@@ -1107,20 +1107,8 @@ async fn paging_reads_every_inlined_row(lake: &Lake) {
     for feed in ["ducklake_table_insertions", "ducklake_table_deletions", "ducklake_table_changes"]
     {
         let sql = format!("SELECT * FROM {feed}('main.t', {created}, {head})");
-        let plan = paged
-            .sql(&sql)
-            .await
-            .unwrap()
-            .create_physical_plan()
-            .await
-            .unwrap();
-        assert!(
-            plan_names(&plan)
-                .iter()
-                .any(|name| name == "InlinedPagesExec"),
-            "{feed} streams the pages past the first: {:?}",
-            plan_names(&plan)
-        );
+        // The pages past the first stream through a pinned read.
+        drop(planned_pinned(lake, &sql, 0, plan_paged).await);
         let expected = rows(&whole, &sql).await.unwrap();
         assert!(expected.len() >= 27, "{feed}: {}", expected.len());
         assert_eq!(rows(&paged, &sql).await.unwrap(), expected, "{feed}");
