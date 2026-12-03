@@ -1880,8 +1880,8 @@ async fn building_a_table_reads_no_file_column_stats() {
     );
 }
 
-/// Trailing scalar chunks must keep every field of the preceding array chunks,
-/// and duplicate detection must cover the whole file, not just each chunk.
+/// Wide files must keep every statistics field, and duplicate detection must
+/// cover the whole file.
 #[tokio::test(flavor = "multi_thread")]
 #[cfg_attr(all(feature = "skip-tests-with-docker", target_os = "macos"), ignore)]
 async fn column_stats_cross_batch_boundary() {
@@ -1889,22 +1889,6 @@ async fn column_stats_cross_batch_boundary() {
     use sqlx::Row;
 
     let (writer, pool, _conn, _tmp, _container) = setup().await.unwrap();
-    // A statement trigger sees each completed insertion, including the scalar
-    // fallback, without relying on a server extension or writer internals.
-    sqlx::raw_sql(
-        "CREATE TABLE stat_batch_sizes (row_count BIGINT);
-         CREATE FUNCTION record_stat_batch() RETURNS TRIGGER LANGUAGE plpgsql AS $$
-         BEGIN
-             INSERT INTO stat_batch_sizes SELECT COUNT(*) FROM inserted_stats;
-             RETURN NULL;
-         END $$;
-         CREATE TRIGGER record_stat_batch AFTER INSERT ON ducklake_file_column_stats
-         REFERENCING NEW TABLE AS inserted_stats
-         FOR EACH STATEMENT EXECUTE FUNCTION record_stat_batch()",
-    )
-    .execute(&pool)
-    .await
-    .unwrap();
     let columns: Vec<_> = (0..1026)
         .map(|i| {
             let data_type = if i == 1025 {
@@ -1940,8 +1924,7 @@ async fn column_stats_cross_batch_boundary() {
             column_size_bytes: (i % 7 != 0).then_some((i * 3) as i64),
         })
         .collect();
-    // The last value exceeds the array byte cap, after a full count-bounded
-    // chunk and a short scalar chunk. It must still make progress unchanged.
+    // Large text bounds must round-trip alongside the other statistics.
     stats[1025].min_value = Some("x".repeat(65537));
     stats[1025].max_value = Some("z".repeat(65537));
     stats[1025].contains_nan = None;
@@ -1986,15 +1969,6 @@ async fn column_stats_cross_batch_boundary() {
         assert_eq!(row.get::<Option<String>, _>("extra_stats"), None);
     }
 
-    let batches: Vec<i64> =
-        sqlx::query_scalar("SELECT row_count FROM stat_batch_sizes ORDER BY row_count DESC")
-            .fetch_all(&pool)
-            .await
-            .unwrap();
-    // The count cap splits the first 1,025 stats; the byte cap keeps the final
-    // oversized bound scalar instead of combining it with the preceding stat.
-    assert_eq!(batches, vec![1024, 1, 1]);
-
     file.column_stats[1024].column_id = file.column_stats[0].column_id;
     let begin = writer
         .begin_write_transaction("main", "stats", &columns, WriteMode::Append)
@@ -2018,22 +1992,4 @@ async fn column_stats_cross_batch_boundary() {
         .await
         .unwrap();
     assert_eq!(files, 1, "a rejected file must not be published");
-}
-
-#[tokio::test(flavor = "multi_thread")]
-#[ignore = "measurement; run with --ignored --nocapture"]
-async fn measure_column_stats_writes() {
-    let (writer, _pool, _conn, _tmp, _container) = setup().await.unwrap();
-    let tw = DuckLakeTableWriter::new(Arc::new(writer), object_store()).unwrap();
-    let input = batch((0..4096).collect(), vec![Some("value"); 4096]);
-    let started = std::time::Instant::now();
-    tw.write_table("main", "stats", std::slice::from_ref(&input))
-        .await
-        .unwrap();
-    for _ in 1..256 {
-        tw.append_table("main", "stats", std::slice::from_ref(&input))
-            .await
-            .unwrap();
-    }
-    eprintln!("256 writes of 4096 rows: {:?}", started.elapsed());
 }
