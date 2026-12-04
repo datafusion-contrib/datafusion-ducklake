@@ -56,10 +56,13 @@
 //!
 //! The staged keys are held in memory. Files are pruned by the catalog
 //! statistics of the key columns (each key column's staged minimum and
-//! maximum), so a mutation touching a few keys of a large table reads only the
-//! files whose bounds admit them; each remaining file's key columns are read
-//! once, `concurrency` files at a time
-//! ([`KeyedMutation::with_concurrency`]).
+//! maximum, and for a single key column of more than 20 values, up to 64
+//! ranges cut at the widest gaps between them), so a mutation touching a few
+//! keys of a large table reads only the files whose bounds admit them, and
+//! keys in a few far-apart clusters only the files of those clusters; each
+//! remaining file's key columns are read once, `concurrency` files at a time
+//! ([`KeyedMutation::with_concurrency`]), skipping the row groups the same
+//! bounds and ranges rule out.
 //!
 //! # Example
 //!
@@ -1425,9 +1428,18 @@ impl KeySet {
             });
         }
         if let (Some(values), [index]) = (&self.single, key_indices) {
-            // DataFusion's pruning rewrites an `IN` list of at most this many
-            // values; a longer one prunes by the bounds beside it.
-            const PRUNABLE_IN_LIST: usize = 20;
+            // A list too long for DataFusion's pruning to rewrite prunes by
+            // the bounds beside it and, where the type orders values as file
+            // statistics do, by the ranges of the staged values' clusters.
+            let bands = (values.len() > PRUNABLE_IN_LIST
+                && orderable(schema.field(*index).data_type()))
+            .then(|| key_bands(values))
+            .flatten()
+            .map(|bands| {
+                let column: Arc<dyn PhysicalExpr> =
+                    Arc::new(Column::new(schema.field(*index).name(), *index));
+                bands_predicate(&column, bands)
+            });
             let list = values
                 .iter()
                 .map(|value| Arc::new(Literal::new(value.clone())) as Arc<dyn PhysicalExpr>)
@@ -1442,12 +1454,14 @@ impl KeySet {
             return Ok(KeyPredicate {
                 in_list: values.len() <= PRUNABLE_IN_LIST || range.is_none(),
                 range,
+                bands,
                 member: Arc::new(member),
             });
         }
         Ok(KeyPredicate {
             in_list: false,
             range,
+            bands: None,
             member: Arc::new(KeyMembership {
                 columns: key_indices
                     .iter()
@@ -1462,6 +1476,156 @@ impl KeySet {
     }
 }
 
+/// The longest `IN` list DataFusion's pruning rewrites under its default
+/// `max_in_list_size`: a single key column with more staged values prunes by
+/// [`key_bands`] instead.
+const PRUNABLE_IN_LIST: usize = 20;
+
+/// The most closed ranges [`key_bands`] covers a key column's staged values
+/// with, which bounds the pruning predicate however many keys are staged.
+const KEY_BANDS: usize = 64;
+
+/// At most [`KEY_BANDS`] closed ranges, in order, that together cover every
+/// one of `values` (distinct, non-NULL, of one type), or `None` when two of
+/// them do not compare.
+///
+/// The ranges are cut at the widest gaps between consecutive values, so keys
+/// in a few clusters (a handful of tenants, a few date ranges) prune to the
+/// files and row groups of those clusters, where their overall bounds would
+/// span everything between them. Up to [`KEY_BANDS`] values, each is a range
+/// of its own.
+fn key_bands(values: &[ScalarValue]) -> Option<Vec<(ScalarValue, ScalarValue)>> {
+    let mut sorted: Vec<&ScalarValue> = values.iter().collect();
+    let mut comparable = true;
+    sorted.sort_by(|a, b| {
+        a.partial_cmp(b).unwrap_or_else(|| {
+            comparable = false;
+            std::cmp::Ordering::Equal
+        })
+    });
+    if !comparable || sorted.is_empty() {
+        return None;
+    }
+    if sorted.len() <= KEY_BANDS {
+        return Some(
+            sorted
+                .into_iter()
+                .map(|value| (value.clone(), value.clone()))
+                .collect(),
+        );
+    }
+    // The gap before each value, widest first; a band starts after each of
+    // the `KEY_BANDS - 1` widest.
+    let mut gaps: Vec<(GapWidth, usize)> = (1..sorted.len())
+        .map(|at| (gap_width(sorted[at - 1], sorted[at]), at))
+        .collect();
+    gaps.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+    let mut cuts: Vec<usize> = gaps.iter().take(KEY_BANDS - 1).map(|(_, at)| *at).collect();
+    cuts.sort_unstable();
+    let mut bands = Vec::with_capacity(cuts.len() + 1);
+    let mut start = 0;
+    for cut in cuts.into_iter().chain(std::iter::once(sorted.len())) {
+        bands.push((sorted[start].clone(), sorted[cut - 1].clone()));
+        start = cut;
+    }
+    Some(bands)
+}
+
+/// How far apart two consecutive staged values are, to rank the gaps
+/// [`key_bands`] cuts at; only the order of widths matters. Numbers, dates,
+/// timestamps and decimals by their difference; strings and binary by the
+/// length of their common prefix (shorter is wider), then the first byte that
+/// differs.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum GapWidth {
+    Bytes {
+        unshared: usize,
+        first_byte: u8,
+    },
+    Distance(u64),
+}
+
+fn gap_width(low: &ScalarValue, high: &ScalarValue) -> GapWidth {
+    if let Some(distance) = low.distance_u64(high) {
+        return GapWidth::Distance(distance);
+    }
+    let bytes = |value: &ScalarValue| -> Option<Vec<u8>> {
+        match value {
+            ScalarValue::Utf8(Some(v))
+            | ScalarValue::LargeUtf8(Some(v))
+            | ScalarValue::Utf8View(Some(v)) => Some(v.as_bytes().to_vec()),
+            ScalarValue::Binary(Some(v))
+            | ScalarValue::LargeBinary(Some(v))
+            | ScalarValue::BinaryView(Some(v))
+            | ScalarValue::FixedSizeBinary(_, Some(v)) => Some(v.clone()),
+            _ => None,
+        }
+    };
+    match (bytes(low), bytes(high)) {
+        (Some(low), Some(high)) => {
+            let shared = low.iter().zip(&high).take_while(|(a, b)| a == b).count();
+            GapWidth::Bytes {
+                unshared: usize::MAX - shared,
+                first_byte: high
+                    .get(shared)
+                    .copied()
+                    .unwrap_or(0)
+                    .saturating_sub(low.get(shared).copied().unwrap_or(0)),
+            }
+        },
+        // Any cut is sound: a value of another kind just has no gap to rank.
+        _ => GapWidth::Distance(0),
+    }
+}
+
+/// `column` within any one of `bands`: a balanced `OR` of `column = value` for
+/// a band of one value and `column >= low AND column <= high` otherwise.
+fn bands_predicate(
+    column: &Arc<dyn PhysicalExpr>,
+    bands: Vec<(ScalarValue, ScalarValue)>,
+) -> Arc<dyn PhysicalExpr> {
+    let mut ranges: Vec<Arc<dyn PhysicalExpr>> = bands
+        .into_iter()
+        .map(|(low, high)| -> Arc<dyn PhysicalExpr> {
+            if low == high {
+                return Arc::new(BinaryExpr::new(
+                    Arc::clone(column),
+                    Operator::Eq,
+                    Arc::new(Literal::new(low)),
+                ));
+            }
+            Arc::new(BinaryExpr::new(
+                Arc::new(BinaryExpr::new(
+                    Arc::clone(column),
+                    Operator::GtEq,
+                    Arc::new(Literal::new(low)),
+                )),
+                Operator::And,
+                Arc::new(BinaryExpr::new(
+                    Arc::clone(column),
+                    Operator::LtEq,
+                    Arc::new(Literal::new(high)),
+                )),
+            ))
+        })
+        .collect();
+    while ranges.len() > 1 {
+        ranges = ranges
+            .chunks(2)
+            .map(|pair| match pair {
+                [left, right] => Arc::new(BinaryExpr::new(
+                    Arc::clone(left),
+                    Operator::Or,
+                    Arc::clone(right),
+                )) as Arc<dyn PhysicalExpr>,
+                [only] => Arc::clone(only),
+                _ => unreachable!("chunks of two"),
+            })
+            .collect();
+    }
+    ranges.pop().expect("key_bands returns at least one band")
+}
+
 /// The predicate a keyed mutation matches rows with.
 struct KeyPredicate {
     /// Whether `member` stands alone: an `IN` list over a single key column
@@ -1471,37 +1635,46 @@ struct KeyPredicate {
     /// The key columns' staged bounds, for file and row-group pruning; `None`
     /// when no key column has orderable bounds.
     range: Option<Arc<dyn PhysicalExpr>>,
+    /// For a single key column with more staged values than an `IN` list
+    /// prunes with, the [`key_bands`] covering them: a finer prune than the
+    /// bounds where the values cluster, and the last test a row meets.
+    bands: Option<Arc<dyn PhysicalExpr>>,
     /// Membership of the key in the staged set.
     member: Arc<dyn PhysicalExpr>,
 }
 
 impl KeyPredicate {
-    /// The bounds alone (or an `IN` list), or `true`, for pruning files by
-    /// their statistics.
+    /// The bounds and bands (or an `IN` list), or `true`, for pruning files
+    /// by their statistics.
     fn range_or_true(&self) -> Arc<dyn PhysicalExpr> {
         if self.in_list {
             return Arc::clone(&self.member);
         }
-        self.range
-            .clone()
+        conjunction([self.range.clone(), self.bands.clone()])
             .unwrap_or_else(|| Arc::new(Literal::new(ScalarValue::Boolean(Some(true)))))
     }
 
-    /// The bounds and the membership test: what a matched row satisfies. An
-    /// `IN` list stands alone.
+    /// What a matched row satisfies: the bounds, the membership test and the
+    /// bands, in that order. DataFusion evaluates a conjunction left to right
+    /// on the rows still undecided, so the bands, a test per range, run only
+    /// on rows the membership test admits, while the reader prunes with every
+    /// conjunct. An `IN` list stands alone.
     fn combined(&self) -> Arc<dyn PhysicalExpr> {
         if self.in_list {
             return Arc::clone(&self.member);
         }
-        match &self.range {
-            Some(range) => Arc::new(BinaryExpr::new(
-                Arc::clone(range),
-                Operator::And,
-                Arc::clone(&self.member),
-            )),
-            None => Arc::clone(&self.member),
-        }
+        conjunction([self.range.clone(), Some(Arc::clone(&self.member)), self.bands.clone()])
+            .expect("the membership test is always present")
     }
+}
+
+/// `AND` of the present `parts`, left to right; `None` when none is.
+fn conjunction<const N: usize>(
+    parts: [Option<Arc<dyn PhysicalExpr>>; N],
+) -> Option<Arc<dyn PhysicalExpr>> {
+    parts.into_iter().flatten().reduce(|left, right| {
+        Arc::new(BinaryExpr::new(left, Operator::And, right)) as Arc<dyn PhysicalExpr>
+    })
 }
 
 /// Whether file statistics order `data_type`'s values as comparison does, so
@@ -2328,7 +2501,7 @@ mod tests {
     }
 
     #[test]
-    fn a_long_in_list_prunes_by_its_bounds() {
+    fn a_long_in_list_prunes_by_its_bands() {
         let few = batch(vec![Some(1), Some(5)], vec![None; 2]);
         let keys = KeySet::build(&schema(), &[0], &[few]).unwrap();
         assert!(keys.predicate(&schema(), &[0]).unwrap().in_list);
@@ -2336,9 +2509,196 @@ mod tests {
         let keys = KeySet::build(&schema(), &[0], &[many]).unwrap();
         let predicate = keys.predicate(&schema(), &[0]).unwrap();
         assert!(!predicate.in_list && predicate.range.is_some());
+        // 25 values, each a band of its own: an `OR` of equalities, which
+        // file statistics read, where the bounds would span the gaps.
+        let bands = predicate.bands.as_ref().expect("past the list, bands");
+        assert_eq!(bands.to_string().matches(" OR ").count(), 24, "{bands}");
+        let prune = predicate.range_or_true();
+        let prune = datafusion::physical_expr::split_conjunction(&prune);
         assert_eq!(
-            predicate.range_or_true().to_string(),
-            predicate.range.as_ref().unwrap().to_string()
+            prune.last().unwrap().to_string(),
+            bands.to_string(),
+            "files prune by the bounds and the bands"
+        );
+        // The bands are the last conjunct a row is tested with, so they run
+        // only on the rows the membership test admits.
+        let combined = predicate.combined();
+        let combined = datafusion::physical_expr::split_conjunction(&combined);
+        let [.., member, last] = combined.as_slice() else {
+            panic!("bounds, membership and bands");
+        };
+        assert_eq!(last.to_string(), bands.to_string());
+        assert_eq!(member.to_string(), predicate.member.to_string());
+    }
+
+    /// Up to [`KEY_BANDS`] values each get a range of their own; past it the
+    /// cuts fall at the widest gaps, so two clusters stay two groups of
+    /// ranges with nothing between them, and every value is covered.
+    #[test]
+    fn key_bands_cut_at_the_widest_gaps() {
+        let few: Vec<ScalarValue> = [9, 1, 5].map(|v| ScalarValue::Int64(Some(v))).into();
+        assert_eq!(
+            key_bands(&few).unwrap(),
+            [1, 5, 9].map(|v| (ScalarValue::Int64(Some(v)), ScalarValue::Int64(Some(v))))
+        );
+
+        let low = 0..500i64;
+        let high = 1_000_000..1_000_500i64;
+        let values: Vec<ScalarValue> = low
+            .clone()
+            .chain(high.clone())
+            .rev()
+            .map(|v| ScalarValue::Int64(Some(v)))
+            .collect();
+        let bands = key_bands(&values).unwrap();
+        assert!(bands.len() <= KEY_BANDS);
+        assert!(
+            !bands
+                .iter()
+                .any(|(lo, hi)| lo <= &ScalarValue::Int64(Some(499))
+                    && hi >= &ScalarValue::Int64(Some(1_000_000))),
+            "no range may span the gap between the clusters: {bands:?}"
+        );
+        for value in &values {
+            assert!(bands.iter().any(|(lo, hi)| lo <= value && value <= hi));
+        }
+        assert!(
+            bands.windows(2).all(|pair| pair[0].1 < pair[1].0),
+            "ranges are in order"
+        );
+    }
+
+    /// Strings rank gaps by how early two consecutive values differ.
+    #[test]
+    fn string_key_bands_keep_clusters_apart() {
+        let values: Vec<ScalarValue> = (0..200)
+            .map(|i| format!("tenant-a/{i:05}"))
+            .chain((0..200).map(|i| format!("tenant-z/{i:05}")))
+            .map(|v| ScalarValue::Utf8(Some(v)))
+            .collect();
+        let bands = key_bands(&values).unwrap();
+        let last_a = ScalarValue::Utf8(Some("tenant-a/00199".into()));
+        let first_z = ScalarValue::Utf8(Some("tenant-z/00000".into()));
+        assert!(
+            !bands.iter().any(|(lo, hi)| lo <= &last_a && hi >= &first_z),
+            "no range may span the two tenants"
+        );
+        for value in &values {
+            assert!(bands.iter().any(|(lo, hi)| lo <= value && value <= hi));
+        }
+    }
+
+    /// The bands never change which rows match: the membership test beside
+    /// them decides, and every staged value lies in a band.
+    #[test]
+    fn bands_select_exactly_the_staged_keys() {
+        let ids: Vec<Option<i64>> = (0..100)
+            .map(|i| Some(i * 10))
+            .chain((0..100).map(|i| Some(1_000_000 + i)))
+            .collect();
+        let n = ids.len();
+        let keys = KeySet::build(&schema(), &[0], &[batch(ids, vec![None; n])]).unwrap();
+        let combined = keys.predicate(&schema(), &[0]).unwrap().combined();
+        let probe = batch(
+            vec![Some(0), Some(5), Some(990), Some(500_000), Some(1_000_099), None],
+            vec![None; 6],
+        );
+        let mask = combined.evaluate(&probe).unwrap().into_array(6).unwrap();
+        let mask = mask.as_any().downcast_ref::<BooleanArray>().unwrap();
+        assert_eq!(
+            mask.iter().map(|v| v == Some(true)).collect::<Vec<_>>(),
+            vec![true, false, true, false, true, false]
+        );
+    }
+
+    /// The Parquet reader skips the row groups between two clusters of
+    /// staged keys. With only the keys' overall bounds it reads all four.
+    #[tokio::test]
+    async fn the_reader_skips_row_groups_between_clusters() {
+        use datafusion::datasource::listing::PartitionedFile;
+        use datafusion::datasource::physical_plan::FileScanConfigBuilder;
+        use datafusion::datasource::source::DataSourceExec;
+        use datafusion::execution::object_store::ObjectStoreUrl;
+        use datafusion::physical_plan::{
+            ExecutionPlan, collect, display::DisplayableExecutionPlan,
+        };
+        use datafusion::prelude::SessionContext;
+        use parquet::arrow::ArrowWriter;
+        use parquet::file::properties::WriterProperties;
+
+        const GROUP: i64 = 1000;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("keys.parquet");
+        let props = WriterProperties::builder()
+            .set_max_row_group_row_count(Some(GROUP as usize))
+            .build();
+        let mut writer =
+            ArrowWriter::try_new(std::fs::File::create(&path).unwrap(), schema(), Some(props))
+                .unwrap();
+        let rows = 4 * GROUP as usize;
+        writer
+            .write(&batch((0..4 * GROUP).map(Some).collect(), vec![None; rows]))
+            .unwrap();
+        writer.close().unwrap();
+        let size = std::fs::metadata(&path).unwrap().len();
+
+        // 50 keys in the first row group and 50 in the last.
+        let ids: Vec<Option<i64>> = (0..50).chain(3 * GROUP..3 * GROUP + 50).map(Some).collect();
+        let keys = KeySet::build(&schema(), &[0], &[batch(ids, vec![None; 100])]).unwrap();
+        let predicate = keys.predicate(&schema(), &[0]).unwrap();
+
+        let ctx = SessionContext::new();
+        let matched = |predicate: Arc<dyn PhysicalExpr>| {
+            let ctx = &ctx;
+            let path = &path;
+            async move {
+                let source = crate::table::session_parquet_source(&ctx.state(), schema())
+                    .with_predicate(predicate);
+                let plan: Arc<dyn ExecutionPlan> = DataSourceExec::from_data_source(
+                    FileScanConfigBuilder::new(
+                        ObjectStoreUrl::local_filesystem(),
+                        Arc::new(source),
+                    )
+                    .with_file(PartitionedFile::new(path.to_str().unwrap(), size))
+                    .build(),
+                );
+                collect(Arc::clone(&plan), ctx.task_ctx()).await.unwrap();
+                DisplayableExecutionPlan::with_metrics(plan.as_ref())
+                    .indent(true)
+                    .to_string()
+            }
+        };
+
+        let bounds: Arc<dyn PhysicalExpr> = {
+            let column: Arc<dyn PhysicalExpr> = Arc::new(Column::new("id", 0));
+            Arc::new(BinaryExpr::new(
+                Arc::new(BinaryExpr::new(
+                    Arc::clone(&column),
+                    Operator::GtEq,
+                    Arc::new(Literal::new(ScalarValue::Int64(Some(0)))),
+                )),
+                Operator::And,
+                Arc::new(BinaryExpr::new(
+                    column,
+                    Operator::LtEq,
+                    Arc::new(Literal::new(ScalarValue::Int64(Some(3 * GROUP + 49)))),
+                )),
+            ))
+        };
+        let by_bounds = matched(Arc::new(BinaryExpr::new(
+            bounds,
+            Operator::And,
+            Arc::clone(&predicate.member),
+        )))
+        .await;
+        assert!(
+            by_bounds.contains("row_groups_pruned_statistics=4 total → 4 matched"),
+            "the keys' overall bounds span every row group:\n{by_bounds}"
+        );
+        let by_bands = matched(predicate.combined()).await;
+        assert!(
+            by_bands.contains("row_groups_pruned_statistics=4 total → 2 matched"),
+            "the bands read only the two row groups holding keys:\n{by_bands}"
         );
     }
 
