@@ -1241,6 +1241,73 @@ pub(crate) fn scenario_row_apis() -> Scenario {
     }
 }
 
+/// Keyed mutations of more keys than an `IN` list prunes with, which prune
+/// by ranges around the keys' clusters: keys in two far-apart clusters, more
+/// keys than ranges, and keys spread over every file, against official's
+/// `DELETE`, `UPDATE` and `DELETE` with `INSERT`, over Parquet files only.
+pub(crate) fn scenario_clustered_keys() -> Scenario {
+    let ranges = [(0, 100), (100, 200), (200, 300), (300, 400), (400, 500)];
+    let mut official_setup = s(&[
+        "CALL lake.set_option('data_inlining_row_limit', 0)",
+        "CREATE TABLE lake.main.t (id INTEGER, v VARCHAR)",
+    ]);
+    official_setup.extend(ranges.iter().map(|(from, to)| {
+        format!("INSERT INTO lake.main.t SELECT i, 'x' || i FROM range({from}, {to}) r(i)")
+    }));
+    let list = |ids: &[i32]| {
+        ids.iter()
+            .map(i32::to_string)
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    // 30 keys: 15 at each end of the table.
+    let two_clusters: Vec<i32> = (5..20).chain(480..495).collect();
+    // 80 keys, more than the ranges: 40 in each of two clusters.
+    let many: Vec<i32> = (110..150).chain(310..350).collect();
+    // 70 keys spread over every file.
+    let spread: Vec<i32> = (0..70).map(|i| 3 + i * 7).collect();
+    // 25 keys, 20 present and 5 new, in two clusters.
+    let upserted: Vec<i32> = (200..210).chain(390..400).chain(600..605).collect();
+    let rows = upserted
+        .iter()
+        .map(|id| format!("({id}, 'n{id}')"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    Scenario {
+        name: "clustered keys",
+        official_setup,
+        crate_setup: ranges
+            .iter()
+            .map(|(from, to)| CrateStep::Append(id_value(*from..*to, |id| format!("x{id}"))))
+            .collect(),
+        statements: vec![
+            format!(
+                "/* api delete SELECT id FROM lake.main.t WHERE id IN ({0}) */ \
+                 DELETE FROM lake.main.t WHERE id IN ({0})",
+                list(&two_clusters)
+            ),
+            format!(
+                "/* api update SELECT id, 'u' || CAST(id AS VARCHAR) AS v FROM lake.main.t \
+                 WHERE id IN ({0}) */ UPDATE lake.main.t SET v = 'u' || id WHERE id IN ({0})",
+                list(&many)
+            ),
+            format!(
+                "/* api delete SELECT id FROM lake.main.t WHERE id IN ({0}) */ \
+                 DELETE FROM lake.main.t WHERE id IN ({0})",
+                list(&spread)
+            ),
+            format!(
+                "/* api upsert SELECT CAST(column1 AS INT) AS id, column2 AS v FROM (VALUES {rows}) */ \
+                 BEGIN; DELETE FROM lake.main.t WHERE id IN ({}); \
+                 INSERT INTO lake.main.t VALUES {rows}; COMMIT;",
+                list(&upserted)
+            ),
+        ],
+        limit: 0,
+        known_differences: vec![],
+    }
+}
+
 /// `update_rowids` against official's `UPDATE ... WHERE rowid IN (...)`: on
 /// inlined rows, a positional Parquet file, a file with inlined deletions and
 /// a live delete file, a file of new versions with embedded rowids, rows a
@@ -1360,6 +1427,7 @@ pub(crate) fn scenarios() -> Vec<Scenario> {
         scenario_file_lifecycle(LIMIT),
         scenario_file_lifecycle(0),
         scenario_row_apis(),
+        scenario_clustered_keys(),
         scenario_update_rowids(),
         scenario_update_rowids_partitioned(),
         scenario_update_rowids_schema_evolution(),
@@ -1465,6 +1533,11 @@ mod sqlite {
     #[tokio::test(flavor = "multi_thread")]
     async fn row_apis() {
         run(scenario_row_apis()).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn clustered_keys() {
+        run(scenario_clustered_keys()).await;
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -4016,6 +4089,11 @@ mod duckdb_backend {
     #[tokio::test(flavor = "multi_thread")]
     async fn row_apis() {
         run(scenario_row_apis()).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn clustered_keys() {
+        run(scenario_clustered_keys()).await;
     }
 
     #[tokio::test(flavor = "multi_thread")]

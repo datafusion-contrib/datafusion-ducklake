@@ -11,6 +11,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Column statistics record `UUID` bounds as canonical DuckDB UUID strings. (#435)
 
+### Changed
+
+- A keyed mutation of more than 20 keys on a single key column prunes files and row groups by up
+  to 64 ranges around the keys' clusters, as well as by their overall bounds, so keys in a few
+  far-apart clusters read only the files and row groups holding them.
+
 ## [0.10.0] - 2026-12-03
 
 ### Added
