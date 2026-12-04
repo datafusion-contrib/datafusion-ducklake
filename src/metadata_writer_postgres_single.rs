@@ -27,13 +27,12 @@ use crate::catalog_version::{
 use crate::error::{TypeChangeOperation, TypeChangeWriteMode};
 use crate::metadata_provider::{TagObjectType, TagTarget};
 use crate::metadata_writer::{
-    ColumnDef, ColumnStat, CommitIds, ConflictScope, DataFileInfo, ExistingCatalogColumn,
-    MetadataWriter, MultiTableCommit, ReservedTables, SnapshotCommitMetadata, StagedTableData,
-    StagedTableWrite, StoredTablePaths, WriteMode, WriteSetupResult, assign_column_ids,
-    catalog_column_defs, catalog_column_type_equal, catalog_column_type_requires_migration,
-    catalog_columns_differ, quote_snapshot_name, quote_snapshot_table, snapshot_has_change,
-    staged_table_write_changes, table_write_changes, tag_change, top_level_column_ids,
-    validate_name,
+    ColumnDef, CommitIds, ConflictScope, DataFileInfo, ExistingCatalogColumn, MetadataWriter,
+    MultiTableCommit, ReservedTables, SnapshotCommitMetadata, StagedTableData, StagedTableWrite,
+    StoredTablePaths, WriteMode, WriteSetupResult, assign_column_ids, catalog_column_defs,
+    catalog_column_type_equal, catalog_column_type_requires_migration, catalog_columns_differ,
+    quote_snapshot_name, quote_snapshot_table, snapshot_has_change, staged_table_write_changes,
+    table_write_changes, tag_change, top_level_column_ids, validate_name,
 };
 use crate::metadata_writer::{
     InlinedFlushTable, LEGACY_CATALOG_ID_COUNTERS, ReservedTableId, inlined_flush_changes,
@@ -1944,46 +1943,6 @@ async fn record_schema_version(
         .await
 }
 
-/// Persist the harvested per-column stats for a just-registered data file
-/// (per-file zone maps). See the SQLite writer's equivalent for the rationale.
-async fn insert_file_column_stats(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    table_id: i64,
-    data_file_id: i64,
-    column_stats: &[ColumnStat],
-) -> Result<()> {
-    crate::metadata_writer::reject_duplicate_column_stats(column_stats)?;
-    for stat in column_stats {
-        sqlx::query(
-            "INSERT INTO ducklake_file_column_stats
-                 (data_file_id, table_id, column_id, column_size_bytes,
-                  value_count, null_count, min_value, max_value, contains_nan, extra_stats)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, NULL)",
-        )
-        .bind(data_file_id)
-        .bind(table_id)
-        .bind(stat.column_id)
-        .bind(stat.column_size_bytes)
-        .bind(stat.value_count)
-        .bind(stat.null_count)
-        // PostgreSQL text holds no NUL byte: such a bound is stored as unknown.
-        .bind(
-            stat.min_value
-                .as_deref()
-                .filter(|text| !text.contains('\0')),
-        )
-        .bind(
-            stat.max_value
-                .as_deref()
-                .filter(|text| !text.contains('\0')),
-        )
-        .bind(stat.contains_nan)
-        .execute(&mut **tx)
-        .await?;
-    }
-    Ok(())
-}
-
 /// Persist a partitioned data file's partition metadata within the commit
 /// transaction: set `ducklake_data_file.partition_id` and insert one
 /// `ducklake_file_partition_value` row per partition key. A no-op for an
@@ -3096,7 +3055,13 @@ impl MetadataWriter for PostgresSingleCatalogMetadataWriter {
             .try_get(0)?;
 
             // Persist the file's zone maps + refresh the roll-up.
-            insert_file_column_stats(&mut tx, table_id, data_file_id, &file.column_stats).await?;
+            crate::metadata_writer_postgres::insert_file_column_stats(
+                &mut tx,
+                table_id,
+                data_file_id,
+                &file.column_stats,
+            )
+            .await?;
             insert_partition_metadata(&mut tx, table_id, data_file_id, file).await?;
             crate::metadata_writer_postgres::merge_file_table_column_stats(
                 &mut tx,
@@ -3252,8 +3217,13 @@ impl MetadataWriter for PostgresSingleCatalogMetadataWriter {
                 .fetch_one(&mut *tx)
                 .await?
                 .try_get(0)?;
-                insert_file_column_stats(&mut tx, table_id, data_file_id, &file.column_stats)
-                    .await?;
+                crate::metadata_writer_postgres::insert_file_column_stats(
+                    &mut tx,
+                    table_id,
+                    data_file_id,
+                    &file.column_stats,
+                )
+                .await?;
                 insert_partition_metadata(&mut tx, table_id, data_file_id, file).await?;
                 next_row_id += row_ids.advance;
                 total_advance += row_ids.advance;
