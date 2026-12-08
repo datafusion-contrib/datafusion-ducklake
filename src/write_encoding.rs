@@ -183,6 +183,10 @@ pub(crate) struct DataFileProperties {
     /// the write ([`crate::parallel_encode`]); `None` encodes on the writing
     /// thread.
     pub(crate) pool: Option<Arc<EncodePool>>,
+    /// The write's own byte budget for what encoding its row groups holds,
+    /// beside the pool's ([`crate::DuckLakeWriteOptions::encode_memory`]);
+    /// `None` counts nothing beyond the pool.
+    pub(crate) encode_memory: Option<Arc<dyn datafusion::execution::memory_pool::MemoryPool>>,
 }
 
 impl From<WriterProperties> for DataFileProperties {
@@ -192,6 +196,7 @@ impl From<WriterProperties> for DataFileProperties {
             dictionary_set: Arc::default(),
             bloom_filter_set: Arc::default(),
             pool: None,
+            encode_memory: None,
         }
     }
 }
@@ -644,6 +649,7 @@ mod tests {
             dictionary_set: Arc::default(),
             bloom_filter_set: Arc::new(on.iter().chain(off).map(|c| c.to_string()).collect()),
             pool: None,
+            encode_memory: None,
         }
     }
 
