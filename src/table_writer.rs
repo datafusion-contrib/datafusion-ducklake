@@ -282,6 +282,30 @@ pub struct DuckLakeWriteOptions {
     /// them, so at any `encode_parallelism`, 1 included, they are a parallel
     /// write's files ([`Self::encode_parallelism`]).
     pub encode_pool: Option<Arc<EncodePool>>,
+    /// The write's own byte budget for what encoding its row groups holds
+    /// on an encode pool, beside the pool's budget: every byte a row group
+    /// holds while it is assembled, encoded (on the pool or, when the pool
+    /// cannot take it, on the writing thread) and waits to be appended is
+    /// counted in it. A row group is handed to the pool only when this has
+    /// room for it as well as the pool's budget; otherwise the write goes on
+    /// exactly as when the pool's budget is spent: it appends its earliest
+    /// row group out first, and with none out a shared pool's write encodes
+    /// the row group on the writing thread while a write's own pool hands it
+    /// out regardless. A budget too small for any row group therefore makes
+    /// a shared pool's write encode every row group on the writing thread.
+    /// Nothing waits on it, and it never changes what is written: row
+    /// groups, encodings and files are the same with or without it. The
+    /// bytes the rows already hold, and an encoded row group's true size,
+    /// are counted even past its limit ([`MemoryPool::grow`]), so a caller
+    /// that wants a bound gives it room for one row group per data file
+    /// being written (twice the row-group byte cap) before the write starts.
+    /// A write dropped mid-write gives back the bytes of its row groups on
+    /// the pool once the pool's threads let go of them, not at the drop.
+    /// `None` counts nothing beyond the pool's budget. Applies to writes on
+    /// an encode pool, shared or the write's own.
+    ///
+    /// [`MemoryPool::grow`]: datafusion::execution::memory_pool::MemoryPool::grow
+    pub encode_memory: Option<Arc<dyn datafusion::execution::memory_pool::MemoryPool>>,
     /// Whether inserts honor the table's active sort order where the catalog
     /// stores no `sort_on_insert` setting: a stored table, schema or
     /// catalog-wide setting outranks it, as official has no session override
@@ -499,6 +523,7 @@ impl DuckLakeWriteOptions {
             upload_concurrency: None,
             encode_parallelism: None,
             encode_pool: None,
+            encode_memory: None,
             // Official sorts only while the option reads exactly `true`.
             sort_on_insert: Some(
                 settings
@@ -561,6 +586,17 @@ impl DuckLakeWriteOptions {
         self
     }
 
+    /// Sets the write's own byte budget for what encoding its row groups
+    /// holds ([`Self::encode_memory`]).
+    #[must_use]
+    pub fn with_encode_memory(
+        mut self,
+        memory: Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
+    ) -> Self {
+        self.encode_memory = Some(memory);
+        self
+    }
+
     /// Sets when merge and rewrite first flush a table's inlined data
     /// ([`InlinedFlushPolicy`]).
     #[must_use]
@@ -618,6 +654,9 @@ impl DuckLakeWriteOptions {
         }
         if overrides.encode_pool.is_some() {
             self.encode_pool.clone_from(&overrides.encode_pool);
+        }
+        if overrides.encode_memory.is_some() {
+            self.encode_memory.clone_from(&overrides.encode_memory);
         }
         if overrides.sort_on_insert.is_some() {
             self.sort_on_insert = overrides.sort_on_insert;
@@ -946,6 +985,9 @@ pub struct DuckLakeTableWriter {
     /// pool of the write's own; set via
     /// [`DuckLakeTableWriter::with_encode_pool`].
     encode_pool: Option<Arc<EncodePool>>,
+    /// The write's own byte budget for what encoding its row groups holds;
+    /// set via [`DuckLakeTableWriter::with_encode_memory`].
+    encode_memory: Option<Arc<dyn datafusion::execution::memory_pool::MemoryPool>>,
     /// Target data file size in approximate encoded bytes. A write rolls over to a
     /// new file once the current file's estimated encoded size reaches this, so a
     /// large write produces several files instead of one. Paired with a sort order,
@@ -1012,6 +1054,7 @@ impl DuckLakeTableWriter {
             upload_concurrency: DEFAULT_UPLOAD_CONCURRENCY,
             encode_parallelism: 1,
             encode_pool: None,
+            encode_memory: None,
             target_file_size: DEFAULT_TARGET_FILE_SIZE,
             max_open_partitions: DEFAULT_MAX_OPEN_PARTITIONS,
             data_inlining_row_limit: None,
@@ -1111,10 +1154,22 @@ impl DuckLakeTableWriter {
         self
     }
 
+    /// Count what encoding this writer's row groups holds in `memory` too,
+    /// beside the encode pool's budget. See
+    /// [`DuckLakeWriteOptions::encode_memory`].
+    #[must_use]
+    pub fn with_encode_memory(
+        mut self,
+        memory: Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
+    ) -> Self {
+        self.encode_memory = Some(memory);
+        self
+    }
+
     /// Apply a [`DuckLakeWriteOptions`] set (compression, row-group caps, data
     /// page limits, rollover target, open-partition cap, upload concurrency,
-    /// encode parallelism, encode pool). Each field overrides the corresponding setting only
-    /// when present.
+    /// encode parallelism, encode pool, encode memory). Each field overrides
+    /// the corresponding setting only when present.
     pub fn with_options(mut self, options: &DuckLakeWriteOptions) -> Self {
         if let Some(limit) = options.data_inlining_row_limit {
             self.data_inlining_row_limit = Some(limit);
@@ -1155,6 +1210,9 @@ impl DuckLakeTableWriter {
         }
         if let Some(pool) = &options.encode_pool {
             self.encode_pool = Some(Arc::clone(pool));
+        }
+        if let Some(memory) = &options.encode_memory {
+            self.encode_memory = Some(Arc::clone(memory));
         }
         if let Some(sort_on_insert) = options.sort_on_insert {
             self.sort_on_insert = sort_on_insert;
@@ -1217,6 +1275,7 @@ impl DuckLakeTableWriter {
         if self.column_options.is_empty() {
             return Ok(DataFileProperties {
                 pool: self.data_file_pool(),
+                encode_memory: self.encode_memory.clone(),
                 ..base.into()
             });
         }
@@ -1273,6 +1332,7 @@ impl DuckLakeTableWriter {
             dictionary_set: Arc::new(dictionary_set),
             bloom_filter_set: Arc::new(bloom_filter_set),
             pool: self.data_file_pool(),
+            encode_memory: self.encode_memory.clone(),
         })
     }
 
@@ -7192,6 +7252,381 @@ mod tests {
             .await
             .expect_err("a write missing a row group must not commit");
         given_back(&pool).await;
+    }
+
+    /// A memory pool that records the most it held at once, for the write's
+    /// own encode budget.
+    #[derive(Debug)]
+    struct PeakPool {
+        inner: datafusion::execution::memory_pool::GreedyMemoryPool,
+        peak: std::sync::atomic::AtomicUsize,
+    }
+
+    impl PeakPool {
+        fn new(limit: usize) -> Arc<Self> {
+            Arc::new(Self {
+                inner: datafusion::execution::memory_pool::GreedyMemoryPool::new(limit),
+                peak: std::sync::atomic::AtomicUsize::new(0),
+            })
+        }
+
+        fn peak(&self) -> usize {
+            self.peak.load(std::sync::atomic::Ordering::Relaxed)
+        }
+
+        fn note(&self) {
+            use datafusion::execution::memory_pool::MemoryPool;
+            self.peak
+                .fetch_max(self.inner.reserved(), std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    impl std::fmt::Display for PeakPool {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "PeakPool")
+        }
+    }
+
+    impl datafusion::execution::memory_pool::MemoryPool for PeakPool {
+        fn name(&self) -> &str {
+            "PeakPool"
+        }
+
+        fn grow(
+            &self,
+            reservation: &datafusion::execution::memory_pool::MemoryReservation,
+            additional: usize,
+        ) {
+            self.inner.grow(reservation, additional);
+            self.note();
+        }
+
+        fn shrink(
+            &self,
+            reservation: &datafusion::execution::memory_pool::MemoryReservation,
+            shrink: usize,
+        ) {
+            self.inner.shrink(reservation, shrink);
+        }
+
+        fn try_grow(
+            &self,
+            reservation: &datafusion::execution::memory_pool::MemoryReservation,
+            additional: usize,
+        ) -> datafusion::error::Result<()> {
+            self.inner.try_grow(reservation, additional)?;
+            self.note();
+            Ok(())
+        }
+
+        fn reserved(&self) -> usize {
+            self.inner.reserved()
+        }
+    }
+
+    /// The bytes of every data file under `dir`, sorted, so two writes of the
+    /// same rows compare whatever their file names.
+    fn data_files_of(dir: &std::path::Path) -> Vec<Vec<u8>> {
+        fn walk(dir: &std::path::Path, out: &mut Vec<Vec<u8>>) {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    walk(&path, out);
+                } else if path.extension().is_some_and(|e| e == "parquet") {
+                    out.push(std::fs::read(&path).unwrap());
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(dir, &mut out);
+        out.sort();
+        out
+    }
+
+    /// A write's own encode budget changes nothing it writes: the same rows
+    /// written with no budget, an ample one, one with room for a single row
+    /// group, and one with room for nothing (every row group then encoded on
+    /// the writing thread) give byte-identical data files. Every budget gets
+    /// its bytes back once the write ends, and one with room counted the row
+    /// groups it held.
+    #[cfg(feature = "write-sqlite")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_encode_memory_budget_changes_no_file_written() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("name", DataType::Utf8, false),
+        ]));
+        let batch = |lo: i64| {
+            RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    Arc::new(arrow::array::Int64Array::from_iter_values(lo..lo + 250)),
+                    Arc::new(arrow::array::StringArray::from_iter_values(
+                        (lo..lo + 250).map(|i| format!("row-{i:06}")),
+                    )),
+                ],
+            )
+            .unwrap()
+        };
+        // Every row group is 100 rows of about 2,000 bytes in memory, charged
+        // twice that. A shared pool with room for many, one with room for
+        // two (so it refuses where the budget accepts), and a write's own
+        // pool; each with no budget, an ample one, one with room for one row
+        // group, and one with room for nothing.
+        let group = 2 * 2_000;
+        let roomy = EncodePool::try_new(2, 1 << 30).unwrap();
+        let tight = EncodePool::try_new(2, 2 * group + 1).unwrap();
+        let pools: Vec<(&str, Option<Arc<EncodePool>>)> = vec![
+            ("a roomy shared pool", Some(Arc::clone(&roomy))),
+            ("a tight shared pool", Some(Arc::clone(&tight))),
+            ("the write's own pool", None),
+        ];
+        let mut written = Vec::new();
+        let mut labels = Vec::new();
+        for (pool_name, pool) in &pools {
+            // Budgets of each pool's own, so each shows what its writes counted.
+            let budgets: Vec<Option<Arc<PeakPool>>> = vec![
+                None,
+                Some(PeakPool::new(1 << 30)),
+                Some(PeakPool::new(group)),
+                Some(PeakPool::new(1)),
+            ];
+            for memory in &budgets {
+                // A catalog of its own each, so the files' field ids agree.
+                let temp = tempfile::TempDir::new().unwrap();
+                let mut options = DuckLakeWriteOptions {
+                    max_row_group_rows: Some(100),
+                    ..Default::default()
+                }
+                .with_data_inlining_row_limit(0);
+                options = match pool {
+                    Some(pool) => options.with_encode_pool(Arc::clone(pool)),
+                    None => DuckLakeWriteOptions {
+                        encode_parallelism: Some(4),
+                        ..options
+                    },
+                };
+                if let Some(memory) = memory {
+                    options.encode_memory = Some(Arc::clone(memory)
+                        as Arc<dyn datafusion::execution::memory_pool::MemoryPool>);
+                }
+                let writer = props_test_writer(&temp).await.with_options(&options);
+                let mut session = writer
+                    .begin_write("main", "t", schema.as_ref(), WriteMode::Append)
+                    .unwrap();
+                for i in 0..20 {
+                    session.write_batch(&batch(i * 250)).unwrap();
+                }
+                assert_eq!(session.finish().await.unwrap().records_written, 20 * 250);
+                written.push(data_files_of(temp.path()));
+                labels.push(format!(
+                    "{pool_name} with {}",
+                    memory.as_ref().map_or("no budget".to_string(), |m| {
+                        use datafusion::execution::memory_pool::MemoryPool;
+                        format!("a budget ({})", m.name())
+                    })
+                ));
+            }
+            for memory in budgets.iter().flatten() {
+                use datafusion::execution::memory_pool::MemoryPool;
+                assert_eq!(memory.reserved(), 0, "{pool_name}: every byte given back");
+                assert!(
+                    memory.peak() > 0,
+                    "{pool_name}: the row groups were counted"
+                );
+            }
+        }
+        assert!(!written[0].is_empty());
+        for (label, files) in labels.iter().zip(&written).skip(1) {
+            assert!(*files == written[0], "{label} changed the files written");
+        }
+        assert!(
+            roomy.encoded_here() > 0,
+            "a budget with no room encodes on the writing thread"
+        );
+        assert!(
+            tight.encoded_here() > 0,
+            "a pool with no room encodes on the writing thread though the budget has it"
+        );
+        assert_eq!(roomy.reserved(), 0);
+        assert_eq!(tight.reserved(), 0);
+    }
+
+    /// A write's own pool asks the write's budget too: with room for no row
+    /// group, it hands out one at a time (appending each before the next),
+    /// rather than as many as its threads take, so the budget holds about one
+    /// row group out and one assembling.
+    #[cfg(feature = "write-sqlite")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_writes_own_pool_asks_its_encode_memory_budget() {
+        use datafusion::execution::memory_pool::MemoryPool;
+        let temp = tempfile::TempDir::new().unwrap();
+        let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Utf8, false)]));
+        // 100-row groups of about 100 KB each, slow enough to encode that
+        // unchecked a 8-thread pool would hold many at once.
+        let batch = |lo: usize| {
+            RecordBatch::try_new(
+                schema.clone(),
+                vec![Arc::new(arrow::array::StringArray::from_iter_values(
+                    (lo..lo + 500).map(|i| format!("{i:0>1000}")),
+                ))],
+            )
+            .unwrap()
+        };
+        let starved = PeakPool::new(1);
+        let options = DuckLakeWriteOptions {
+            max_row_group_rows: Some(100),
+            encode_parallelism: Some(8),
+            encode_memory: Some(Arc::clone(&starved) as Arc<dyn MemoryPool>),
+            ..Default::default()
+        }
+        .with_data_inlining_row_limit(0);
+        let writer = props_test_writer(&temp).await.with_options(&options);
+        let mut session = writer
+            .begin_write("main", "t", schema.as_ref(), WriteMode::Append)
+            .unwrap();
+        for i in 0..20 {
+            session.write_batch(&batch(i * 500)).unwrap();
+        }
+        assert_eq!(session.finish().await.unwrap().records_written, 20 * 500);
+        assert_eq!(starved.reserved(), 0);
+        // One row group out (its charge and its true size) and one being
+        // assembled, of about 100 KB each; and at least one row group's
+        // charge, so a pool that counted nothing would fail too.
+        let group = 100 * 1_000;
+        assert!(
+            starved.peak() >= 2 * group,
+            "held {} bytes: the write's own pool did not count its row groups",
+            starved.peak()
+        );
+        assert!(
+            starved.peak() <= 2 * 2 * group + 2 * group,
+            "held {} bytes: the write's own pool did not ask its budget",
+            starved.peak()
+        );
+    }
+
+    /// The pool takes a row group only when the write's own encode budget
+    /// has room for its charge; one it cannot take is encoded on the writing
+    /// thread. What the budget refuses is admission: bytes already held (the
+    /// row group being assembled, the one encoded on the writing thread, and
+    /// an encoded row group's true size where it exceeds its charge) are
+    /// counted, not refused. So it holds at most its limit plus, per write,
+    /// those of its own row groups. Writes that commit, are dropped
+    /// mid-write, or fail on a row group all give every byte back.
+    #[cfg(feature = "write-sqlite")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_encode_memory_budget_holds_its_limit_and_gives_it_back() {
+        use datafusion::execution::memory_pool::MemoryPool;
+        let temp = tempfile::TempDir::new().unwrap();
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let batch = |lo: i64| {
+            RecordBatch::try_new(
+                schema.clone(),
+                vec![Arc::new(arrow::array::Int64Array::from_iter_values(lo..lo + 250))],
+            )
+            .unwrap()
+        };
+        // 100-row groups of 800 bytes, each charged twice that; room for two.
+        let group = 800;
+        let limit = 2 * 2 * group;
+        let pool = EncodePool::try_new(4, 1 << 30).unwrap();
+        let memory = PeakPool::new(limit);
+        let options = DuckLakeWriteOptions {
+            max_row_group_rows: Some(100),
+            encode_memory: Some(Arc::clone(&memory) as Arc<dyn MemoryPool>),
+            ..Default::default()
+        }
+        .with_data_inlining_row_limit(0)
+        .with_encode_pool(Arc::clone(&pool));
+        let writer = props_test_writer(&temp).await.with_options(&options);
+
+        let mut committed = writer
+            .begin_write("main", "committed", schema.as_ref(), WriteMode::Append)
+            .unwrap();
+        let mut dropped = writer
+            .begin_write("main", "dropped", schema.as_ref(), WriteMode::Append)
+            .unwrap();
+        for i in 0..20 {
+            committed.write_batch(&batch(i * 250)).unwrap();
+            dropped.write_batch(&batch(i * 250)).unwrap();
+        }
+        assert_eq!(committed.finish().await.unwrap().records_written, 20 * 250);
+        drop(dropped);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while memory.reserved() != 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{} bytes were never given back",
+                memory.reserved()
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        // Two writes, each with its assembling and its own encoded row group
+        // over the limit, at up to twice their charge.
+        assert!(
+            memory.peak() <= limit + 2 * 2 * (2 * group),
+            "held {} of a {limit}-byte budget",
+            memory.peak()
+        );
+        assert!(memory.peak() > 0);
+
+        // A budget with room for nothing sends nothing to the pool.
+        let fresh = EncodePool::try_new(4, 1 << 30).unwrap();
+        let starved = PeakPool::new(1);
+        let options = DuckLakeWriteOptions {
+            max_row_group_rows: Some(100),
+            encode_memory: Some(Arc::clone(&starved) as Arc<dyn MemoryPool>),
+            ..Default::default()
+        }
+        .with_data_inlining_row_limit(0)
+        .with_encode_pool(Arc::clone(&fresh));
+        let mut alone = props_test_writer(&temp)
+            .await
+            .with_options(&options)
+            .begin_write("main", "alone", schema.as_ref(), WriteMode::Append)
+            .unwrap();
+        for i in 0..4 {
+            alone.write_batch(&batch(i * 250)).unwrap();
+        }
+        alone.finish().await.unwrap();
+        assert_eq!(
+            fresh.peak_out(),
+            0,
+            "the pool took a row group the budget refused"
+        );
+        assert!(fresh.encoded_here() > 0);
+        assert_eq!(starved.reserved(), 0);
+
+        pool.set_before_encode(Arc::new(|sequence| {
+            if sequence == 3 {
+                panic!("row group {sequence} failed");
+            }
+        }));
+        let mut failed = writer
+            .begin_write("main", "failed", schema.as_ref(), WriteMode::Append)
+            .unwrap();
+        let mut writes = 0;
+        while failed.write_batch(&batch(writes * 250)).is_ok() {
+            writes += 1;
+            assert!(writes < 100, "no write saw the failed row group");
+        }
+        failed
+            .finish()
+            .await
+            .expect_err("a write missing a row group must not commit");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while memory.reserved() != 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{} bytes of the failed write were never given back",
+                memory.reserved()
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
     }
 
     /// A partition file that fails while it is evicted fails the whole

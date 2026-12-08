@@ -10,6 +10,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - Column statistics record `UUID` bounds as canonical DuckDB UUID strings. (#435)
+- `DuckLakeWriteOptions::encode_memory` (and `DuckLakeTableWriter::with_encode_memory`): a write's
+  own DataFusion `MemoryPool` that counts what encoding its row groups holds on an encode pool,
+  shared or the write's own, and that must have room for a row group before the pool takes it.
+  The files written are the same with or without it.
 
 ### Changed
 

@@ -54,6 +54,23 @@
 //! footer, and, in a shared pool, the row group each queue assembles or
 //! encodes itself plus any job pages beyond its charge.
 //!
+//! A write may also bring a budget of its own
+//! ([`crate::DuckLakeWriteOptions::encode_memory`]), counted beside the
+//! pool's: it holds every byte the write's row groups hold while assembled,
+//! encoded (on the pool or on the writing thread) and waiting to be
+//! appended, and an encoded row group's true size where it exceeds its
+//! charge. A row group is handed out only if this budget, too, has room for
+//! its charge; otherwise the queue goes on as when the pool's budget is
+//! spent (a strict pool's queue then appends its earliest row group out or
+//! encodes on the writing thread, a loose pool's appends its earliest out
+//! and, with none out, hands the row group out regardless). It decides only
+//! when and on which thread a row group is encoded: row groups, encodings
+//! and files are the same with or without it. Bytes already held are
+//! counted, never refused, so it can hold more than its limit by the write's
+//! own row groups: one being assembled, one encoded on the writing thread
+//! (a strict pool) or handed out with none out (a loose pool), and the
+//! excess of a row group's true size over its charge.
+//!
 //! # Failure
 //!
 //! A row group that fails to encode or append fails its queue for good: every
@@ -74,6 +91,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use arrow::datatypes::SchemaRef;
 use arrow::record_batch::RecordBatch;
+use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
 use parquet::arrow::ArrowWriter;
 use parquet::arrow::arrow_writer::{ArrowColumnChunk, ArrowColumnWriter, compute_leaves};
 use parquet::file::properties::WriterProperties;
@@ -285,13 +303,15 @@ impl EncodePool {
         }
     }
 
-    fn reserve(&self, bytes: usize) -> Reservation {
-        let mut reservation = Reservation {
+    /// An empty reservation that charges the pool's budget when `pooled`,
+    /// and mirrors its bytes in `memory`, a write's own budget, when set.
+    fn reserve_in(&self, memory: Option<&Arc<dyn MemoryPool>>, pooled: bool) -> Reservation {
+        Reservation {
             budget: Arc::clone(&self.budget),
             bytes: 0,
-        };
-        reservation.resize(bytes);
-        reservation
+            pooled,
+            session: memory.map(|memory| MemoryConsumer::new("ducklake encode").register(memory)),
+        }
     }
 
     /// Call `hook` with each job's sequence number before it encodes, in
@@ -390,7 +410,16 @@ impl Budget {
     /// in what the budget has left and fewer than `max_out` are out; else
     /// take nothing. Each is checked and taken in one atomic step, so
     /// concurrent queues never take past either limit.
-    fn try_admit(self: &Arc<Self>, bytes: usize) -> Option<(Reservation, OutSlot)> {
+    ///
+    /// `held` is what the row group already holds of its write's own budget
+    /// while it was assembled ([`Reservation::session`]): that budget must
+    /// have room for the rest of the charge too, and on admission `held`
+    /// becomes the row group's charge. Left as it was when either refuses.
+    fn try_admit(
+        self: &Arc<Self>,
+        bytes: usize,
+        held: &mut Option<Reservation>,
+    ) -> Option<(Reservation, OutSlot)> {
         let _out = self
             .out
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |out| {
@@ -402,18 +431,34 @@ impl Budget {
         let slot = OutSlot {
             budget: Arc::clone(self),
         };
+        // The write's own budget first: it is the one a caller sized.
+        let mut grew = 0;
+        if let Some(session) = held.as_mut().and_then(|r| r.session.as_mut()) {
+            grew = bytes.saturating_sub(session.size());
+            session.try_grow(grew).ok()?;
+        }
         if !self.try_charge(bytes) {
+            if let Some(session) = held.as_mut().and_then(|r| r.session.as_mut()) {
+                session.shrink(grew);
+            }
             return None;
         }
         #[cfg(test)]
         self.peak_out.fetch_max(_out, Ordering::Relaxed);
-        Some((
-            Reservation {
+        let reservation = match held.take() {
+            Some(mut held) => {
+                held.pooled = true;
+                held.bytes = bytes;
+                held
+            },
+            None => Reservation {
                 budget: Arc::clone(self),
                 bytes,
+                pooled: true,
+                session: None,
             },
-            slot,
-        ))
+        };
+        Some((reservation, slot))
     }
 
     /// Add `bytes` to the charge if the total stays within the budget.
@@ -447,15 +492,34 @@ impl Drop for OutSlot {
     }
 }
 
-/// Bytes charged to a pool's budget, released on drop.
+/// Bytes charged to a pool's budget and mirrored in a write's own, released
+/// on drop.
 #[derive(Debug)]
 struct Reservation {
     budget: Arc<Budget>,
     bytes: usize,
+    /// Whether `bytes` are charged to the pool's budget: every reservation
+    /// of a loosely admitting pool, and a row group a strict one took; not
+    /// the row group a strict pool's queue assembles or encodes itself.
+    pooled: bool,
+    /// The bytes in the write's own budget, when it has one
+    /// ([`crate::DuckLakeWriteOptions::encode_memory`]): what `bytes` are,
+    /// and an encoded row group's true size where the pool's charge keeps
+    /// less ([`Self::settle`]).
+    session: Option<MemoryReservation>,
 }
 
 impl Reservation {
     fn resize(&mut self, bytes: usize) {
+        if let Some(session) = self.session.as_mut() {
+            // What is held already, or is about to be: counted, never
+            // refused ([`MemoryReservation::resize`] grows unchecked).
+            session.resize(bytes);
+        }
+        if !self.pooled {
+            self.bytes = bytes;
+            return;
+        }
         if bytes > self.bytes {
             let _before = self
                 .budget
@@ -478,17 +542,46 @@ impl Reservation {
     /// outgrow its charge keeps the charge it had when the budget has no
     /// room for the rest.
     fn settle(&mut self, bytes: usize) {
+        if let Some(session) = self.session.as_mut() {
+            session.resize(bytes);
+        }
+        if !self.pooled {
+            self.bytes = bytes;
+            return;
+        }
         if !self.budget.checked || bytes <= self.bytes {
-            self.resize(bytes);
+            self.resize_pooled(bytes);
         } else if self.budget.try_charge(bytes - self.bytes) {
             self.bytes = bytes;
         }
     }
 }
 
+impl Reservation {
+    /// Grow what the write's own budget holds to `bytes` if it has room;
+    /// `true` when it did, or there is no such budget.
+    fn try_grow_session(&mut self, bytes: usize) -> bool {
+        match self.session.as_mut() {
+            Some(session) => {
+                let more = bytes.saturating_sub(session.size());
+                session.try_grow(more).is_ok()
+            },
+            None => true,
+        }
+    }
+
+    /// [`Self::resize`] of the pool's charge alone.
+    fn resize_pooled(&mut self, bytes: usize) {
+        let session = self.session.take();
+        self.resize(bytes);
+        self.session = session;
+    }
+}
+
 impl Drop for Reservation {
     fn drop(&mut self) {
-        self.resize(0);
+        // The write's own budget gets its bytes back as `session` drops.
+        self.resize_pooled(0);
     }
 }
 
@@ -600,6 +693,9 @@ pub(crate) type Deliver<'a> = dyn FnMut(EncodedRowGroup) -> Result<()> + 'a;
 /// [`EncodePool`], and hands them back in order. See the module docs.
 pub(crate) struct RowGroupQueue {
     pool: Arc<EncodePool>,
+    /// The write's own budget for what its row groups hold, beside the
+    /// pool's ([`crate::DuckLakeWriteOptions::encode_memory`]).
+    encode_memory: Option<Arc<dyn MemoryPool>>,
     encoding: Arc<GroupEncoding>,
     max_rows: Option<usize>,
     max_bytes: Option<usize>,
@@ -668,6 +764,7 @@ impl RowGroupQueue {
                 schema,
                 base: DataFileProperties {
                     pool: None,
+                    encode_memory: None,
                     ..props.clone()
                 },
                 bounds,
@@ -675,6 +772,7 @@ impl RowGroupQueue {
                 #[cfg(test)]
                 before_encode,
             }),
+            encode_memory: props.encode_memory.clone(),
             pool,
             max_rows: props.props.max_row_group_row_count(),
             max_bytes: props.props.max_row_group_bytes(),
@@ -723,11 +821,14 @@ impl RowGroupQueue {
             assembly.bytes += bytes;
             assembly.batches.push(head);
             let total = assembly.bytes;
-            // A checked pool charges a row group when it is handed out.
-            if !self.pool.budget.checked {
+            // A checked pool charges a row group when it is handed out; the
+            // write's own budget counts it from its first row.
+            if !self.pool.budget.checked || self.encode_memory.is_some() {
+                let pooled = !self.pool.budget.checked;
+                let memory = self.encode_memory.as_ref();
                 assembly
                     .reservation
-                    .get_or_insert_with(|| self.pool.reserve(0))
+                    .get_or_insert_with(|| self.pool.reserve_in(memory, pooled))
                     .resize(total);
             }
             let full = self.max_rows.is_some_and(|max| assembly.rows >= max)
@@ -811,14 +912,25 @@ impl RowGroupQueue {
             return Ok(());
         }
         if self.pool.budget.checked {
-            return self.dispatch_checked(batches, rows, bytes, deliver);
+            return self.dispatch_checked(batches, rows, bytes, reservation, deliver);
         }
-        let mut reservation = reservation.unwrap_or_else(|| self.pool.reserve(0));
-        // The rows, and as much again for the pages they encode to.
-        reservation.resize(bytes.saturating_mul(2));
-        while self.appended < self.dispatched && self.pool.budget.full() {
+        let memory = self.encode_memory.as_ref();
+        let mut reservation = reservation.unwrap_or_else(|| self.pool.reserve_in(memory, true));
+        // The rows, and as much again for the pages they encode to. The
+        // write's own budget is asked first: while it has no room, the queue
+        // appends its earliest row group out, as while the pool's is spent.
+        let charge = bytes.saturating_mul(2);
+        let mut fits = reservation.try_grow_session(charge);
+        reservation.resize_pooled(charge);
+        while self.appended < self.dispatched && (self.pool.budget.full() || !fits) {
             self.deliver_next(deliver)?;
+            if !fits {
+                fits = reservation.try_grow_session(charge);
+            }
         }
+        // With none out it is handed out regardless, as a loose pool does:
+        // its bytes are held already, and are counted.
+        reservation.resize(charge);
         let slot = self.pool.take_slot();
         self.submit(batches, rows, reservation, slot);
         Ok(())
@@ -838,11 +950,12 @@ impl RowGroupQueue {
         batches: Vec<RecordBatch>,
         rows: usize,
         bytes: usize,
+        mut held: Option<Reservation>,
         deliver: &mut Deliver<'_>,
     ) -> Result<()> {
         let charge = bytes.saturating_mul(2);
         loop {
-            if let Some((reservation, slot)) = self.pool.budget.try_admit(charge) {
+            if let Some((reservation, slot)) = self.pool.budget.try_admit(charge, &mut held) {
                 self.submit(batches, rows, reservation, slot);
                 return Ok(());
             }
@@ -856,18 +969,23 @@ impl RowGroupQueue {
             .budget
             .encoded_here
             .fetch_add(1, Ordering::Relaxed);
+        // Encoded here: what it holds, rows and pages, counted in the
+        // write's own budget, never refused, as the pool's encoding would be.
+        let mut reservation = held.unwrap_or_else(|| self.pool.reserve_in(None, false));
+        reservation.resize(charge);
         let sequence = self.dispatched;
         self.dispatched += 1;
         let encoded = encode_job(&self.encoding, sequence, &batches);
         drop(batches);
         // Nothing of the queue's is out, so this row group is next in order.
         self.appended += 1;
-        let (chunks, leaf_stats, _) = encoded?;
+        let (chunks, leaf_stats, encoded_bytes) = encoded?;
+        reservation.settle(encoded_bytes);
         deliver(EncodedRowGroup {
             chunks,
             rows,
             leaf_stats,
-            _reservation: self.pool.reserve(0),
+            _reservation: reservation,
             _slot: None,
         })
     }
@@ -1241,6 +1359,7 @@ mod tests {
             dictionary_set: Arc::default(),
             bloom_filter_set: Arc::default(),
             pool: Some(pool),
+            encode_memory: None,
         }
     }
 
@@ -1786,6 +1905,7 @@ mod tests {
             dictionary_set: Arc::default(),
             bloom_filter_set: Arc::default(),
             pool: EncodePool::new(2, None),
+            encode_memory: None,
         };
         assert!(!supports(&props.props));
         assert!(
