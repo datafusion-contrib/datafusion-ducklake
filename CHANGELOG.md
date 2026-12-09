@@ -21,6 +21,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   to 64 ranges around the keys' clusters, as well as by their overall bounds, so keys in a few
   far-apart clusters read only the files and row groups holding them.
 
+### Fixed
+
+- Concurrent MySQL inlined writes no longer reuse row IDs or miss intervening catalog changes.
+
 ## [0.10.0] - 2026-12-03
 
 ### Added
