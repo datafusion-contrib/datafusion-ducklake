@@ -4303,3 +4303,53 @@ async fn nested_mutations_preserve_subquery_scopes() {
         }
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nested_invalid_default_does_not_publish_update() {
+    use crate::inlining_abstraction_tests::{create_with, lines, sqlite};
+
+    let lake = sqlite()(Some(0)).await;
+    create_with(
+        &lake,
+        "t",
+        &[
+            ("id", DataType::Int32),
+            (
+                "s",
+                DataType::Struct(vec![Field::new("a", DataType::Int32, true)].into()),
+            ),
+        ],
+    )
+    .unwrap();
+    lake.sql("INSERT INTO lake.main.t VALUES (1, named_struct('a', 10))")
+        .await
+        .unwrap();
+    add_defaulted_struct_fields(&lake, &[("s", "b", "invalid-integer")]).await;
+    let ctx = SessionContext::new();
+    DuckLakeCatalog::register(&ctx, "lake", lake.catalog());
+    let snapshot = lake.head();
+    let error = async {
+        ctx.sql("UPDATE lake.main.t SET id = id + 10")
+            .await?
+            .collect()
+            .await
+    }
+    .await
+    .expect_err("an invalid nested default must reject the UPDATE")
+    .to_string();
+    assert!(
+        error.contains("Cannot decode initial_default 'invalid-integer'")
+            && error.contains("as Int32"),
+        "{error}"
+    );
+    assert_eq!(lake.head(), snapshot, "a failed decode must not publish");
+    // Project only the ID so readback does not need the malformed default.
+    let rows = ctx
+        .sql("SELECT id FROM lake.main.t")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    assert_eq!(lines(&rows, false), vec!["1"]);
+}
