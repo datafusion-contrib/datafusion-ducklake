@@ -203,11 +203,14 @@ impl DuckLakeCatalog {
     /// A catalog from [`DuckLakeCatalog::new`] or [`DuckLakeCatalog::with_writer`] reads the
     /// latest snapshot at each lookup, so this also calls [`register_snapshot_consistency`]
     /// to keep a statement over several tables on one snapshot. A catalog bound to a snapshot
-    /// is registered as it is.
+    /// is registered as it is. With write support, this also resolves extracted leaf
+    /// expressions before SQL DELETE and UPDATE reach the table provider.
     pub fn register(ctx: &SessionContext, name: &str, catalog: DuckLakeCatalog) {
         if catalog.view_guards.is_some() {
             register_snapshot_consistency(ctx);
         }
+        #[cfg(feature = "write")]
+        crate::dml_projection::register(ctx);
         ctx.register_catalog(name, Arc::new(catalog));
     }
 
