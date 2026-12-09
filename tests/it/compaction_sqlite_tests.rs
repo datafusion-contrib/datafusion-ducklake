@@ -4285,7 +4285,7 @@ async fn nested_mutations_preserve_subquery_scopes() {
             assert_eq!(lines(&rows, false), vec!["1,11", "2,22", "3,33"]);
             // A failed plan must not affect a subsequent mutation on the session.
             let result = ctx
-                .sql("UPDATE lake.main.t SET id = s['a'] WHERE id = 1")
+                .sql("UPDATE lake.main.t SET id = id + 10 WHERE id = 1")
                 .await
                 .unwrap()
                 .collect()
