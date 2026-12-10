@@ -94,6 +94,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A keyed mutation also charges to the session's memory pool what it holds while it matches the
+  table: each scan batch it reads, while it is matched; each batch's matching positions (and an
+  update's new versions) until they are logged (and written); an update's existing deletions and
+  later rows of each file it reads; and a delete by rowid's reads. A file's matching positions now
+  go to the position log a batch at a time rather than gathered whole first. A reservation the
+  pool refuses fails the mutation with `ResourcesExhausted` before anything is committed.
 - A catalog call of a SQLite, PostgreSQL or MySQL provider or writer no longer hangs when it is
   made from a task that has spent its Tokio cooperative budget, or when its future yields
   (`tokio::task::yield_now`, as a connection pool does when it retries an acquire). Such a call
