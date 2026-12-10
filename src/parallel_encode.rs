@@ -75,10 +75,10 @@
 //! that row group encoded on the writing thread (a strict pool) or handed
 //! out (a loose pool), charged twice its rows, and the excess of an encoded
 //! row group's true size over its charge; about three row groups' in-memory
-//! size a queue. The queues of one write (its files, lanes and open
-//! partitions) each append only their own row groups, so another queue's
-//! row groups out can leave a queue none to append while the budget is
-//! spent.
+//! size a queue. The queues of one write that write at once (its lanes, its
+//! open partitions) each append only their own row groups, so each writes
+//! from a share of the budget ([`BudgetShare`]): one queue never spends
+//! another's room.
 //!
 //! # Failure
 //!
@@ -364,10 +364,105 @@ impl EncodePool {
         self.budget.peak_out.load(Ordering::Relaxed)
     }
 
+    /// How many times a queue began waiting for one of its row groups.
+    #[cfg(test)]
+    pub(crate) fn waits(&self) -> usize {
+        self.budget.waits.load(Ordering::Relaxed)
+    }
+
     /// Row groups a shared pool could not take, encoded by their writers.
     #[cfg(test)]
     pub(crate) fn encoded_here(&self) -> usize {
         self.budget.encoded_here.load(Ordering::Relaxed)
+    }
+}
+
+/// A share of a write's own encode budget
+/// ([`crate::DuckLakeWriteOptions::encode_memory`]) for one of its queues
+/// that write at once (a lane, an open partition): it holds at most
+/// `limit` bytes of the budget, as the budget's own limit holds the whole,
+/// and takes every byte it holds from the budget too. So one queue cannot
+/// spend another's room, and a queue past its share drains its own row
+/// groups first.
+#[derive(Debug)]
+pub(crate) struct BudgetShare {
+    limit: usize,
+    reserved: AtomicUsize,
+    /// What the share holds, in the budget.
+    parent: MemoryReservation,
+}
+
+impl BudgetShare {
+    /// One of `shares` equal shares of `budget`: `budget` itself when there
+    /// is only one.
+    pub(crate) fn of(budget: &Arc<dyn MemoryPool>, shares: usize) -> Arc<dyn MemoryPool> {
+        if shares <= 1 {
+            return Arc::clone(budget);
+        }
+        let limit = match budget.memory_limit() {
+            datafusion::execution::memory_pool::MemoryLimit::Finite(limit) => limit / shares,
+            _ => usize::MAX,
+        };
+        Arc::new(Self {
+            limit,
+            reserved: AtomicUsize::new(0),
+            parent: MemoryConsumer::new("ducklake encode share").register(budget),
+        })
+    }
+}
+
+impl std::fmt::Display for BudgetShare {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "ducklake encode share({} bytes)", self.limit)
+    }
+}
+
+impl MemoryPool for BudgetShare {
+    fn name(&self) -> &str {
+        "ducklake encode share"
+    }
+
+    fn grow(&self, _reservation: &MemoryReservation, additional: usize) {
+        self.reserved.fetch_add(additional, Ordering::SeqCst);
+        self.parent.grow(additional);
+    }
+
+    fn shrink(&self, _reservation: &MemoryReservation, shrink: usize) {
+        self.reserved.fetch_sub(shrink, Ordering::SeqCst);
+        self.parent.shrink(shrink);
+    }
+
+    fn try_grow(
+        &self,
+        _reservation: &MemoryReservation,
+        additional: usize,
+    ) -> datafusion::error::Result<()> {
+        let limit = self.limit;
+        self.reserved
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |reserved| {
+                reserved
+                    .checked_add(additional)
+                    .filter(|reserved| *reserved <= limit)
+            })
+            .map_err(|reserved| {
+                datafusion::error::DataFusionError::ResourcesExhausted(format!(
+                    "{additional} bytes asked of an encode budget share of {limit} with \
+                     {reserved} held"
+                ))
+            })?;
+        if let Err(error) = self.parent.try_grow(additional) {
+            self.reserved.fetch_sub(additional, Ordering::SeqCst);
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    fn reserved(&self) -> usize {
+        self.reserved.load(Ordering::SeqCst)
+    }
+
+    fn memory_limit(&self) -> datafusion::execution::memory_pool::MemoryLimit {
+        datafusion::execution::memory_pool::MemoryLimit::Finite(self.limit)
     }
 }
 
