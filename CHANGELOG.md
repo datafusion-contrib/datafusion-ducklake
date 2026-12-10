@@ -95,12 +95,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - A catalog call of a SQLite, PostgreSQL or MySQL provider or writer no longer hangs when it is
-  made from a task that has spent its Tokio cooperative budget. Such a call polls the catalog's
-  future on the calling thread, and the pool's semaphore and a consistent read's lock charged that
-  task's budget: with the budget spent they deferred their wake to the caller's scheduler, which
-  the call was blocking, so under a `current_thread` runtime the call never returned. The future
-  is now polled outside the budget, as `block_in_place` does. The crate now needs Tokio 1.44 or
-  later.
+  made from a task that has spent its Tokio cooperative budget, or when its future yields
+  (`tokio::task::yield_now`, as a connection pool does when it retries an acquire). Such a call
+  polled the catalog's future on the calling thread, where any Tokio resource the future polled
+  (the pool's semaphore, a consistent read's lock, a timer) charged that task's budget: with the
+  budget spent, or on a yield, the wake was deferred to the caller's scheduler, which the call was
+  blocking, so under a `current_thread` runtime the call never returned. The future is now polled
+  outside the budget, as `block_in_place` does, and a call from a `current_thread` runtime polls
+  it on a thread of its own, which has no scheduler to defer a wake to. The crate now needs Tokio
+  1.44 or later.
 - The read-ahead of a merge (`MergeOptions::read_ahead_partitions`) and of a delete rewrite is
   bounded by a `FairSpillPool`: every batch read ahead is charged to one reservation, so the pool
   judges the read-ahead by all it holds rather than by one batch, and refuses it, falling back to

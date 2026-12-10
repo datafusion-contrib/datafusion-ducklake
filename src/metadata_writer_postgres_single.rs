@@ -658,7 +658,10 @@ impl PostgresSingleCatalogMetadataWriter {
 
     /// Drive `future`, a catalog call of this writer, with its
     /// `data_inlining_row_limit` in effect for the call.
-    fn block_on<F: std::future::Future>(&self, future: F) -> F::Output {
+    fn block_on<F: std::future::Future + Send>(&self, future: F) -> F::Output
+    where
+        F::Output: Send,
+    {
         crate::metadata_writer::with_writer_inlining_limit(self.data_inlining_row_limit, || {
             crate::metadata_provider::block_on(future)
         })

@@ -4201,11 +4201,14 @@ impl Drop for CatalogCall {
 /// Awaits a catalog future from a synchronous [`MetadataProvider`] method.
 ///
 /// Works the same under a `current_thread` runtime, a `multi_thread` one, and
-/// on a thread with no runtime at all: the future is driven here, against the
-/// driver [`catalog_runtime`] owns.
+/// on a thread with no runtime at all: the future is driven against the
+/// driver [`catalog_runtime`] owns, on this thread, or under a
+/// `current_thread` runtime on a thread of its own for the call (which costs
+/// a thread's start per call), where no scheduler can defer its wakes.
 pub(crate) fn block_on<F, T>(f: F) -> T
 where
-    F: std::future::Future<Output = T>,
+    F: std::future::Future<Output = T> + Send,
+    T: Send,
 {
     // A provider method reached from inside another one has nothing left to
     // hand off — the outer call already left the caller's runtime — and
@@ -4243,10 +4246,24 @@ where
         park_until_ready(f)
     };
     if hand_off_worker {
-        tokio::task::block_in_place(drive)
-    } else {
-        drive()
+        return tokio::task::block_in_place(drive);
     }
+    // Under a `current_thread` runtime the future cannot be polled on this
+    // thread: a wake a Tokio resource defers (`yield_now`, or any resource
+    // once a task's coop budget is spent) goes to the scheduler of the thread
+    // polling it, which is the one this call blocks. A thread of its own has
+    // no scheduler, so a deferred wake there is delivered at once.
+    if tokio::runtime::Handle::try_current().is_ok() {
+        return std::thread::scope(|scope| {
+            std::thread::Builder::new()
+                .name("ducklake-catalog-call".to_string())
+                .spawn_scoped(scope, drive)
+                .expect("failed to start a thread for a catalog call")
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+        });
+    }
+    drive()
 }
 
 #[cfg(any(feature = "metadata-postgres", feature = "metadata-mysql", feature = "metadata-sqlite"))]
@@ -4538,6 +4555,38 @@ mod tests {
                 .recv_timeout(std::time::Duration::from_secs(60))
                 .expect("the call never returned: its wake went to the task it blocked");
             assert_eq!(value, 42);
+        }
+
+        /// A call from a `current_thread` task whose future yields.
+        ///
+        /// `tokio::task::yield_now` defers its wake to the scheduler of the
+        /// thread polling it, whatever the task's budget; a connection pool
+        /// yields so when it retries an acquire. A catalog future polled on
+        /// the caller's thread handed that wake to the scheduler the call had
+        /// blocked, so the call never returned.
+        #[test]
+        fn a_call_whose_future_yields_completes_on_a_current_thread_caller() {
+            let (finished_tx, finished_rx) = std::sync::mpsc::sync_channel(1);
+            std::thread::Builder::new()
+                .name("yielding-call".to_string())
+                .spawn(move || {
+                    let runtime = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .unwrap();
+                    let value = runtime.block_on(async {
+                        block_on(async {
+                            tokio::task::yield_now().await;
+                            7
+                        })
+                    });
+                    let _ = finished_tx.send(value);
+                })
+                .unwrap();
+            let value = finished_rx
+                .recv_timeout(std::time::Duration::from_secs(60))
+                .expect("the call never returned: its yield woke the task it blocked");
+            assert_eq!(value, 7);
         }
 
         /// A wake for an outer call that lands while a nested one is parked.
