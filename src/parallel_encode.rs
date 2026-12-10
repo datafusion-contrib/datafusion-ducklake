@@ -2462,4 +2462,42 @@ mod tests {
         assert_eq!(ids_file(&input, &budgeted), ids_file(&input, &unbudgeted));
         assert_eq!(memory.reserved(), 0);
     }
+
+    /// A split's members share its budget over the members open when each
+    /// asks: one member alone may take the whole budget; once a second
+    /// opens, each may hold half (the first, holding more, is refused until
+    /// it gives some back), and every byte is taken from the budget too;
+    /// once the second closes, the first may take the whole again. Guards
+    /// against a share fixed however few members are open, and against a
+    /// share that does not shrink as members open.
+    #[test]
+    fn a_split_shares_its_budget_over_the_members_open() {
+        use datafusion::execution::memory_pool::GreedyMemoryPool;
+        let budget: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1_000));
+        let split = BudgetSplit::new(Arc::clone(&budget));
+        let first = split.member();
+        let a = MemoryConsumer::new("a").register(&first);
+        a.try_grow(900).unwrap();
+        assert_eq!(budget.reserved(), 900, "every byte taken from the budget");
+        a.shrink(300);
+        let second = split.member();
+        let b = MemoryConsumer::new("b").register(&second);
+        assert!(a.try_grow(1).is_err(), "the first holds more than its half");
+        b.try_grow(400).unwrap();
+        assert!(b.try_grow(101).is_err(), "the second is held to its half");
+        a.shrink(200);
+        a.try_grow(100).unwrap();
+        assert!(a.try_grow(1).is_err(), "the first is held to its half");
+        assert_eq!(budget.reserved(), 900);
+        drop(b);
+        drop(second);
+        a.try_grow(500).unwrap();
+        assert!(
+            a.try_grow(1).is_err(),
+            "alone again, it may hold the whole budget"
+        );
+        drop(a);
+        drop(first);
+        assert_eq!(budget.reserved(), 0);
+    }
 }
