@@ -949,7 +949,10 @@ impl MySqlMetadataWriter {
 
     /// Drive `future`, a catalog call of this writer, with its
     /// `data_inlining_row_limit` in effect for the call.
-    fn block_on<T, F: std::future::Future<Output = Result<T>>>(&self, future: F) -> Result<T> {
+    fn block_on<T: Send, F: std::future::Future<Output = Result<T>> + Send>(
+        &self,
+        future: F,
+    ) -> Result<T> {
         crate::metadata_writer::with_writer_inlining_limit(self.data_inlining_row_limit, || {
             crate::metadata_provider::block_on(future)
         })
@@ -4665,7 +4668,14 @@ impl MetadataWriter for MySqlMetadataWriter {
         identity: &str,
         operation: Box<dyn FnOnce() -> Result<()> + '_>,
     ) -> Result<()> {
-        self.block_on(async {
+        // The operation runs between the two catalog calls, not inside one:
+        // it is not `Send`, and a catalog call's future may be polled on
+        // another thread.
+        // Held between the calls in a guard that drops it inside the catalog
+        // runtime, as a pooled connection's drop needs one: the caller's
+        // thread may have none, here or while unwinding a panic of the
+        // operation.
+        let connection = crate::metadata_provider::OnCatalogRuntime::new(self.block_on(async {
             let mut connection = self.pool.acquire().await?;
             // Named locks outlive transactions; close also releases the lock after a panic or failed unlock.
             connection.close_on_drop();
@@ -4679,22 +4689,30 @@ impl MetadataWriter for MySqlMetadataWriter {
                     "commit coordination lock was not acquired".to_string(),
                 ));
             }
-            let result = operation();
+            Ok(connection)
+        })?);
+        let result = operation();
+        let mut connection = connection.take();
+        let unlock = self.block_on(async move {
             let unlock = sqlx::query_scalar::<_, Option<i64>>(
                 "SELECT RELEASE_LOCK(SHA2(CONCAT(DATABASE(), ':', ?), 256))",
             )
             .bind(identity)
             .fetch_one(&mut *connection)
             .await;
-            match (result, unlock) {
-                (Err(e), _) => Err(e),
-                (Ok(()), Ok(Some(1))) => Ok(()),
-                (Ok(()), Ok(_)) => Err(crate::DuckLakeError::Internal(
-                    "commit coordination lock was not released".to_string(),
-                )),
-                (Ok(()), Err(e)) => Err(e.into()),
-            }
-        })
+            // Dropped here, inside the catalog call: it closes, which also
+            // releases the lock if the release above failed.
+            drop(connection);
+            Ok(unlock)
+        })?;
+        match (result, unlock) {
+            (Err(e), _) => Err(e),
+            (Ok(()), Ok(Some(1))) => Ok(()),
+            (Ok(()), Ok(_)) => Err(crate::DuckLakeError::Internal(
+                "commit coordination lock was not released".to_string(),
+            )),
+            (Ok(()), Err(e)) => Err(e.into()),
+        }
     }
 
     fn set_inlined_index_columns(&self, table_id: i64, columns: &[String]) -> Result<()> {

@@ -3221,6 +3221,72 @@ impl DuckLakeTable {
         Ok(positions)
     }
 
+    /// [`Self::resolve_positions`] as a stream: the positions of `data_file`
+    /// whose rows match `predicate`, a scan batch's at a time, each scan
+    /// batch's bytes taken from `reservation` while it is matched (a charge
+    /// it refuses fails the stream). The positions are distinct, in no order.
+    #[cfg(feature = "write")]
+    pub(crate) async fn positions_matching(
+        &self,
+        state: &dyn Session,
+        data_file: &DuckLakeFileData,
+        predicate: Arc<dyn datafusion::physical_expr::PhysicalExpr>,
+        reservation: datafusion::execution::memory_pool::MemoryReservation,
+    ) -> DataFusionResult<futures::stream::BoxStream<'static, DataFusionResult<Int64Array>>> {
+        let PositionalMatch {
+            batches,
+            evaluated,
+            data_columns,
+            pos_idx,
+            ..
+        } = self
+            .positional_match(state, data_file, &predicate, false)
+            .await?;
+        let matched = futures::StreamExt::filter_map(batches, move |batch| {
+            let matched = (|| {
+                let batch = batch?;
+                let bytes = batch.get_array_memory_size();
+                reservation.try_grow(bytes)?;
+                let found = (|| {
+                    let mask = evaluated
+                        .evaluate(&batch.project(&data_columns)?)?
+                        .into_array(batch.num_rows())?;
+                    let mask = mask
+                        .as_any()
+                        .downcast_ref::<BooleanArray>()
+                        .ok_or_else(|| {
+                            DataFusionError::Execution(
+                                "keyed match: predicate did not evaluate to a boolean".to_string(),
+                            )
+                        })?;
+                    // A NULL predicate result is a non-match (SQL semantics).
+                    let mask = match mask.null_count() {
+                        0 => mask.clone(),
+                        _ => arrow::compute::prep_null_mask_filter(mask),
+                    };
+                    if mask.true_count() == 0 {
+                        return Ok(None);
+                    }
+                    let positions = arrow::compute::filter(batch.column(pos_idx), &mask)?;
+                    let positions = positions
+                        .as_any()
+                        .downcast_ref::<Int64Array>()
+                        .cloned()
+                        .ok_or_else(|| {
+                            DataFusionError::Internal(
+                                "physical-position column is not Int64".to_string(),
+                            )
+                        })?;
+                    Ok(Some(positions))
+                })();
+                reservation.shrink(bytes);
+                found
+            })();
+            futures::future::ready(matched.transpose())
+        });
+        Ok(Box::pin(matched))
+    }
+
     /// The positional scan [`Self::resolve_positions`] matches `predicate`
     /// over: `data_file`'s rows, delete files not applied, as the data columns
     /// the predicate needs, the embedded rowid when `with_row_ids` and the
@@ -3333,6 +3399,7 @@ impl DuckLakeTable {
         state: &dyn Session,
         table_file: &DuckLakeTableFile,
         predicate: &Arc<dyn datafusion::physical_expr::PhysicalExpr>,
+        reservation: datafusion::execution::memory_pool::MemoryReservation,
     ) -> DataFusionResult<futures::stream::BoxStream<'static, DataFusionResult<MatchedFileRows>>>
     {
         let PositionalMatch {
@@ -3364,6 +3431,10 @@ impl DuckLakeTable {
         let matched = futures::StreamExt::filter_map(batches, move |batch| {
             let matched = (|| {
                 let batch = batch?;
+                // The scan batch is charged while it is matched.
+                let bytes = batch.get_array_memory_size();
+                reservation.try_grow(bytes)?;
+                let _charged = scopeguard_shrink(&reservation, bytes);
                 let data = batch.project(&data_columns)?;
                 let mask = evaluated.evaluate(&data)?.into_array(batch.num_rows())?;
                 let mask = mask
@@ -6768,6 +6839,32 @@ pub(crate) fn rewrite_scanned_batch(
 /// A positional scan of one data file for a predicate
 /// ([`DuckLakeTable::positional_match`]).
 #[cfg_attr(not(feature = "write"), allow(dead_code))]
+/// Gives `bytes` back to `reservation` when dropped.
+#[cfg(feature = "write")]
+struct Shrink<'a> {
+    reservation: &'a datafusion::execution::memory_pool::MemoryReservation,
+    bytes: usize,
+}
+
+#[cfg(feature = "write")]
+impl Drop for Shrink<'_> {
+    fn drop(&mut self) {
+        self.reservation.shrink(self.bytes);
+    }
+}
+
+/// A guard giving `bytes` back to `reservation` when dropped.
+#[cfg(feature = "write")]
+fn scopeguard_shrink(
+    reservation: &datafusion::execution::memory_pool::MemoryReservation,
+    bytes: usize,
+) -> Shrink<'_> {
+    Shrink {
+        reservation,
+        bytes,
+    }
+}
+
 struct PositionalMatch {
     /// The scan's batches: the data columns, the embedded rowid when read,
     /// then the physical position.

@@ -4108,6 +4108,15 @@ pub(crate) fn catalog_runtime() -> &'static tokio::runtime::Runtime {
 /// would otherwise spend the permit deposited for the call around it, leaving
 /// that one parked with nothing left to wake it. This is the shape — and the
 /// reason — `futures::executor::block_on` uses.
+///
+/// The future is polled outside Tokio's cooperative budget. A thread that
+/// calls in from a task is still that task's thread, so the resources the
+/// future polls (the pool's semaphore, a read's lock, a timer) would charge
+/// the caller's budget. A spent budget makes such a resource answer `Pending`
+/// and hand its wake to the caller's scheduler, to deliver when the task
+/// yields, which it cannot do while this parks; under a `current_thread`
+/// runtime nothing else would deliver it. `block_in_place` lifts the budget
+/// for the same reason.
 fn park_until_ready<F: std::future::Future>(future: F) -> F::Output {
     use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -4131,7 +4140,7 @@ fn park_until_ready<F: std::future::Future>(future: F) -> F::Output {
         }
     }
 
-    let mut future = std::pin::pin!(future);
+    let mut future = std::pin::pin!(tokio::task::coop::unconstrained(future));
     let unpark = Arc::new(Unpark {
         thread: std::thread::current(),
         woken: AtomicBool::new(false),
@@ -4192,11 +4201,14 @@ impl Drop for CatalogCall {
 /// Awaits a catalog future from a synchronous [`MetadataProvider`] method.
 ///
 /// Works the same under a `current_thread` runtime, a `multi_thread` one, and
-/// on a thread with no runtime at all: the future is driven here, against the
-/// driver [`catalog_runtime`] owns.
+/// on a thread with no runtime at all: the future is driven against the
+/// driver [`catalog_runtime`] owns, on this thread, or under a
+/// `current_thread` runtime on a thread of its own for the call (which costs
+/// a thread's start per call), where no scheduler can defer its wakes.
 pub(crate) fn block_on<F, T>(f: F) -> T
 where
-    F: std::future::Future<Output = T>,
+    F: std::future::Future<Output = T> + Send,
+    T: Send,
 {
     // A provider method reached from inside another one has nothing left to
     // hand off — the outer call already left the caller's runtime — and
@@ -4234,9 +4246,53 @@ where
         park_until_ready(f)
     };
     if hand_off_worker {
-        tokio::task::block_in_place(drive)
-    } else {
-        drive()
+        return tokio::task::block_in_place(drive);
+    }
+    // Under a `current_thread` runtime the future cannot be polled on this
+    // thread: a wake a Tokio resource defers (`yield_now`, or any resource
+    // once a task's coop budget is spent) goes to the scheduler of the thread
+    // polling it, which is the one this call blocks. A thread of its own has
+    // no scheduler, so a deferred wake there is delivered at once.
+    if tokio::runtime::Handle::try_current().is_ok() {
+        return std::thread::scope(|scope| {
+            std::thread::Builder::new()
+                .name("ducklake-catalog-call".to_string())
+                .spawn_scoped(scope, drive)
+                .expect("failed to start a thread for a catalog call")
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+        });
+    }
+    drive()
+}
+
+#[cfg(any(feature = "metadata-postgres", feature = "metadata-mysql"))]
+/// A value whose drop needs a Tokio runtime (a pooled connection, whose drop
+/// spawns its return to the pool, or a transaction), held between catalog
+/// calls on the caller's thread, which may have no runtime. However it is
+/// dropped (at the end of a call, or while unwinding a panic) it is dropped
+/// inside the catalog runtime's context.
+pub(crate) struct OnCatalogRuntime<T>(Option<T>);
+
+#[cfg(any(feature = "metadata-postgres", feature = "metadata-mysql"))]
+impl<T> OnCatalogRuntime<T> {
+    pub(crate) fn new(value: T) -> Self {
+        Self(Some(value))
+    }
+
+    /// The value, to move into a catalog call.
+    pub(crate) fn take(mut self) -> T {
+        self.0.take().expect("taken only once")
+    }
+}
+
+#[cfg(any(feature = "metadata-postgres", feature = "metadata-mysql"))]
+impl<T> Drop for OnCatalogRuntime<T> {
+    fn drop(&mut self) {
+        if let Some(value) = self.0.take() {
+            let _catalog = catalog_runtime().enter();
+            drop(value);
+        }
     }
 }
 
@@ -4483,6 +4539,84 @@ mod tests {
                 .build()
                 .unwrap();
             assert_eq!(runtime.block_on(async { nested() }), 42);
+        }
+
+        /// A call made by a task that has spent its cooperative budget.
+        ///
+        /// Tokio charges every resource a task polls (a lock, a semaphore such
+        /// as a connection pool's, a channel, a timer) to the budget of the
+        /// task polling it. Once that budget is spent, the resource answers
+        /// `Pending` and hands its wake to the scheduler running the task, to
+        /// deliver when the task yields back to it. A catalog future is polled
+        /// inside the caller's task, so with the budget spent the first
+        /// resource it polled never woke it: the caller's thread parked here,
+        /// and the scheduler holding the wake was the one it had blocked.
+        ///
+        /// The task spends its budget on a channel that always has a message,
+        /// then makes a call that takes a lock nobody holds. The call is made
+        /// on a thread of its own and waited for from here, so that a call
+        /// that never returns fails the test instead of hanging it.
+        #[test]
+        fn a_call_from_a_task_out_of_budget_completes() {
+            let (finished_tx, finished_rx) = std::sync::mpsc::sync_channel(1);
+            std::thread::Builder::new()
+                .name("spent-budget".to_string())
+                .spawn(move || {
+                    let runtime = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .unwrap();
+                    let value = runtime.block_on(async {
+                        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+                        while tokio::task::coop::has_budget_remaining() {
+                            sender.send(()).unwrap();
+                            receiver.recv().await;
+                        }
+                        let lock = tokio::sync::Mutex::new(41);
+                        block_on(async { *lock.lock().await + 1 })
+                    });
+                    let _ = finished_tx.send(value);
+                })
+                .unwrap();
+
+            // The deadline is enforced from this thread, because the shape
+            // under test is a call that never returns.
+            let value = finished_rx
+                .recv_timeout(std::time::Duration::from_secs(60))
+                .expect("the call never returned: its wake went to the task it blocked");
+            assert_eq!(value, 42);
+        }
+
+        /// A call from a `current_thread` task whose future yields.
+        ///
+        /// `tokio::task::yield_now` defers its wake to the scheduler of the
+        /// thread polling it, whatever the task's budget; a connection pool
+        /// yields so when it retries an acquire. A catalog future polled on
+        /// the caller's thread handed that wake to the scheduler the call had
+        /// blocked, so the call never returned.
+        #[test]
+        fn a_call_whose_future_yields_completes_on_a_current_thread_caller() {
+            let (finished_tx, finished_rx) = std::sync::mpsc::sync_channel(1);
+            std::thread::Builder::new()
+                .name("yielding-call".to_string())
+                .spawn(move || {
+                    let runtime = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .unwrap();
+                    let value = runtime.block_on(async {
+                        block_on(async {
+                            tokio::task::yield_now().await;
+                            7
+                        })
+                    });
+                    let _ = finished_tx.send(value);
+                })
+                .unwrap();
+            let value = finished_rx
+                .recv_timeout(std::time::Duration::from_secs(60))
+                .expect("the call never returned: its yield woke the task it blocked");
+            assert_eq!(value, 7);
         }
 
         /// A wake for an outer call that lands while a nested one is parked.

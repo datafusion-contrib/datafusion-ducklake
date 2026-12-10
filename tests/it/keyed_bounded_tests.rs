@@ -4110,7 +4110,7 @@ async fn a_session_pool_too_small_refuses_and_commits_nothing() {
     for stage in [
         "sort its staged rows",
         "hold a chunk of its staged keys",
-        "hold its buffer of matched positions",
+        "hold a data file's rows as it matches them",
         "hold the runs of matched positions it reads back",
         "hold a data file's deletions as it records them",
     ] {
@@ -4330,4 +4330,80 @@ async fn a_file_refused_alone_fails_the_mutation() {
             .any(|swept| swept.outcome.is_ok() && swept.first_refused),
         "a lone file's refused recording was retried: {swept:#?}"
     );
+}
+
+/// A keyed delete and update on a key of 1 KB strings, files read 8,192 rows
+/// a batch (about 8 MB of keys a batch), under buffers of a few kilobytes:
+/// the session's pool sees the scan batches the match reads, far past the
+/// configured buffers, and is empty once the mutation returns. With a pool
+/// too small for one batch, the mutation is refused with the pool's
+/// resources-exhausted error naming the match, committing nothing. Guards
+/// against the table-side reads of a keyed match going uncharged.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_reads_a_keyed_match_makes_are_charged() {
+    let rows = |ids: std::ops::Range<i64>, prefix: &str| {
+        RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Utf8, true),
+                Field::new("v", DataType::Utf8, true),
+            ])),
+            vec![
+                Arc::new(StringArray::from_iter_values(
+                    ids.clone().map(|id| format!("{id:0>1024}")),
+                )) as ArrayRef,
+                Arc::new(StringArray::from_iter_values(
+                    ids.map(|id| format!("{prefix}{id}")),
+                )),
+            ],
+        )
+        .unwrap()
+    };
+    let seed = || async {
+        let lake = sqlite()(Some(3)).await;
+        create_with(&lake, "t", &[("id", DataType::Utf8), ("v", DataType::Utf8)]).unwrap();
+        lake.append_parquet("t", &rows(0..20_000, "a")).await;
+        lake
+    };
+    let options = KeyedMutationOptions::default()
+        .with_sort_memory_bytes(64 << 10)
+        .with_key_chunk_bytes(64 << 10)
+        .with_position_buffer_bytes(4 << 10);
+    let configured =
+        options.sort_memory_bytes + options.key_chunk_bytes + options.position_buffer_bytes;
+    for kind in ["delete", "update"] {
+        let lake = seed().await;
+        let pool = TrackingPool::new(1 << 30);
+        let ctx = pool.session();
+        let table = table_in(&lake, &ctx, "t").await;
+        let staged = plan(&[rows(10..20, "u")]);
+        let result = run_planned(&table, &ctx.state(), kind, staged, options.clone())
+            .await
+            .unwrap();
+        assert_eq!(result.rows_deleted + result.rows_updated, 10, "{kind}");
+        assert!(
+            pool.peak() >= 4 << 20 && pool.peak() > configured,
+            "{kind}: the pool saw at most {} bytes",
+            pool.peak()
+        );
+        assert_eq!(pool.reserved(), 0, "{kind}");
+
+        let lake = seed().await;
+        let before = state_of(&lake, "t").await;
+        let pool = TrackingPool::new(2 << 20);
+        let ctx = pool.session();
+        let table = table_in(&lake, &ctx, "t").await;
+        let staged = plan(&[rows(10..20, "u")]);
+        let error = run_planned(&table, &ctx.state(), kind, staged, options.clone())
+            .await
+            .unwrap_err();
+        assert!(
+            refused_by_pool(&error)
+                && error
+                    .to_string()
+                    .contains("a data file's rows as it matches them"),
+            "{kind}: {error}"
+        );
+        assert_eq!(state_of(&lake, "t").await, before, "{kind}");
+        assert_eq!(pool.reserved(), 0, "{kind}");
+    }
 }

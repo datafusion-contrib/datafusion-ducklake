@@ -1,7 +1,7 @@
 #![cfg(feature = "write-sqlite")]
 #[cfg(feature = "write-duckdb")]
 use std::process::Command;
-#[cfg(any(feature = "write-duckdb", feature = "write-postgres"))]
+#[cfg(any(feature = "write-duckdb", feature = "write-postgres", feature = "write-mysql"))]
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -1331,4 +1331,101 @@ async fn sqlite_reopen_of_a_migrated_catalog_writes_nothing() {
     drop(writer);
 
     assert_eq!(sqlite_change_counter(&db_path), after_first);
+}
+
+/// `writer.with_commit_lock` called from a plain thread with no Tokio runtime,
+/// as a synchronous caller does: with an operation that succeeds, one that
+/// fails and one that panics (caught), each followed by the same lock taken
+/// again, ten times over, more than the pool holds connections. Nothing
+/// panics or aborts, each lock is released (it is taken again), and each
+/// connection goes back to the pool or closes (the pool never runs dry).
+/// Guards against the lock's connection or transaction dropped outside a
+/// runtime, which panics in the pool's drop, or aborts while unwinding.
+#[cfg(any(feature = "write-postgres", feature = "write-mysql"))]
+fn commit_lock_from_a_thread_without_a_runtime(
+    writer: Arc<dyn datafusion_ducklake::MetadataWriter>,
+    identity: &'static str,
+) {
+    let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
+    std::thread::Builder::new()
+        .name("no-runtime".to_string())
+        .spawn(move || {
+            assert!(tokio::runtime::Handle::try_current().is_err());
+            for round in 0..10 {
+                writer
+                    .with_commit_lock(identity, Box::new(|| Ok(())))
+                    .unwrap_or_else(|error| panic!("round {round}, ok: {error}"));
+                let error = writer
+                    .with_commit_lock(
+                        identity,
+                        Box::new(|| Err(DuckLakeError::Internal("operation failed".to_string()))),
+                    )
+                    .unwrap_err();
+                assert_eq!(error.to_string(), "Internal error: operation failed");
+                let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let _ = writer
+                        .with_commit_lock(identity, Box::new(|| panic!("the operation panicked")));
+                }));
+                assert!(
+                    panicked.is_err(),
+                    "round {round}: the operation's panic was lost"
+                );
+            }
+            writer
+                .with_commit_lock(identity, Box::new(|| Ok(())))
+                .unwrap();
+            let _ = done_tx.send(());
+        })
+        .unwrap();
+    done_rx
+        .recv_timeout(std::time::Duration::from_secs(120))
+        .expect("a commit lock from a thread without a runtime never finished");
+}
+
+#[cfg(feature = "write-postgres")]
+#[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(all(feature = "skip-tests-with-docker", target_os = "macos"), ignore)]
+async fn postgres_commit_lock_from_a_thread_without_a_runtime() {
+    let container = Postgres::default().start().await.unwrap();
+    let port = container.get_host_port_ipv4(5432).await.unwrap();
+    let url = format!("postgresql://postgres:postgres@127.0.0.1:{port}/postgres");
+    let manager = MulticatalogManager::connect(&url, 5).await.unwrap();
+    let catalog_id = manager.create_catalog("commit_lock").await.unwrap();
+    let writer: Arc<dyn datafusion_ducklake::MetadataWriter> =
+        Arc::new(manager.writer(catalog_id).await.unwrap());
+    tokio::task::spawn_blocking(move || {
+        commit_lock_from_a_thread_without_a_runtime(writer, "postgres-lock")
+    })
+    .await
+    .unwrap();
+    // A single-catalog store needs a database of its own.
+    let single_container = Postgres::default().start().await.unwrap();
+    let single_port = single_container.get_host_port_ipv4(5432).await.unwrap();
+    let single_url = format!("postgresql://postgres:postgres@127.0.0.1:{single_port}/postgres");
+    let single: Arc<dyn datafusion_ducklake::MetadataWriter> = Arc::new(
+        PostgresSingleCatalogMetadataWriter::new_with_init(&single_url)
+            .await
+            .unwrap(),
+    );
+    tokio::task::spawn_blocking(move || {
+        commit_lock_from_a_thread_without_a_runtime(single, "single-lock")
+    })
+    .await
+    .unwrap();
+}
+
+#[cfg(feature = "write-mysql")]
+#[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(all(feature = "skip-tests-with-docker", target_os = "macos"), ignore)]
+async fn mysql_commit_lock_from_a_thread_without_a_runtime() {
+    let container = Mysql::default().start().await.unwrap();
+    let port = container.get_host_port_ipv4(3306).await.unwrap();
+    let url = format!("mysql://root@127.0.0.1:{port}/test");
+    let writer: Arc<dyn datafusion_ducklake::MetadataWriter> =
+        Arc::new(MySqlMetadataWriter::new_with_init(&url).await.unwrap());
+    tokio::task::spawn_blocking(move || {
+        commit_lock_from_a_thread_without_a_runtime(writer, "mysql-lock")
+    })
+    .await
+    .unwrap();
 }

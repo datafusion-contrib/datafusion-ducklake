@@ -2531,7 +2531,10 @@ impl PostgresMetadataWriter {
 
     /// Drive `future`, a catalog call of this writer, with its
     /// `data_inlining_row_limit` in effect for the call.
-    fn block_on<F: std::future::Future>(&self, future: F) -> F::Output {
+    fn block_on<F: std::future::Future + Send>(&self, future: F) -> F::Output
+    where
+        F::Output: Send,
+    {
         crate::metadata_writer::with_writer_inlining_limit(self.data_inlining_row_limit, || {
             crate::metadata_provider::block_on(future)
         })
@@ -6093,20 +6096,28 @@ pub(crate) fn with_postgres_commit_lock(
     identity: &str,
     operation: Box<dyn FnOnce() -> Result<()> + '_>,
 ) -> Result<()> {
-    block_on(async {
+    // The operation runs between the two catalog calls, not inside one: it
+    // is not `Send`, and a catalog call's future may be polled on another
+    // thread. The transaction, and so the lock, ends on drop if it panics.
+    // Held between the calls in a guard that drops it inside the catalog
+    // runtime, as a transaction's drop needs one: the caller's thread may
+    // have none, here or while unwinding a panic of the operation.
+    let tx = crate::metadata_provider::OnCatalogRuntime::new(block_on(async {
         let mut tx = pool.begin().await?;
         sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
             .bind(identity)
             .execute(&mut *tx)
             .await?;
-        let result = operation();
-        let unlock = tx.rollback().await;
-        match (result, unlock) {
-            (Err(e), _) => Err(e),
-            (Ok(()), Ok(())) => Ok(()),
-            (Ok(()), Err(e)) => Err(e.into()),
-        }
-    })
+        Ok::<_, crate::DuckLakeError>(tx)
+    })?);
+    let result = operation();
+    let tx = tx.take();
+    let unlock = block_on(tx.rollback());
+    match (result, unlock) {
+        (Err(e), _) => Err(e),
+        (Ok(()), Ok(())) => Ok(()),
+        (Ok(()), Err(e)) => Err(e.into()),
+    }
 }
 
 impl MetadataWriter for PostgresMetadataWriter {

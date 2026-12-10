@@ -60,6 +60,9 @@ jobs:
   check:
     name: Check & Build
     runs-on: ${{ matrix.os }}
+    # The macOS leg runs the suite with plain `cargo test`, which nextest's
+    # per-test limit does not cover; its recent runs took 20-38 minutes.
+    timeout-minutes: 90
     strategy:
       matrix:
         os:
@@ -455,6 +458,9 @@ jobs:
   test-full-build:
     name: Build test archive
     runs-on: ubuntu-latest
+    # Builds the archive and runs the doctests; recent runs took about 5
+    # minutes.
+    timeout-minutes: 30
     outputs:
       code: ${{ steps.changes.outputs.code }}
     env:
@@ -613,6 +619,8 @@ jobs:
     needs: test-full-build
     if: needs.test-full-build.outputs.code == 'true'
     runs-on: ubuntu-latest
+    # Recent shards took 10-31 minutes.
+    timeout-minutes: 75
     env:
       SLOW_TESTS: test(/^pushdown_row_preservation_tests::/)
     strategy:

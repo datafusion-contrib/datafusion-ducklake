@@ -114,9 +114,10 @@
 //!   deletes only: while a data file's deletions are recorded, that file's
 //!   matched positions (8 bytes each, and 8 more for each of one row group's
 //!   rows while its delete file is written), `concurrency` files at a time;
-//!   while a file is matched against a chunk, the positions it matches there
-//!   (about 16 bytes each, no more than the rows of the file whose keys are
-//!   in the chunk) and, for an update, the file's existing deletions; until
+//!   while a file is matched against a chunk, the batch being matched and
+//!   its matching positions until they are logged (a file's positions are
+//!   logged a batch at a time, never gathered whole) and, for an update, the
+//!   file's existing deletions; until
 //!   the commit, for a file that already has a delete file, every deletion of
 //!   its replacement (24 bytes each, its earlier ones included), so that the
 //!   commit can date them again; and until the commit, each matched inlined
@@ -787,17 +788,23 @@ impl<'a> KeyedMutation<'a> {
     ///   and the positions the deletions copy (16 bytes each, its delete
     ///   file's included); of these, what the deletions keep until the
     ///   commit stays taken until the mutation returns;
-    /// - the matched inlined rows' ids and table names, until it returns.
+    /// - the matched inlined rows' ids and table names, until it returns;
+    /// - while the table is matched against a chunk, `concurrency` files at
+    ///   a time: each batch a file's scan hands over, while it is matched;
+    ///   each batch's matching positions (and, for an update, its new
+    ///   versions), until they are logged (and written); an update's
+    ///   existing deletions and later rows of each file it reads, while it
+    ///   reads it; and a delete by rowid's reads of each file (the batches
+    ///   it decodes, a delete file read whole) and the positions it locates
+    ///   there.
     ///
     /// Not taken, as they follow the session and the table rather than the
-    /// staged rows: the batches of the files read at once (the session's
-    /// batch size and file split, times `concurrency`) and the positions
-    /// matched in each while it is read, the staged batch being read, the
+    /// staged rows: what DataFusion's Parquet reader holds inside a scan
+    /// before it hands a batch over, the staged batch being read, the
     /// Parquet writer's row groups and uploads, new rows at most the table's
     /// `data_inlining_row_limit` (held to be inlined), the catalog rows of
-    /// the files that match, the existing deletions of the files an update
-    /// reads at once, and the table's inlined rows and inlined deletions,
-    /// which are read whole.
+    /// the files that match, and the table's inlined rows and inlined
+    /// deletions, which are read whole.
     ///
     /// A reservation the pool refuses fails the mutation before anything is
     /// committed, with DataFusion's
@@ -993,13 +1000,19 @@ impl<'a> KeyedMutation<'a> {
         matched.charge_inlined()?;
         let snapshot_id = table.snapshot_id();
         let (wanted, sorted, inlined_deletes) = (&wanted, &sorted, &sources.inlined_deletes);
-        type Found = (DuckLakeTableFile, Vec<i64>);
+        let pool = session_pool(state);
+        type Found = (DuckLakeTableFile, Vec<i64>, MemoryReservation);
         let pending: Vec<BoxFuture<'_, crate::Result<Found>>> = sources
             .files
             .into_iter()
             .map(|file| {
+                let pool = Arc::clone(&pool);
                 let pending: BoxFuture<'_, crate::Result<Found>> = Box::pin(async move {
-                    let accounting = crate::rowid_lookup::RowIdReadAccounting::new(None);
+                    // What the read holds (the batches it decodes, the rows
+                    // it keeps, a delete file read whole) is charged to the
+                    // session's pool while it is held.
+                    let held = MemoryConsumer::new("keyed mutation match").register(&pool);
+                    let accounting = crate::rowid_lookup::RowIdReadAccounting::new(Some(&held));
                     let located = table
                         .locate_positions_in_file(
                             state,
@@ -1010,11 +1023,23 @@ impl<'a> KeyedMutation<'a> {
                             snapshot_id,
                             &accounting,
                         )
-                        .await?;
+                        .await
+                        .map_err(|error| match error {
+                            DuckLakeError::DataFusion(error) => DuckLakeError::DataFusion(
+                                reading_refused(error, "a data file's rows as it locates them"),
+                            ),
+                            other => other,
+                        })?;
+                    drop(accounting);
+                    let kept = held.new_empty();
+                    kept.try_grow(located.len() * std::mem::size_of::<i64>())
+                        .map_err(|error| {
+                            from_df(reading_refused(error, "a data file's located rows"))
+                        })?;
                     let mut positions: Vec<i64> =
                         located.into_iter().map(|(position, _)| position).collect();
                     positions.sort_unstable();
-                    Ok((file, positions))
+                    Ok((file, positions, kept))
                 });
                 pending
             })
@@ -1023,7 +1048,7 @@ impl<'a> KeyedMutation<'a> {
         // being read hold theirs.
         let mut reads = futures::stream::iter(pending).buffer_unordered(self.concurrency(state));
         while let Some(found) = reads.next().await {
-            let (file, positions) = found?;
+            let (file, positions, _kept) = found?;
             if positions.is_empty() {
                 continue;
             }
@@ -1507,34 +1532,56 @@ impl<'a> KeyedMutation<'a> {
         let (_, (inlined, files)) = self.read_rows_and_files(&predicate)?;
         let combined = predicate.combined();
         let table = self.table;
-        type Found = (DuckLakeTableFile, std::collections::HashSet<i64>);
-        let pending: Vec<BoxFuture<'_, DataFusionResult<Found>>> = files
+        let pool = session_pool(state);
+        // `concurrency` files are read at once, each scan batch charged to
+        // the session's pool while it is matched, and each batch's matching
+        // positions logged as it is matched, charged until they are: no file's
+        // positions are gathered whole.
+        let reads: Vec<futures::stream::BoxStream<'_, DataFusionResult<MatchedPositions>>> = files
             .into_iter()
             .map(|file| {
+                let file = Arc::new(file);
                 let combined = Arc::clone(&combined);
-                let pending: BoxFuture<'_, DataFusionResult<Found>> = Box::pin(async move {
-                    let positions = table.resolve_positions(state, &file.file, combined).await?;
-                    Ok((file, positions))
+                let pool = Arc::clone(&pool);
+                let read: BoxFuture<'_, DataFusionResult<_>> = Box::pin(async move {
+                    let scan = MemoryConsumer::new("keyed mutation match").register(&pool);
+                    let positions = table
+                        .positions_matching(state, &file.file, combined, scan)
+                        .await?;
+                    let held = MemoryConsumer::new("keyed mutation match").register(&pool);
+                    Ok(positions.and_then(move |positions| {
+                        let held = held.new_empty();
+                        let charged = held.try_grow(positions.get_array_memory_size()).map(|()| {
+                            MatchedPositions {
+                                file: Arc::clone(&file),
+                                positions,
+                                _held: held,
+                            }
+                        });
+                        futures::future::ready(charged)
+                    }))
                 });
-                pending
+                futures::stream::once(read).try_flatten().boxed()
             })
             .collect();
-        // A file's positions are logged as its read ends, so only the files
-        // being read hold theirs.
-        let mut reads = futures::stream::iter(pending).buffer_unordered(self.concurrency(state));
-        while let Some(found) = reads.next().await {
-            let (file, positions) = found.map_err(from_df)?;
-            if positions.is_empty() {
-                continue;
-            }
+        let mut found =
+            futures::stream::iter(reads).flatten_unordered(Some(self.concurrency(state)));
+        while let Some(next) = found.next().await {
+            let next = next
+                .map_err(|error| reading_refused(error, "a data file's rows as it matches them"))
+                .map_err(from_df)?;
+            let id = next.file.data_file_id;
             matched
                 .log
-                .append(file.data_file_id, positions)
+                .append(id, next.positions.values().iter().copied())
                 .await
                 .map_err(from_df)?;
-            matched.files.entry(file.data_file_id).or_insert(file);
+            matched
+                .files
+                .entry(id)
+                .or_insert_with(|| next.file.as_ref().clone());
         }
-        drop(reads);
+        drop(found);
 
         for rows in inlined {
             let batch = coerce_to_schema(&rows.batch, &context.physical_schema)?;
@@ -1593,33 +1640,50 @@ impl<'a> KeyedMutation<'a> {
         matched.charge_inlined()?;
 
         // The files are read `concurrency` at a time; each batch's new
-        // versions go to the sink as they are built, so none are held per
-        // file.
-        let (versions, mut built) = tokio::sync::mpsc::channel::<RecordBatch>(1);
-        type Scanned = (DuckLakeTableFile, Vec<i64>);
-        let pending: Vec<BoxFuture<'_, DataFusionResult<Scanned>>> = files
+        // versions go to the sink, and its superseded positions to the log,
+        // as they are built, so none are held per file. What a file's read
+        // holds is charged to the session's pool: its existing deletions and
+        // later rows while it is read, each scan batch while it is matched,
+        // and each batch's versions and positions until they are written and
+        // logged.
+        let (sender, mut built) = tokio::sync::mpsc::channel::<Built>(1);
+        let pool = session_pool(state);
+        let pending: Vec<BoxFuture<'_, DataFusionResult<()>>> = files
             .into_iter()
             .map(|file| {
+                let file = Arc::new(file);
                 let inlined = inlined_deletes.get(&file.data_file_id);
                 let combined = Arc::clone(&combined);
-                let versions = versions.clone();
+                let sender = sender.clone();
                 let keys = &keys;
-                let pending: BoxFuture<'_, DataFusionResult<Scanned>> = Box::pin(async move {
+                let pool = Arc::clone(&pool);
+                let pending: BoxFuture<'_, DataFusionResult<()>> = Box::pin(async move {
+                    let held = MemoryConsumer::new("keyed mutation match").register(&pool);
                     let existing = match &file.delete_file {
                         Some(delete_file) => {
                             table.read_delete_file_entries(state, delete_file).await?
                         },
                         None => HashMap::new(),
                     };
+                    held.try_grow(map_bytes(
+                        existing.capacity(),
+                        std::mem::size_of::<(i64, Option<i64>)>(),
+                    ))?;
                     // A merged file read before its `partial_max` holds rows
                     // of later snapshots, which are not rows of the table here.
                     let later = table.positions_inserted_later(state, &file).await?;
+                    held.try_grow(map_bytes(later.capacity(), std::mem::size_of::<i64>()))?;
                     let mut rows = table
-                        .match_rows_with_row_ids(state, &file, &combined)
+                        .match_rows_with_row_ids(state, &file, &combined, held.new_empty())
                         .await?;
-                    let mut positions = Vec::new();
                     while let Some(found) = rows.next().await {
                         let found = found?;
+                        let charge = held.new_empty();
+                        charge.try_grow(
+                            found.data.get_array_memory_size()
+                                + found.positions.get_array_memory_size()
+                                + found.row_ids.get_array_memory_size(),
+                        )?;
                         let live: BooleanArray = found
                             .positions
                             .values()
@@ -1654,56 +1718,67 @@ impl<'a> KeyedMutation<'a> {
                                     })
                             })
                             .collect::<DataFusionResult<Vec<_>>>()?;
-                        let batch = context.new_versions(&key_columns, row_ids, chunk, keys)?;
-                        positions.extend(
-                            found
-                                .positions
-                                .values()
-                                .iter()
-                                .zip(live.iter())
-                                .filter(|(_, live)| *live == Some(true))
-                                .map(|(position, _)| *position),
-                        );
-                        if versions.send(batch).await.is_err() {
+                        let versions = context.new_versions(&key_columns, row_ids, chunk, keys)?;
+                        let positions: Vec<i64> = found
+                            .positions
+                            .values()
+                            .iter()
+                            .zip(live.iter())
+                            .filter(|(_, live)| *live == Some(true))
+                            .map(|(position, _)| *position)
+                            .collect();
+                        // What goes on to be written and logged stays charged
+                        // until it is; the scan batch is given back here.
+                        let sent = held.new_empty();
+                        sent.try_grow(
+                            versions.get_array_memory_size()
+                                + positions.capacity() * std::mem::size_of::<i64>(),
+                        )?;
+                        drop(charge);
+                        let item = Built {
+                            file: Arc::clone(&file),
+                            versions,
+                            positions,
+                            _held: sent,
+                        };
+                        if sender.send(item).await.is_err() {
                             return Err(DataFusionError::Execution(
                                 "the keyed update stopped writing new versions".to_string(),
                             ));
                         }
                     }
-                    Ok((file, positions))
+                    Ok(())
                 });
                 pending
             })
             .collect();
-        drop(versions);
+        drop(sender);
         let concurrency = self.concurrency(state);
         let scan = async {
             let mut scans = futures::stream::iter(pending).buffer_unordered(concurrency);
-            let mut scanned = Vec::new();
             while let Some(found) = scans.next().await {
-                scanned.push(found.map_err(from_df)?);
-            }
-            Ok::<_, DuckLakeError>(scanned)
-        };
-        let write = async {
-            while let Some(batch) = built.recv().await {
-                sink.write(batch).await?;
+                found
+                    .map_err(|error| {
+                        reading_refused(error, "a data file's rows as it matches them")
+                    })
+                    .map_err(from_df)?;
             }
             Ok::<_, DuckLakeError>(())
         };
-        let (scanned, ()) = futures::try_join!(scan, write)?;
-        for (file, mut positions) in scanned {
-            if positions.is_empty() {
-                continue;
+        let log = &mut matched.log;
+        let matched_files = &mut matched.files;
+        let write = async {
+            while let Some(built) = built.recv().await {
+                sink.write(built.versions).await?;
+                let id = built.file.data_file_id;
+                log.append(id, built.positions).await.map_err(from_df)?;
+                matched_files
+                    .entry(id)
+                    .or_insert_with(|| built.file.as_ref().clone());
             }
-            positions.sort_unstable();
-            matched
-                .log
-                .append(file.data_file_id, positions)
-                .await
-                .map_err(from_df)?;
-            matched.files.entry(file.data_file_id).or_insert(file);
-        }
+            Ok::<_, DuckLakeError>(())
+        };
+        futures::try_join!(scan, write)?;
         Ok(())
     }
 
@@ -2355,6 +2430,34 @@ pub(crate) struct Recorded {
     /// What the deletions hold until the commit, in the session's memory
     /// pool.
     pub(crate) held: Vec<MemoryReservation>,
+}
+
+/// One batch of a keyed update's matches: the new versions it writes and the
+/// positions of the rows they supersede, of one data file, with their bytes
+/// in the session's pool until they are written and logged.
+struct Built {
+    file: Arc<DuckLakeTableFile>,
+    versions: RecordBatch,
+    positions: Vec<i64>,
+    _held: MemoryReservation,
+}
+
+/// One scan batch's matching positions of one data file, with their bytes in
+/// the session's pool until they are logged.
+struct MatchedPositions {
+    file: Arc<DuckLakeTableFile>,
+    positions: arrow::array::Int64Array,
+    _held: MemoryReservation,
+}
+
+/// `error`, of reading the table to match it, under a message saying what it
+/// could not hold when it is the session's pool refusing memory; any other as
+/// it is.
+fn reading_refused(error: DataFusionError, what: &str) -> DataFusionError {
+    if matches!(error.find_root(), DataFusionError::ResourcesExhausted(_)) {
+        return position_log::refused(error, what);
+    }
+    error
 }
 
 /// The bytes a hash table of `capacity` entries of `entry` bytes takes: the
