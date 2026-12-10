@@ -73,8 +73,9 @@
 //! counted, never refused, so the budget holds more than its limit only by
 //! what a queue with none of its own out holds: the row group it assembles,
 //! that row group encoded on the writing thread (a strict pool) or handed
-//! out (a loose pool), and the excess of an encoded row group's true size
-//! over its charge. The queues of one write (its files, lanes and open
+//! out (a loose pool), charged twice its rows, and the excess of an encoded
+//! row group's true size over its charge; about three row groups' in-memory
+//! size a queue. The queues of one write (its files, lanes and open
 //! partitions) each append only their own row groups, so another queue's
 //! row groups out can leave a queue none to append while the budget is
 //! spent.

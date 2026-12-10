@@ -293,12 +293,22 @@ pub struct DuckLakeWriteOptions {
     /// the row group on the writing thread while a write's own pool hands it
     /// out regardless. A budget too small for any row group therefore makes
     /// a shared pool's write encode every row group on the writing thread.
-    /// Nothing waits on it, and it never changes what is written: row
-    /// groups, encodings and files are the same with or without it. The
-    /// bytes the rows already hold, and an encoded row group's true size,
-    /// are counted even past its limit ([`MemoryPool::grow`]), so a caller
-    /// that wants a bound gives it room for one row group per data file
-    /// being written (twice the row-group byte cap) before the write starts.
+    /// It never changes what is written: row groups, encodings and files
+    /// are the same with or without it. Before the row group being
+    /// assembled grows past it, the write appends its earliest row group
+    /// out, waiting for its encoding if need be; only a queue with none of
+    /// its own row groups out goes past it, as it could not otherwise go on.
+    /// Each data file being written (a file sequence, a lane, an open
+    /// partition) has a queue of its own, and a queue appends only its own
+    /// row groups, so the budget can be exceeded, by at most about three row
+    /// groups' in-memory size (the row group being assembled, and twice it
+    /// for the same row group encoded or handed out) for each queue with
+    /// none of its own out, plus the excess of an encoded row group's true
+    /// size over its charge. The bytes the rows already hold, and an encoded
+    /// row group's true size, are counted even past its limit
+    /// ([`MemoryPool::grow`]), so a caller that wants a bound gives it room
+    /// for three row groups per data file being written (three times the
+    /// row-group byte cap) before the write starts.
     /// A write dropped mid-write gives back the bytes of its row groups on
     /// the pool once the pool's threads let go of them, not at the drop.
     /// `None` counts nothing beyond the pool's budget. Applies to writes on

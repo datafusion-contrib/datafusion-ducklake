@@ -3746,6 +3746,10 @@ pub(crate) struct TrackingPool {
     peak: AtomicUsize,
     /// Each reservation refused: its consumer's name and the bytes asked.
     refusals: std::sync::Mutex<Vec<(String, usize)>>,
+    /// The consumers (by id) refused since their last growth, and the times
+    /// one of them gave bytes back before it next grew.
+    refused_since: std::sync::Mutex<std::collections::HashSet<usize>>,
+    shrunk_while_refused: AtomicUsize,
 }
 
 impl TrackingPool {
@@ -3754,6 +3758,8 @@ impl TrackingPool {
             inner: datafusion::execution::memory_pool::FairSpillPool::new(limit),
             peak: AtomicUsize::new(0),
             refusals: std::sync::Mutex::new(Vec::new()),
+            refused_since: std::sync::Mutex::new(std::collections::HashSet::new()),
+            shrunk_while_refused: AtomicUsize::new(0),
         })
     }
 
@@ -3812,6 +3818,15 @@ impl datafusion::execution::memory_pool::MemoryPool for TrackingPool {
         reservation: &datafusion::execution::memory_pool::MemoryReservation,
         shrink: usize,
     ) {
+        if shrink > 0
+            && self
+                .refused_since
+                .lock()
+                .unwrap()
+                .contains(&reservation.consumer().id())
+        {
+            self.shrunk_while_refused.fetch_add(1, Ordering::SeqCst);
+        }
         self.inner.shrink(reservation, shrink);
     }
 
@@ -3825,7 +3840,17 @@ impl datafusion::execution::memory_pool::MemoryPool for TrackingPool {
                 .lock()
                 .unwrap()
                 .push((reservation.consumer().name().to_string(), additional));
+            self.refused_since
+                .lock()
+                .unwrap()
+                .insert(reservation.consumer().id());
             return Err(error);
+        }
+        if additional > 0 {
+            self.refused_since
+                .lock()
+                .unwrap()
+                .remove(&reservation.consumer().id());
         }
         self.note();
         Ok(())
@@ -4165,26 +4190,36 @@ async fn a_large_enough_session_pool_changes_nothing() {
     assert_eq!(pool.reserved(), 0);
 }
 
-/// Two Parquet files of 20,000 rows and a delete of 12,000 rows of each, its
-/// positions recorded two files at once (`concurrency` 2) or one
-/// (`concurrency` 1) on a session whose pool is swept upward from `from`
-/// bytes, a little below where the recording becomes what refuses:
-/// at each size the delete either commits what `delete_by_keys` commits, or
-/// is refused committing nothing, and the pool is empty after it. Recording
-/// a file copies its 12,000 positions (16 bytes each), which, with the
-/// positions read back, is most of what the delete holds at once.
-async fn sweep_recording(
-    concurrency: usize,
-    from: usize,
-) -> Vec<(usize, Result<KeyedMutationResult, String>, bool)> {
-    const COPY: usize = 12_000 * 16;
+/// What one delete of [`sweep_recording`] did under one pool size.
+#[derive(Debug)]
+struct Swept {
+    limit: usize,
+    outcome: Result<KeyedMutationResult, String>,
+    /// Whether the pool refused the first file's copy of its positions.
+    first_refused: bool,
+    /// The times a file's reservation the pool refused gave bytes back
+    /// before it next grew.
+    shrunk_while_refused: usize,
+}
+
+/// Two Parquet files of 20,000 rows and a delete of 12,000 rows of the first
+/// and 3,000 of the second, its positions recorded two files at once
+/// (`concurrency` 2) or one (`concurrency` 1) on a session whose pool is
+/// swept upward from `from` bytes, a little below where the recording
+/// becomes what refuses: at each size the delete either commits what
+/// `delete_by_keys` commits, or is refused committing nothing, and the pool
+/// is empty after it. Recording the first file copies its 12,000 positions
+/// (16 bytes each), the most the delete holds at once; the second's copy is
+/// a quarter of it.
+async fn sweep_recording(concurrency: usize, from: usize) -> Vec<Swept> {
+    const FIRST_COPY: usize = 12_000 * 16;
     let seed = |lake: Lake| async move {
         create(&lake, "t").await;
         lake.append_parquet("t", &batch(0..20_000, "a")).await;
         lake.append_parquet("t", &batch(20_000..40_000, "b")).await;
         lake
     };
-    let keys: Vec<i64> = (0..12_000).chain(20_000..32_000).collect();
+    let keys: Vec<i64> = (0..12_000).chain(20_000..23_000).collect();
     let expected = {
         let lake = seed(sqlite()(Some(3)).await).await;
         let (ctx, table) = lake.table("t").await;
@@ -4195,7 +4230,7 @@ async fn sweep_recording(
             .unwrap();
         state_of(&lake, "t").await
     };
-    let mut outcomes = Vec::new();
+    let mut swept = Vec::new();
     let mut limit = from;
     while limit < 4 << 20 {
         let lake = seed(sqlite()(Some(3)).await).await;
@@ -4216,12 +4251,14 @@ async fn sweep_recording(
             .delete_by_keys_from(&ctx.state(), plan(&[batch(keys.iter().copied(), "")]))
             .await;
         assert_eq!(pool.reserved(), 0, "under {limit} bytes: left reserved");
-        let copy_refused = pool
+        let first_refused = pool
             .refusals
             .lock()
             .unwrap()
             .iter()
-            .any(|(consumer, bytes)| consumer == "keyed mutation file positions" && *bytes == COPY);
+            .any(|(consumer, bytes)| {
+                consumer == "keyed mutation file positions" && *bytes == FIRST_COPY
+            });
         match &outcome {
             Ok(_) => assert_eq!(state_of(&lake, "t").await, expected, "under {limit} bytes"),
             Err(error) => {
@@ -4230,34 +4267,45 @@ async fn sweep_recording(
                 assert_eq!(walk_files(&lake.data), files_before, "under {limit} bytes");
             },
         }
-        let done = outcome.is_ok() && !copy_refused;
-        outcomes.push((
+        let done = outcome.is_ok() && !first_refused;
+        swept.push(Swept {
             limit,
-            outcome.map_err(|error| error.to_string()),
-            copy_refused,
-        ));
+            outcome: outcome.map_err(|error| error.to_string()),
+            first_refused,
+            shrunk_while_refused: pool.shrunk_while_refused.load(Ordering::SeqCst),
+        });
         if done {
             break;
         }
-        limit += 32 << 10;
+        limit += 16 << 10;
     }
-    outcomes
+    swept
 }
 
-/// Recording two files at once under a pool with room for one file's copy
-/// of its positions but not both: the file refused waits, keeping its
-/// positions charged, until the other is recorded, then is recorded itself,
-/// and the delete commits what the held delete commits. Guards against a
-/// refused file failing the mutation while another is in flight, and
-/// against the retry dropping or repeating its positions.
+/// Recording two files at once under a pool with room for the second
+/// file's copy of its positions but not, beside it, the first's: the first
+/// file, the one recorded first, is refused while the second is in flight,
+/// waits with its positions still charged (its reservation gives nothing
+/// back until it next grows) until the second is recorded, then is recorded
+/// itself, and the delete commits what the held delete commits. Guards
+/// against a refused file failing the mutation while another is in flight
+/// (the first file taken for alone), and against a waiting file's positions
+/// going uncharged.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_file_refused_while_another_records_waits_and_is_retried() {
-    let outcomes = sweep_recording(2, 768 << 10).await;
+    let swept = sweep_recording(2, 512 << 10).await;
+    for swept in swept.iter().filter(|swept| swept.outcome.is_ok()) {
+        assert_eq!(
+            swept.shrunk_while_refused, 0,
+            "under {} bytes a waiting file's positions went uncharged: {swept:#?}",
+            swept.limit
+        );
+    }
     assert!(
-        outcomes
+        swept
             .iter()
-            .any(|(_, outcome, copy_refused)| outcome.is_ok() && *copy_refused),
-        "no size let a refused file be recorded on retry: {outcomes:#?}"
+            .any(|swept| swept.outcome.is_ok() && swept.first_refused),
+        "no size let the refused first file be recorded on retry: {swept:#?}"
     );
 }
 
@@ -4266,20 +4314,20 @@ async fn a_file_refused_while_another_records_waits_and_is_retried() {
 /// refusal, committing nothing.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_file_refused_alone_fails_the_mutation() {
-    let outcomes = sweep_recording(1, 448 << 10).await;
+    let swept = sweep_recording(1, 384 << 10).await;
     assert!(
-        outcomes.iter().any(|(_, outcome, copy_refused)| {
-            *copy_refused
-                && outcome.as_ref().is_err_and(|error| {
+        swept.iter().any(|swept| {
+            swept.first_refused
+                && swept.outcome.as_ref().is_err_and(|error| {
                     error.contains("could not hold a data file's deletions as it records them")
                 })
         }),
-        "no size refused a lone file's recording: {outcomes:#?}"
+        "no size refused a lone file's recording: {swept:#?}"
     );
     assert!(
-        !outcomes
+        !swept
             .iter()
-            .any(|(_, outcome, copy_refused)| outcome.is_ok() && *copy_refused),
-        "a lone file's refused recording was retried: {outcomes:#?}"
+            .any(|swept| swept.outcome.is_ok() && swept.first_refused),
+        "a lone file's refused recording was retried: {swept:#?}"
     );
 }

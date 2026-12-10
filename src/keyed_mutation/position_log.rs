@@ -668,4 +668,37 @@ mod tests {
             NextFile::Done
         ));
     }
+
+    /// A log of more runs than are read back at once, under a pool with no
+    /// room for the read buffers of 32 runs but room for those of a few:
+    /// the runs are merged fewer at a time, down from 32, and read back
+    /// whole, each position once, in order. Guards against a log whose
+    /// read-back needs room for 32 runs however few its positions.
+    #[tokio::test]
+    async fn runs_are_merged_fewer_at_a_time_when_the_pool_has_no_room_for_32() {
+        use datafusion::execution::memory_pool::GreedyMemoryPool;
+        let disk = Arc::clone(&RuntimeEnv::default().disk_manager);
+        // Room for 4 runs' read buffers and a block written, beside the
+        // buffer's first growth; not for 8.
+        let room =
+            4 * RUN_READ_BYTES + WRITE_BLOCK_ENTRIES * ENTRY_BYTES + GROWTH_ENTRIES * ENTRY_BYTES;
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(room));
+        // A run per 4 positions: 100 runs.
+        let mut log = PositionLog::new(disk, 4 * ENTRY_BYTES, Arc::clone(&pool));
+        log.append(9, (0..300).rev()).await.unwrap();
+        log.append(4, (0..100).rev()).await.unwrap();
+        assert!(log.runs() > 3 * MERGE_FAN_IN, "{} runs", log.runs());
+        assert!(
+            pool.reserved() + MERGE_FAN_IN * RUN_READ_BYTES > room,
+            "the pool has room for {MERGE_FAN_IN} runs"
+        );
+        let mut merged = log.into_merged().await.unwrap();
+        let mut out = Vec::new();
+        while let NextFile::File(file) = merged.next_file(None).await.unwrap() {
+            out.push((file.data_file_id, file.positions));
+        }
+        assert_eq!(out, vec![(4, (0..100).collect()), (9, (0..300).collect())]);
+        drop(merged);
+        assert_eq!(pool.reserved(), 0);
+    }
 }
