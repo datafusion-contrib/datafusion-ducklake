@@ -4108,6 +4108,15 @@ pub(crate) fn catalog_runtime() -> &'static tokio::runtime::Runtime {
 /// would otherwise spend the permit deposited for the call around it, leaving
 /// that one parked with nothing left to wake it. This is the shape — and the
 /// reason — `futures::executor::block_on` uses.
+///
+/// The future is polled outside Tokio's cooperative budget. A thread that
+/// calls in from a task is still that task's thread, so the resources the
+/// future polls (the pool's semaphore, a read's lock, a timer) would charge
+/// the caller's budget. A spent budget makes such a resource answer `Pending`
+/// and hand its wake to the caller's scheduler, to deliver when the task
+/// yields, which it cannot do while this parks; under a `current_thread`
+/// runtime nothing else would deliver it. `block_in_place` lifts the budget
+/// for the same reason.
 fn park_until_ready<F: std::future::Future>(future: F) -> F::Output {
     use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -4131,7 +4140,7 @@ fn park_until_ready<F: std::future::Future>(future: F) -> F::Output {
         }
     }
 
-    let mut future = std::pin::pin!(future);
+    let mut future = std::pin::pin!(tokio::task::coop::unconstrained(future));
     let unpark = Arc::new(Unpark {
         thread: std::thread::current(),
         woken: AtomicBool::new(false),
@@ -4483,6 +4492,52 @@ mod tests {
                 .build()
                 .unwrap();
             assert_eq!(runtime.block_on(async { nested() }), 42);
+        }
+
+        /// A call made by a task that has spent its cooperative budget.
+        ///
+        /// Tokio charges every resource a task polls (a lock, a semaphore such
+        /// as a connection pool's, a channel, a timer) to the budget of the
+        /// task polling it. Once that budget is spent, the resource answers
+        /// `Pending` and hands its wake to the scheduler running the task, to
+        /// deliver when the task yields back to it. A catalog future is polled
+        /// inside the caller's task, so with the budget spent the first
+        /// resource it polled never woke it: the caller's thread parked here,
+        /// and the scheduler holding the wake was the one it had blocked.
+        ///
+        /// The task spends its budget on a channel that always has a message,
+        /// then makes a call that takes a lock nobody holds. The call is made
+        /// on a thread of its own and waited for from here, so that a call
+        /// that never returns fails the test instead of hanging it.
+        #[test]
+        fn a_call_from_a_task_out_of_budget_completes() {
+            let (finished_tx, finished_rx) = std::sync::mpsc::sync_channel(1);
+            std::thread::Builder::new()
+                .name("spent-budget".to_string())
+                .spawn(move || {
+                    let runtime = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .unwrap();
+                    let value = runtime.block_on(async {
+                        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+                        while tokio::task::coop::has_budget_remaining() {
+                            sender.send(()).unwrap();
+                            receiver.recv().await;
+                        }
+                        let lock = tokio::sync::Mutex::new(41);
+                        block_on(async { *lock.lock().await + 1 })
+                    });
+                    let _ = finished_tx.send(value);
+                })
+                .unwrap();
+
+            // The deadline is enforced from this thread, because the shape
+            // under test is a call that never returns.
+            let value = finished_rx
+                .recv_timeout(std::time::Duration::from_secs(60))
+                .expect("the call never returned: its wake went to the task it blocked");
+            assert_eq!(value, 42);
         }
 
         /// A wake for an outer call that lands while a nested one is parked.

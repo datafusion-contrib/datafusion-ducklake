@@ -284,6 +284,64 @@ async fn a_sqlite_commit_waits_for_a_read_in_rollback_journal_mode() {
     assert!(provider.get_current_snapshot().unwrap() > head);
 }
 
+/// A task on a `current_thread` runtime that has spent its cooperative budget
+/// begins a consistent read, reads in it and ends it, and the provider and
+/// its writer answer it after. Each of those calls polls Tokio resources (the
+/// pool's semaphore, the read's lock) from the task's thread: with the budget
+/// spent they used to hand their wakes to the task's scheduler, which the
+/// parked call had blocked, so the first of them never returned. Run on a
+/// thread of its own so that a call that never returns fails the test rather
+/// than hanging it.
+#[test]
+fn a_sqlite_read_answers_a_task_out_of_budget() {
+    let temp = TempDir::new().unwrap();
+    let url = format!(
+        "sqlite:{}?mode=rwc",
+        temp.path().join("catalog.db").display()
+    );
+    let (finished_tx, finished_rx) = std::sync::mpsc::sync_channel(1);
+    std::thread::Builder::new()
+        .name("spent-budget".to_string())
+        .spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let heads = runtime.block_on(async {
+                let writer = SqliteMetadataWriter::new_with_init(&url).await.unwrap();
+                let provider = SqliteMetadataProvider::new(&url).await.unwrap();
+                let first = writer.create_snapshot().unwrap();
+                let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+                while tokio::task::coop::has_budget_remaining() {
+                    sender.send(()).unwrap();
+                    receiver.recv().await;
+                }
+                let read = provider
+                    .begin_consistent_read()
+                    .unwrap()
+                    .expect("a consistent read");
+                let seen = read.provider().get_current_snapshot().unwrap();
+                read.end().unwrap();
+                let second = writer.create_snapshot().unwrap();
+                (
+                    first,
+                    seen,
+                    second,
+                    provider.get_current_snapshot().unwrap(),
+                )
+            });
+            let _ = finished_tx.send(heads);
+        })
+        .unwrap();
+
+    let (first, seen, second, after) = finished_rx
+        .recv_timeout(Duration::from_secs(60))
+        .expect("a catalog call never returned: its wake went to the task it blocked");
+    assert_eq!(seen, first);
+    assert!(second > first, "{first} then {second}");
+    assert_eq!(after, second);
+}
+
 /// `SELECT count(id)` of table `t` of `schema`, through a catalog over
 /// `provider` and a scan of the table's files.
 async fn count_scanned(provider: impl MetadataProvider + 'static, schema: &str) -> i64 {

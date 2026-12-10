@@ -6,7 +6,7 @@
 fail-fast = false
 # Flag tests that run past a minute in the log, so slow tests are visible
 # without downloading the JUnit report.
-slow-timeout = { period = "60s" }
+slow-timeout = { period = "60s", terminate-after = 30 }
 failure-output = "immediate-final"
 # Per-test durations, uploaded as an artifact by each shard.
 junit = { path = "junit.xml" }
