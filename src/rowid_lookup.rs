@@ -174,6 +174,16 @@ impl Drop for RowIdReadAccounting<'_> {
     }
 }
 
+/// What a lookup by `rowid` locates rows in ([`DuckLakeTable::rowid_sources`]).
+pub(crate) struct RowIdSources {
+    /// The inlined deletions of the table's files, by data file id.
+    pub(crate) inlined_deletes: HashMap<i64, HashSet<i64>>,
+    /// The inlined rows visible at the table's snapshot, with their ids.
+    pub(crate) inlined: Vec<DuckLakeInlinedData>,
+    /// The table's live data files.
+    pub(crate) files: Vec<DuckLakeTableFile>,
+}
+
 /// What [`DuckLakeTable::locate_rowids`] read: where each row is, and the
 /// inlined rows, the files and their inlined deletions it found them in.
 struct Located {
@@ -316,6 +326,25 @@ impl DuckLakeTable {
         Ok((located.rows, files, located.inlined_deletes))
     }
 
+    /// What a lookup by `rowid` locates rows in, read in one consistent read
+    /// of the catalog: the inlined deletions, then the visible inlined rows,
+    /// then the live files, in the order a scan reads them, so that a flush
+    /// between the reads moves no row out of all of them or into two
+    /// ([`DuckLakeTable::inlined_rows_then_files`]).
+    pub(crate) fn rowid_sources(&self) -> crate::Result<RowIdSources> {
+        let (inlined_deletes, (inlined, files)) = self.read_consistently(|table| {
+            Ok::<_, DuckLakeError>((
+                table.inlined_deletes_by_file().map_err(df_error)?,
+                table.inlined_rows_then_files(|| table.files(), |file| file.data_file_id)?,
+            ))
+        })?;
+        Ok(RowIdSources {
+            inlined_deletes,
+            inlined,
+            files,
+        })
+    }
+
     /// [`Self::locate_rowids`], with what it read the rows from. The inlined
     /// deletions, then the inlined rows, then the files are read, in the
     /// order a scan reads them, so that a flush between the reads moves no
@@ -341,12 +370,11 @@ impl DuckLakeTable {
                 read_ahead: HashMap::new(),
             });
         }
-        let (inlined_deletes, (inlined, files)) = self.read_consistently(|table| {
-            Ok::<_, DuckLakeError>((
-                table.inlined_deletes_by_file().map_err(df_error)?,
-                table.inlined_rows_then_files(|| table.files(), |file| file.data_file_id)?,
-            ))
-        })?;
+        let RowIdSources {
+            inlined_deletes,
+            inlined,
+            files,
+        } = self.rowid_sources()?;
         let mut located = Vec::new();
         for rows in &inlined {
             for row_id in &rows.row_ids {
@@ -383,8 +411,15 @@ impl DuckLakeTable {
                         Some(_) => self.read_ahead_guesses(state, file, sorted).await,
                         None => None,
                     };
-                    let locating =
-                        self.locate_in_file(state, file, wanted, inlined, snapshot_id, accounting);
+                    let locating = self.locate_in_file(
+                        state,
+                        file,
+                        wanted,
+                        sorted,
+                        inlined,
+                        snapshot_id,
+                        accounting,
+                    );
                     let (Some(columns), Some(guesses)) = (read_ahead, guesses) else {
                         return Ok((locating.await?, None));
                     };
@@ -462,15 +497,62 @@ impl DuckLakeTable {
         }
     }
 
+    /// The live rows of `file` whose `rowid` is one of `wanted`, at this
+    /// table's snapshot ([`Self::locate_positions_in_file`]).
+    #[allow(clippy::too_many_arguments)]
     async fn locate_in_file(
         &self,
         state: &dyn Session,
         file: &DuckLakeTableFile,
         wanted: &HashSet<i64>,
+        sorted: &[i64],
         inlined: Option<&HashSet<i64>>,
         snapshot_id: i64,
         accounting: &RowIdReadAccounting<'_>,
     ) -> crate::Result<Vec<RowIdLocation>> {
+        Ok(self
+            .locate_positions_in_file(
+                state,
+                file,
+                wanted,
+                sorted,
+                inlined,
+                snapshot_id,
+                accounting,
+            )
+            .await?
+            .into_iter()
+            .map(|(position, row_id)| RowIdLocation {
+                row_id,
+                location: RowLocation::File {
+                    data_file_id: file.data_file_id,
+                    path: file.file.path.clone(),
+                    position,
+                },
+            })
+            .collect())
+    }
+
+    /// The live rows of `file` whose `rowid` is one of `wanted` (`sorted`
+    /// holds the same ids, ascending and distinct), at this table's
+    /// snapshot, as `(position, rowid)`; `inlined` is the file's inlined
+    /// deletions. A file whose rows take their `rowid` from position is
+    /// located by arithmetic over the ids its range holds, and read only for
+    /// their deletions and, for a merged file, their snapshots; of a file
+    /// that embeds them, only the row groups and pages whose `rowid`
+    /// statistics may hold one of the ids are read, and nothing when its
+    /// footer's bounds hold none. The footer is read once per table.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn locate_positions_in_file(
+        &self,
+        state: &dyn Session,
+        file: &DuckLakeTableFile,
+        wanted: &HashSet<i64>,
+        sorted: &[i64],
+        inlined: Option<&HashSet<i64>>,
+        snapshot_id: i64,
+        accounting: &RowIdReadAccounting<'_>,
+    ) -> crate::Result<Vec<(i64, i64)>> {
         // A file's footer says which layout it has: an embedded row id column
         // may hold ids below the file's `row_id_start` (an `UPDATE`'s new row
         // versions keep their rows' ids under a new `row_id_start`), so only a
@@ -492,11 +574,15 @@ impl DuckLakeTable {
                         .await
                         .map_err(df_error)?,
                 };
-                let candidates: Vec<(i64, i64)> = wanted
+                // The ids in `row_id_start..row_id_start + rows`, found in
+                // `sorted` by bisection, so a file costs nothing per id it
+                // cannot hold.
+                let first = sorted.partition_point(|row_id| *row_id < row_id_start);
+                let candidates: Vec<(i64, i64)> = sorted[first..]
                     .iter()
-                    .filter_map(|row_id| {
+                    .map_while(|row_id| {
                         let position = row_id.checked_sub(row_id_start)?;
-                        (0..rows).contains(&position).then_some((position, *row_id))
+                        (position < rows).then_some((position, *row_id))
                     })
                     .collect();
                 // A merge of adjacent files keeps positional row ids but holds
@@ -524,7 +610,7 @@ impl DuckLakeTable {
             },
             Some(RowIdLayout::Embedded) => {
                 let partial = file.partial_max.is_some_and(|max| max > snapshot_id);
-                self.embedded_rows_matching(state, file, wanted, partial, accounting)
+                self.embedded_rows_matching(state, file, wanted, sorted, partial, accounting)
                     .await
                     .map_err(df_error)?
                     .unwrap_or_default()
@@ -557,14 +643,6 @@ impl DuckLakeTable {
         Ok(candidates
             .into_iter()
             .filter(|(position, _)| !deleted.contains(position))
-            .map(|(position, row_id)| RowIdLocation {
-                row_id,
-                location: RowLocation::File {
-                    data_file_id: file.data_file_id,
-                    path: file.file.path.clone(),
-                    position,
-                },
-            })
             .collect())
     }
 

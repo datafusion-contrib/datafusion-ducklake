@@ -532,6 +532,26 @@ impl FileDeletions {
         }
     }
 
+    /// The bytes of positions these deletions hold until they are
+    /// committed: the inlined ones, and the replaced and new positions of the
+    /// delete files they rewrite, which a retried commit dates again.
+    pub(crate) fn held_bytes(&self) -> usize {
+        let inlined: usize = self
+            .inlined
+            .iter()
+            .map(|delete| delete.positions.capacity() * std::mem::size_of::<i64>())
+            .sum();
+        let rewritten: usize = self
+            .rewritten
+            .iter()
+            .map(|rewritten| {
+                rewritten.source.existing.capacity() * std::mem::size_of::<(i64, i64)>()
+                    + rewritten.source.positions.capacity() * std::mem::size_of::<i64>()
+            })
+            .sum();
+        inlined + rewritten
+    }
+
     /// Add `other`'s deletions to these.
     pub(crate) fn absorb(&mut self, other: FileDeletions) {
         self.positional.extend(other.positional);

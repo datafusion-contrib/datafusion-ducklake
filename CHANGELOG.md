@@ -24,6 +24,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   matches at a time (128 MiB) and the buffer of matched positions it keeps before spilling
   (32 MiB); `KeyedMutation::memory_bound` gives their sum. The options do not apply to the methods
   that take batches.
+- `KeyedMutation::delete_rowids_from`: `DuckLakeTable::delete_rowids` of rowids read from an
+  execution plan of one `Int64` column, in bounded memory. The ids are sorted by the same spilling
+  sort, located a chunk at a time (each chunk reading only the files whose rowid range may hold its
+  ids), and the positions found logged and recorded as the keyed `_from` methods record theirs; the
+  outcome and the catalog rows are those of `delete_rowids` over the same ids. A NULL id, or a plan
+  that is not one `Int64` column, is refused with `InvalidConfig` before anything is written.
 
 ### Deprecated
 
@@ -31,6 +37,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `DuckLakeTableWriter::write_delete_file` no longer records them.
 
 ### Changed
+
+- **BREAKING** (behaviour): keyed mutations take what they hold outside their batches from the
+  session's memory pool (the runtime's `memory_pool`) as it grows, and give it back as they let
+  go: every byte their sort reserves (its threshold, `KeyedMutationOptions::sort_memory_bytes`,
+  raised for a wide staged row, is a spill threshold, not memory set aside), the chunk of keys
+  being matched, the buffer and the runs of matched positions, what recording a data file's
+  deletions holds and what the deletions keep until the commit, and the matched inlined rows. A
+  reservation the pool refuses fails the mutation with DataFusion's `ResourcesExhausted`, its
+  chain kept, before anything is committed; the methods taking batches are charged the same way
+  for the positions they hold and record. The position buffer spills when the pool refuses it
+  room, at most 32 runs of positions are read back at once (more are merged first), a data file
+  whose recording the pool refuses waits for the files in flight, and a staged batch is cut into
+  the sort's pieces as the sort reads them rather than all at once. `KeyedMutation::memory_bound`
+  is the sum of the configured sizes and no longer presented as a bound.
 
 - **BREAKING** (behaviour): `update_by_keys` writes each new row version as it is matched rather
   than collecting them all first, so the versions are in the order the batches of the files read

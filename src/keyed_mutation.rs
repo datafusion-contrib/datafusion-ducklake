@@ -63,9 +63,11 @@
 //!
 //! The `_from` methods ([`KeyedMutation::delete_by_keys_from`],
 //! [`KeyedMutation::update_by_keys_from`],
-//! [`KeyedMutation::upsert_by_keys_from`]) read the staged rows from an
-//! execution plan as they are needed, and hold a bounded part of them and of
-//! the table at a time, whatever their size ([`KeyedMutationOptions`],
+//! [`KeyedMutation::upsert_by_keys_from`], and
+//! [`KeyedMutation::delete_rowids_from`], whose staged keys are rowids) read
+//! the staged rows from an execution plan as they are needed, and hold a
+//! bounded part of them and of the table at a time, whatever their size
+//! ([`KeyedMutationOptions`],
 //! [`KeyedMutation::memory_bound`]); the rest is on local disk, under the
 //! session's disk manager, which they need. The options change neither the
 //! rows a mutation matches, deletes, updates or appends, nor how it records
@@ -74,14 +76,11 @@
 //! - The staged keys are sorted, with a sort that spills past
 //!   [`sort_memory_bytes`](KeyedMutationOptions::sort_memory_bytes), which
 //!   also brings the rows staged with one key together. An update sorts its
-//!   staged rows whole; a delete or an upsert only their keys. The sort's
-//!   memory is a pool of the mutation's own: the session's memory pool sees
-//!   none of it, so a host that admits work by memory counts
-//!   [`KeyedMutation::memory_bound`] for the mutation. A sort holds its
-//!   widest piece several times over, so a piece of staged rows of more
+//!   staged rows whole; a delete or an upsert only their keys. A sort holds
+//!   its widest piece several times over, so a piece of staged rows of more
 //!   than an eighth of `sort_memory_bytes` (a single wide row, or a run of
 //!   rows much wider than their batch's average, which a batch is cut by)
-//!   raises the sort's memory to eight times the piece.
+//!   raises the sort's threshold to eight times the piece.
 //! - The sorted keys are matched against the table a chunk of at most
 //!   [`key_chunk_bytes`](KeyedMutationOptions::key_chunk_bytes) at a time.
 //!   Files are pruned by the catalog statistics of the key columns (each key
@@ -96,10 +95,19 @@
 //!   existing deletions (its delete file, whole) once per chunk. The table's
 //!   inlined rows are read once per chunk too. With staged keys that fit one
 //!   chunk, which the default size makes the common case, every file is read
-//!   once.
+//!   once. A delete by rowid locates a chunk's ids as
+//!   [`DuckLakeTable::locate_rowids`] does instead: a file whose rows take
+//!   their `rowid` from position by arithmetic, reading only its deletions
+//!   of the rows its range holds; of a file that embeds them, only the row
+//!   groups and pages whose `rowid` statistics may hold one of the ids, and
+//!   nothing when its footer's bounds hold none. Each file's footer is read
+//!   once per table, not per chunk.
 //! - The positions matched are logged, spilling past
-//!   [`position_buffer_bytes`](KeyedMutationOptions::position_buffer_bytes),
-//!   and recorded one data file at a time once every chunk is matched, since
+//!   [`position_buffer_bytes`](KeyedMutationOptions::position_buffer_bytes)
+//!   or when the session's memory pool has no room for more, read back
+//!   merged at most 32 runs at a time (more are merged into longer runs
+//!   first), and recorded one data file at a time once every chunk is
+//!   matched, since
 //!   how a file's deletions are stored depends on how many of its rows the
 //!   whole mutation deletes.
 //! - Beyond those bounds, a mutation holds in proportion to the rows it
@@ -113,6 +121,11 @@
 //!   its replacement (24 bytes each, its earlier ones included), so that the
 //!   commit can date them again; and until the commit, each matched inlined
 //!   row's id and the name of its inlined table.
+//! - All of this but the batches being read and written is taken from the
+//!   session's memory pool as it grows, and a refusal fails the mutation
+//!   before anything is committed ([`KeyedMutation::memory_bound`] lists
+//!   it). `concurrency` files are recorded at once while the pool has room;
+//!   past that, fewer.
 //! - An update writes each new version as it is matched: chunk after chunk
 //!   in key order, and within a chunk in the order the batches of the files
 //!   read at once arrive. An upsert reads its staged rows a second time to
@@ -166,6 +179,7 @@ use arrow::row::{RowConverter, SortField};
 use datafusion::catalog::Session;
 use datafusion::common::ScalarValue;
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
+use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
 use datafusion::logical_expr::{ColumnarValue, Operator};
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_expr::expressions::{BinaryExpr, Column, Literal};
@@ -226,7 +240,8 @@ pub struct KeyedMutation<'a> {
 /// How much memory a keyed mutation that reads its staged rows from a plan
 /// works in ([`KeyedMutation::delete_by_keys_from`],
 /// [`KeyedMutation::update_by_keys_from`],
-/// [`KeyedMutation::upsert_by_keys_from`]). The methods taking a
+/// [`KeyedMutation::upsert_by_keys_from`],
+/// [`KeyedMutation::delete_rowids_from`]). The methods taking a
 /// `Vec<RecordBatch>` hold their rows as their caller does, and take no notice
 /// of these.
 ///
@@ -243,9 +258,10 @@ pub struct KeyedMutation<'a> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct KeyedMutationOptions {
-    /// The memory the staged keys are sorted in, and the appended rows of an
-    /// upsert whose insert sorts them; more spills to the session's disk
-    /// manager. A [`KeyedMutation::update_by_keys_from`] sorts its staged
+    /// The bytes past which the sort of the staged keys, and of the appended
+    /// rows of an upsert whose insert sorts them, spills to the session's
+    /// disk manager. The bytes the sort holds are taken from the session's
+    /// memory pool ([`KeyedMutation::memory_bound`]). A [`KeyedMutation::update_by_keys_from`] sorts its staged
     /// rows whole. A piece of staged rows of more than an eighth of this (a
     /// single wide row, or a run of rows much wider than their batch's
     /// average) raises the sort's memory to eight times the piece. A sort
@@ -294,6 +310,15 @@ impl KeyedMutationOptions {
     pub fn with_position_buffer_bytes(mut self, bytes: usize) -> Self {
         self.position_buffer_bytes = bytes;
         self
+    }
+
+    /// How the mutation sorts: spilling past `sort_memory_bytes`, every byte
+    /// it holds taken from `state`'s memory pool.
+    fn sort_memory(&self, state: &dyn Session) -> staged::SortMemory {
+        staged::SortMemory {
+            bytes: self.sort_memory_bytes,
+            pool: Some(session_pool(state)),
+        }
     }
 
     /// Refuse a size of 0, under which a mutation could hold nothing.
@@ -729,25 +754,59 @@ impl<'a> KeyedMutation<'a> {
         self
     }
 
-    /// The bytes the buffers of this mutation's `_from` methods are bounded
-    /// by under its options, whatever the staged rows and the table hold: the
-    /// sum of [`sort_memory_bytes`](KeyedMutationOptions::sort_memory_bytes),
+    /// The sum of the sizes this mutation's options configure:
+    /// [`sort_memory_bytes`](KeyedMutationOptions::sort_memory_bytes),
     /// [`key_chunk_bytes`](KeyedMutationOptions::key_chunk_bytes) and
     /// [`position_buffer_bytes`](KeyedMutationOptions::position_buffer_bytes).
-    /// The session's memory pool is charged for none of it.
     ///
-    /// Not counted, as they follow the session and the table rather than the
+    /// It is not a bound on what the mutation holds. The sort spills at
+    /// `sort_memory_bytes` but raises that threshold to hold its widest piece
+    /// of staged rows, and what the mutation holds beyond the three sizes
+    /// grows with the matched positions of the largest data file, the runs
+    /// read back, the deletions kept until the commit and the matched inlined
+    /// rows. Everything the mutation holds in these is instead taken, as it
+    /// grows, from the session's memory pool (the runtime's `memory_pool`),
+    /// and given back as it lets go:
+    ///
+    /// - every byte the sort reserves, its spillable buffer and its merge
+    ///   workspace as two consumers of the pool, as DataFusion's own sort
+    ///   takes them; a growth the sort takes without asking (for a batch
+    ///   already in memory) is taken past the pool's limit if need be, as
+    ///   DataFusion's sort takes it;
+    /// - the estimated bytes of the chunk of staged keys being matched;
+    /// - the buffer of matched positions, 16 bytes a position, before it
+    ///   grows (a growth the pool refuses spills the buffer instead);
+    /// - 128 KiB for each run of matched positions read back, at most 32 at
+    ///   once (more are merged into longer runs first), and a block written
+    ///   while they are merged;
+    /// - while a data file's deletions are recorded: its matched positions
+    ///   (8 bytes each), its delete file's deletions and, for a merged file,
+    ///   the positions of its later rows, each as its hash table holds them,
+    ///   and the positions the deletions copy (16 bytes each, its delete
+    ///   file's included); of these, what the deletions keep until the
+    ///   commit stays taken until the mutation returns;
+    /// - the matched inlined rows' ids and table names, until it returns.
+    ///
+    /// Not taken, as they follow the session and the table rather than the
     /// staged rows: the batches of the files read at once (the session's
     /// batch size and file split, times `concurrency`) and the positions
-    /// matched in each of those files, the staged batch being read, 128 KiB
-    /// for each run of matched positions read back (one run per
-    /// `position_buffer_bytes` of them), the Parquet writer's row groups and
-    /// uploads, new rows at most the table's `data_inlining_row_limit` (held
-    /// to be inlined), the catalog rows of the files that match, the existing
-    /// deletions of the files an update reads at once, and the table's
-    /// inlined rows and inlined deletions, which are read whole. A staged row
-    /// of more than an eighth of `sort_memory_bytes` raises the sort's share
-    /// to eight times the row.
+    /// matched in each while it is read, the staged batch being read, the
+    /// Parquet writer's row groups and uploads, new rows at most the table's
+    /// `data_inlining_row_limit` (held to be inlined), the catalog rows of
+    /// the files that match, the existing deletions of the files an update
+    /// reads at once, and the table's inlined rows and inlined deletions,
+    /// which are read whole.
+    ///
+    /// A reservation the pool refuses fails the mutation before anything is
+    /// committed, with DataFusion's
+    /// [`ResourcesExhausted`](DataFusionError::ResourcesExhausted) (as
+    /// [`DuckLakeError::DataFusion`], its chain kept) under a message saying
+    /// what the memory was for; delete files already written are removed. A
+    /// sort the pool refuses spills first, and fails only when spilling does
+    /// not make room. A data file whose recording the pool refuses while
+    /// others are being recorded waits for them to finish and is tried again;
+    /// alone, it fails. The pool is not a hard bound: it shares memory as
+    /// its own rules do, and a refusal may clear once other work lets go.
     pub fn memory_bound(&self) -> usize {
         self.options
             .sort_memory_bytes
@@ -766,10 +825,10 @@ impl<'a> KeyedMutation<'a> {
     ) -> crate::Result<KeyedMutationResult> {
         let context = self.context(state)?;
         let keys = context.conform(&keys, &context.key_indices, false)?;
-        let mut matched = Matched::held();
+        let mut matched = Matched::held(state);
         self.match_chunk(&context, state, &keys, &mut matched)
             .await?;
-        self.delete_matched(&context, state, matched).await
+        self.delete_matched(&context, state, matched, true).await
     }
 
     /// [`Self::delete_by_keys`] of the rows `keys` returns, read as they are
@@ -794,23 +853,206 @@ impl<'a> KeyedMutation<'a> {
                 .await?;
         }
         drop(keys);
-        self.delete_matched(&context, state, matched).await
+        self.delete_matched(&context, state, matched, true).await
     }
 
-    /// Record and commit the deletion of the rows `matched` logs.
+    /// [`DuckLakeTable::delete_rowids`] of the ids `row_ids` returns, read as
+    /// they are needed rather than held: delete the live rows with those
+    /// `rowid`s at the table's snapshot, wherever they live. Inlined rows are
+    /// ended and Parquet rows deleted as
+    /// [`DuckLakeTable::delete_positions`] deletes them, in one snapshot.
+    /// Ids no live row has are ignored, and an id given more than once
+    /// deletes its row once; when none matches, nothing is committed and
+    /// `snapshot_id` is `None`.
+    ///
+    /// `row_ids` has one column, taken by position (any name; `rowid` by
+    /// convention), of type `Int64`. A plan of another number of columns, or
+    /// whose column is of another type, is refused with
+    /// [`DuckLakeError::InvalidConfig`] before it is run; a NULL id is
+    /// refused with it too, before anything is written. The mutation's key
+    /// columns are not read: start it from
+    /// [`DuckLakeTable::keyed_mutation`] with none.
+    ///
+    /// `row_ids` is executed once. The ids are sorted as the `_from` methods
+    /// sort staged keys and located a chunk of
+    /// [`key_chunk_bytes`](KeyedMutationOptions::key_chunk_bytes) at a time:
+    /// each chunk reads the catalog's inlined rows and file listing again, at
+    /// the table's snapshot, and of the data files only those whose `rowid`
+    /// range may hold one of the chunk's ids, as
+    /// [`DuckLakeTable::locate_rowids`] reads them. The positions found are
+    /// logged and recorded one data file at a time once every chunk is
+    /// located. See the [module docs](self#cost) for what the mutation holds
+    /// in memory, and for the session's disk manager it needs.
+    pub async fn delete_rowids_from(
+        self,
+        state: &dyn Session,
+        row_ids: Arc<dyn ExecutionPlan>,
+    ) -> crate::Result<KeyedMutationResult> {
+        let mutation = KeyedMutation {
+            table: self.table,
+            key_columns: Vec::new(),
+            concurrency: self.concurrency,
+            by_position: true,
+            options: self.options,
+        };
+        let context = mutation.planned_context(state)?;
+        let schema = row_ids.schema();
+        if schema.fields().len() != 1 {
+            return Err(DuckLakeError::InvalidConfig(format!(
+                "a delete by rowid reads one Int64 rowid column, the plan has {} columns",
+                schema.fields().len()
+            )));
+        }
+        let data_type = schema.field(0).data_type();
+        if data_type != &DataType::Int64 {
+            return Err(DuckLakeError::InvalidConfig(format!(
+                "the rowid column must be Int64, got {data_type}"
+            )));
+        }
+        let staged = Arc::new(Schema::new(vec![
+            crate::row_id::rowid_field().with_nullable(true),
+        ]));
+        let source = Arc::new(staged::StagedSource::new(row_ids, vec![0], staged));
+        let mut ids = staged::SortedKeys::new(staged::KeySort {
+            source,
+            session: state.task_ctx(),
+            key_columns: vec![0],
+            carried: vec![0],
+            not_null: None,
+            null_key: Some("the rowid column holds a NULL".to_string()),
+            sort_memory: mutation.options.sort_memory(state),
+            chunk_bytes: mutation.options.key_chunk_bytes,
+        })
+        .await?;
+        let mut matched = Matched::spilling(state, &mutation.options);
+        while let Some(chunk) = ids.next_chunk().await? {
+            mutation
+                .locate_rowid_chunk(state, &chunk, &mut matched)
+                .await?;
+        }
+        drop(ids);
+        // The positions located are live rows at the table's snapshot:
+        // already cleared of the rows deleted, and of those inserted after
+        // it.
+        mutation
+            .delete_matched(&context, state, matched, false)
+            .await
+    }
+
+    /// Log the live rows whose `rowid` is in `chunk` (batches of one `Int64`
+    /// column, no NULL) to `matched`: per data file whose `rowid` range may
+    /// hold one, the positions of those rows, and the visible inlined rows
+    /// with one. The table's inlined rows and files are read in one
+    /// consistent read of the catalog, at its snapshot
+    /// ([`DuckLakeTable::rowid_sources`]), so no row of the chunk is missed
+    /// or found twice by a flush or merge between the reads; one between two
+    /// chunks' reads conflicts at the commit, as it does for the keyed
+    /// methods.
+    async fn locate_rowid_chunk(
+        &self,
+        state: &dyn Session,
+        chunk: &[RecordBatch],
+        matched: &mut Matched,
+    ) -> crate::Result<()> {
+        let mut sorted: Vec<i64> = Vec::new();
+        for batch in chunk {
+            let ids = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<arrow::array::Int64Array>()
+                .ok_or_else(|| {
+                    DuckLakeError::Internal(format!(
+                        "a chunk of rowids is {}, not Int64",
+                        batch.column(0).data_type()
+                    ))
+                })?;
+            sorted.extend(ids.iter().flatten());
+        }
+        sorted.sort_unstable();
+        sorted.dedup();
+        if sorted.is_empty() {
+            return Ok(());
+        }
+        let wanted: std::collections::HashSet<i64> = sorted.iter().copied().collect();
+        let table = self.table;
+        let sources = table.rowid_sources()?;
+        for rows in &sources.inlined {
+            for row_id in &rows.row_ids {
+                if wanted.contains(row_id) {
+                    matched.inlined_rows.push(InlinedRowRef {
+                        table_name: rows.table_name.clone(),
+                        row_id: *row_id,
+                    });
+                }
+            }
+        }
+        matched.charge_inlined()?;
+        let snapshot_id = table.snapshot_id();
+        let (wanted, sorted, inlined_deletes) = (&wanted, &sorted, &sources.inlined_deletes);
+        type Found = (DuckLakeTableFile, Vec<i64>);
+        let pending: Vec<BoxFuture<'_, crate::Result<Found>>> = sources
+            .files
+            .into_iter()
+            .map(|file| {
+                let pending: BoxFuture<'_, crate::Result<Found>> = Box::pin(async move {
+                    let accounting = crate::rowid_lookup::RowIdReadAccounting::new(None);
+                    let located = table
+                        .locate_positions_in_file(
+                            state,
+                            &file,
+                            wanted,
+                            sorted,
+                            inlined_deletes.get(&file.data_file_id),
+                            snapshot_id,
+                            &accounting,
+                        )
+                        .await?;
+                    let mut positions: Vec<i64> =
+                        located.into_iter().map(|(position, _)| position).collect();
+                    positions.sort_unstable();
+                    Ok((file, positions))
+                });
+                pending
+            })
+            .collect();
+        // A file's positions are logged as its read ends, so only the files
+        // being read hold theirs.
+        let mut reads = futures::stream::iter(pending).buffer_unordered(self.concurrency(state));
+        while let Some(found) = reads.next().await {
+            let (file, positions) = found?;
+            if positions.is_empty() {
+                continue;
+            }
+            matched
+                .log
+                .append(file.data_file_id, positions)
+                .await
+                .map_err(from_df)?;
+            matched.files.entry(file.data_file_id).or_insert(file);
+        }
+        Ok(())
+    }
+
+    /// Record and commit the deletion of the rows `matched` logs. With
+    /// `filter`, the positions logged are first cleared of the rows that are
+    /// not live ([`Self::record_matches`]).
     async fn delete_matched(
         &self,
         context: &MutationContext,
         state: &dyn Session,
         matched: Matched,
+        filter: bool,
     ) -> crate::Result<KeyedMutationResult> {
+        // The inlined rows stay charged to the caller's pool until the
+        // mutation returns.
         let Matched {
             log,
             files,
             inlined_rows,
+            inlined_reservation: _inlined_reservation,
         } = matched;
         let recorded = self
-            .record_matches(context, state, log, &files, true)
+            .record_matches(context, state, log, &files, filter)
             .await?;
         if let Some(error) = recorded.failure {
             context
@@ -860,7 +1102,7 @@ impl<'a> KeyedMutation<'a> {
         if rows_inserted == 0 {
             return Ok(KeyedMutationResult::default());
         }
-        let mut matched = Matched::held();
+        let mut matched = Matched::held(state);
         self.match_chunk(&context, state, &rows, &mut matched)
             .await?;
         let data = context
@@ -942,10 +1184,13 @@ impl<'a> KeyedMutation<'a> {
                 .collect(),
             _ => Vec::new(),
         };
+        // The inlined rows stay charged to the caller's pool until the
+        // mutation returns.
         let Matched {
             log,
             files,
             inlined_rows,
+            inlined_reservation: _inlined_reservation,
         } = matched;
         // Until the transaction takes `data`'s files and the delete files
         // written here over, a failure removes them.
@@ -998,7 +1243,7 @@ impl<'a> KeyedMutation<'a> {
         let context = self.context(state)?;
         let all: Vec<usize> = (0..context.physical_schema.fields().len()).collect();
         let rows = context.conform(&rows, &all, true)?;
-        let mut matched = Matched::held();
+        let mut matched = Matched::held(state);
         let mut sink = VersionSink::new(&context);
         if let Err(error) = self
             .update_chunk(&context, state, &rows, &mut matched, &mut sink)
@@ -1060,10 +1305,13 @@ impl<'a> KeyedMutation<'a> {
         if rows_updated == 0 {
             return Ok(KeyedMutationResult::default());
         }
+        // The inlined rows stay charged to the caller's pool until the
+        // mutation returns.
         let Matched {
             log,
             files,
             inlined_rows,
+            inlined_reservation: _inlined_reservation,
         } = matched;
         // The positions were matched against each file's deletions, so they
         // are recorded as they are.
@@ -1110,7 +1358,8 @@ impl<'a> KeyedMutation<'a> {
             key_columns,
             carried,
             not_null,
-            sort_memory_bytes: self.options.sort_memory_bytes,
+            null_key: None,
+            sort_memory: self.options.sort_memory(state),
             chunk_bytes: self.options.key_chunk_bytes,
         })
         .await
@@ -1295,7 +1544,7 @@ impl<'a> KeyedMutation<'a> {
                 }
             }
         }
-        Ok(())
+        matched.charge_inlined()
     }
 
     /// Write to `sink` the new version of every live row whose key is in
@@ -1337,6 +1586,7 @@ impl<'a> KeyedMutation<'a> {
                 matched.inlined_rows.extend(superseded);
             }
         }
+        matched.charge_inlined()?;
 
         // The files are read `concurrency` at a time; each batch's new
         // versions go to the sink as they are built, so none are held per
@@ -1481,6 +1731,7 @@ impl<'a> KeyedMutation<'a> {
             deletions: FileDeletions::default(),
             rows: 0,
             failure: None,
+            held: Vec::new(),
         };
         if files.is_empty() {
             return Ok(recorded);
@@ -1492,78 +1743,74 @@ impl<'a> KeyedMutation<'a> {
             HashMap::new()
         };
         let inlined_deletes = &inlined_deletes;
-        let mut merged = log.into_merged().map_err(from_df)?;
+        let mut merged = log.into_merged().await.map_err(from_df)?;
         let concurrency = self.concurrency(state);
         let mut in_flight: futures::stream::FuturesUnordered<
-            BoxFuture<'_, DataFusionResult<(FileDeletions, u64)>>,
+            BoxFuture<'_, DataFusionResult<FileRecording>>,
         > = futures::stream::FuturesUnordered::new();
+        // Files whose recording the session's pool refused while others were
+        // in flight, to try again once fewer are; and a file the pool refused
+        // while its positions were read back, to read on from.
+        let mut refused: std::collections::VecDeque<position_log::FilePositions> =
+            std::collections::VecDeque::new();
+        let mut partial: Option<position_log::FilePositions> = None;
         let mut exhausted = false;
         loop {
-            while !exhausted && recorded.failure.is_none() && in_flight.len() < concurrency {
-                let (data_file_id, mut positions) = match merged.next_file().await {
-                    Ok(Some(next)) => next,
-                    Ok(None) => {
-                        exhausted = true;
-                        break;
-                    },
-                    Err(error) => {
-                        recorded.failure = Some(from_df(error));
-                        break;
+            while recorded.failure.is_none() && in_flight.len() < concurrency {
+                let next = match refused.pop_front() {
+                    Some(file) => file,
+                    None if exhausted => break,
+                    None => match merged.next_file(partial.take()).await {
+                        Ok(position_log::NextFile::File(next)) => next,
+                        Ok(position_log::NextFile::Done) => {
+                            exhausted = true;
+                            break;
+                        },
+                        Ok(position_log::NextFile::Refused(read, error)) => {
+                            // Read on once a file in flight lets go of its
+                            // memory; with none in flight, nothing will.
+                            if in_flight.is_empty() {
+                                recorded.failure = Some(from_df(error));
+                            } else {
+                                partial = Some(read);
+                            }
+                            break;
+                        },
+                        Err(error) => {
+                            recorded.failure = Some(from_df(error));
+                            break;
+                        },
                     },
                 };
-                let Some(file) = files.get(&data_file_id) else {
+                let Some(file) = files.get(&next.data_file_id) else {
                     recorded.failure = Some(DuckLakeError::Internal(format!(
-                        "matched data file {data_file_id} is not a file of the table's read"
+                        "matched data file {} is not a file of the table's read",
+                        next.data_file_id
                     )));
                     break;
                 };
-                in_flight.push(Box::pin(async move {
-                    let existing = if filter
-                        || needs_existing_deletes(file, positions.len(), context.inline_limit)
-                    {
-                        match &file.delete_file {
-                            Some(delete_file) => {
-                                table.read_delete_file_entries(state, delete_file).await?
-                            },
-                            None => HashMap::new(),
-                        }
-                    } else {
-                        HashMap::new()
-                    };
-                    if filter {
-                        // A merged file read before its `partial_max` holds
-                        // rows of later snapshots, which are not rows of the
-                        // table here, as the scan leaves them out.
-                        let later = table.positions_inserted_later(state, file).await?;
-                        let inlined = inlined_deletes.get(&data_file_id);
-                        positions.retain(|position| {
-                            !later.contains(position)
-                                && !existing.contains_key(position)
-                                && !inlined.is_some_and(|set| set.contains(position))
-                        });
-                    }
-                    let rows = positions.len() as u64;
-                    let mut deletions = FileDeletions::dated(commit_snapshot);
-                    deletions
-                        .record(
-                            table,
-                            &context.table_writer,
-                            &context.schema_name,
-                            &context.table_name,
-                            &DeletionTarget::of_file(file, &existing),
-                            positions,
-                            context.inline_limit,
-                            context.base_snapshot,
-                        )
-                        .await?;
-                    Ok((deletions, rows))
-                }));
+                let alone = in_flight.is_empty();
+                in_flight.push(Box::pin(self.record_file(
+                    context,
+                    state,
+                    file,
+                    next,
+                    filter.then_some(inlined_deletes),
+                    commit_snapshot,
+                    alone,
+                )));
             }
             match in_flight.next().await {
-                Some(Ok((deletions, rows))) => {
+                Some(Ok(FileRecording::Recorded {
+                    deletions,
+                    rows,
+                    held,
+                })) => {
                     recorded.deletions.absorb(deletions);
                     recorded.rows += rows;
+                    recorded.held.push(held);
                 },
+                Some(Ok(FileRecording::Refused(file))) => refused.push_back(file),
                 Some(Err(error)) => {
                     recorded.failure = recorded.failure.or(Some(from_df(error)));
                 },
@@ -1571,6 +1818,114 @@ impl<'a> KeyedMutation<'a> {
             }
         }
         Ok(recorded)
+    }
+
+    /// Record the deletion of `found`'s positions of `file`, with `filter`'s
+    /// inlined deletions when the positions are to be cleared of the rows
+    /// that are not live ([`Self::record_matches`]).
+    ///
+    /// What the recording holds is taken from the session's pool before it
+    /// is held, under `found`'s reservation: the delete map read, the set of
+    /// later rows, and the positions the deletions copy or keep until the
+    /// commit, which stay taken in the reservation returned. A charge the pool
+    /// refuses before anything is written gives the positions back to be
+    /// recorded again once fewer files are in flight, unless this file was
+    /// `alone`, when nothing would give memory back and the refusal fails it.
+    #[allow(clippy::too_many_arguments)]
+    async fn record_file(
+        &self,
+        context: &MutationContext,
+        state: &dyn Session,
+        file: &DuckLakeTableFile,
+        found: position_log::FilePositions,
+        filter: Option<&HashMap<i64, std::collections::HashSet<i64>>>,
+        commit_snapshot: i64,
+        alone: bool,
+    ) -> DataFusionResult<FileRecording> {
+        let table = self.table;
+        let position_log::FilePositions {
+            data_file_id,
+            mut positions,
+            reservation,
+        } = found;
+        // The bytes taken here beyond the positions, given back on a refusal
+        // so the positions go back with only their own.
+        let own = reservation.size();
+        let refused = |error: DataFusionError, positions: Vec<i64>| {
+            if alone {
+                return Err(position_log::refused(
+                    error,
+                    "a data file's deletions as it records them",
+                ));
+            }
+            reservation.shrink(reservation.size() - own);
+            Ok(FileRecording::Refused(position_log::FilePositions {
+                data_file_id,
+                positions,
+                reservation: reservation.new_empty(),
+            }))
+        };
+        let existing = if filter.is_some()
+            || needs_existing_deletes(file, positions.len(), context.inline_limit)
+        {
+            match &file.delete_file {
+                Some(delete_file) => table.read_delete_file_entries(state, delete_file).await?,
+                None => HashMap::new(),
+            }
+        } else {
+            HashMap::new()
+        };
+        let entry = std::mem::size_of::<(i64, Option<i64>)>();
+        if let Err(error) = reservation.try_grow(map_bytes(existing.capacity(), entry)) {
+            return refused(error, positions);
+        }
+        if let Some(inlined_deletes) = filter {
+            // A merged file read before its `partial_max` holds rows of later
+            // snapshots, which are not rows of the table here, as the scan
+            // leaves them out.
+            let later = table.positions_inserted_later(state, file).await?;
+            if let Err(error) =
+                reservation.try_grow(map_bytes(later.capacity(), std::mem::size_of::<i64>()))
+            {
+                return refused(error, positions);
+            }
+            let inlined = inlined_deletes.get(&data_file_id);
+            positions.retain(|position| {
+                !later.contains(position)
+                    && !existing.contains_key(position)
+                    && !inlined.is_some_and(|set| set.contains(position))
+            });
+        }
+        let rows = positions.len() as u64;
+        // What the deletions copy the positions into, and what they keep
+        // until the commit: the positions inlined, or a rewritten delete
+        // file's old and new positions with their snapshots.
+        let copied = positions.len() * std::mem::size_of::<(i64, i64)>()
+            + existing.len() * std::mem::size_of::<(i64, i64)>();
+        if let Err(error) = reservation.try_grow(copied) {
+            return refused(error, positions);
+        }
+        let mut deletions = FileDeletions::dated(commit_snapshot);
+        deletions
+            .record(
+                table,
+                &context.table_writer,
+                &context.schema_name,
+                &context.table_name,
+                &DeletionTarget::of_file(file, &existing),
+                positions,
+                context.inline_limit,
+                context.base_snapshot,
+            )
+            .await?;
+        // What the deletions keep stays taken until the mutation returns;
+        // the rest is given back as `reservation` drops.
+        let held = reservation.split(deletions.held_bytes().min(reservation.size()));
+        Ok(FileRecording::Recorded {
+            deletions,
+            rows,
+            held,
+        })
     }
 
     /// The staged rows of `source` as one staged write's data, stored as an
@@ -1642,7 +1997,7 @@ impl<'a> KeyedMutation<'a> {
                 rows,
                 &session,
                 sort_keys.clone(),
-                self.options.sort_memory_bytes,
+                &self.options.sort_memory(state),
             )
             .await?
         };
@@ -1852,16 +2207,19 @@ struct Matched {
     files: HashMap<i64, DuckLakeTableFile>,
     /// The matched inlined rows.
     inlined_rows: Vec<InlinedRowRef>,
+    /// Their bytes in the caller's pool, when given.
+    inlined_reservation: Option<MemoryReservation>,
 }
 
 impl Matched {
     /// For a mutation whose caller holds its staged rows: the positions are
-    /// held too.
-    fn held() -> Self {
+    /// held too, taken from `state`'s memory pool.
+    fn held(state: &dyn Session) -> Self {
         Self {
-            log: position_log::PositionLog::held(),
+            log: position_log::PositionLog::held(session_pool(state)),
             files: HashMap::new(),
             inlined_rows: Vec::new(),
+            inlined_reservation: Some(inlined_reservation(state)),
         }
     }
 
@@ -1872,11 +2230,55 @@ impl Matched {
             log: position_log::PositionLog::new(
                 Arc::clone(&state.runtime_env().disk_manager),
                 options.position_buffer_bytes,
+                session_pool(state),
             ),
             files: HashMap::new(),
             inlined_rows: Vec::new(),
+            inlined_reservation: Some(inlined_reservation(state)),
         }
     }
+
+    /// Take the matched inlined rows' bytes from the session's pool as they
+    /// now stand.
+    fn charge_inlined(&self) -> crate::Result<()> {
+        let Some(reservation) = &self.inlined_reservation else {
+            return Ok(());
+        };
+        let bytes = self.inlined_rows.capacity() * std::mem::size_of::<InlinedRowRef>()
+            + self
+                .inlined_rows
+                .iter()
+                .map(|row| row.table_name.capacity())
+                .sum::<usize>();
+        reservation
+            .try_resize(bytes)
+            .map_err(|error| position_log::refused(error, "its matched inlined rows"))
+            .map_err(DuckLakeError::DataFusion)
+    }
+}
+
+/// The memory pool of `state`, which a keyed mutation takes what it holds
+/// from.
+fn session_pool(state: &dyn Session) -> Arc<dyn MemoryPool> {
+    Arc::clone(&state.runtime_env().memory_pool)
+}
+
+/// The reservation the matched inlined rows are held under.
+fn inlined_reservation(state: &dyn Session) -> MemoryReservation {
+    MemoryConsumer::new("keyed mutation inlined rows").register(&session_pool(state))
+}
+
+/// The outcome of [`KeyedMutation::record_file`].
+enum FileRecording {
+    Recorded {
+        deletions: FileDeletions,
+        rows: u64,
+        /// What `deletions` keep until the commit, in the session's pool.
+        held: MemoryReservation,
+    },
+    /// The session's pool had no room; the file's positions, to record
+    /// again.
+    Refused(position_log::FilePositions),
 }
 
 /// The outcome of [`KeyedMutation::record_matches`].
@@ -1887,6 +2289,15 @@ struct Recorded {
     rows: u64,
     /// The first failure, after which no further file was recorded.
     failure: Option<DuckLakeError>,
+    /// What the deletions hold until the commit, in the caller's pool
+    /// ([`KeyedMutationOptions::memory_pool`]).
+    held: Vec<MemoryReservation>,
+}
+
+/// The bytes a hash table of `capacity` entries of `entry` bytes takes: the
+/// entries and a control byte each.
+fn map_bytes(capacity: usize, entry: usize) -> usize {
+    capacity.saturating_mul(entry + 1)
 }
 
 /// Where a keyed update's new row versions (`[physical columns..., rowid]`)

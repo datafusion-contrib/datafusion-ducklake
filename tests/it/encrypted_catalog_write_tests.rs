@@ -477,3 +477,42 @@ async fn planned_keyed_mutations_act_as_batches_do() {
         .unwrap();
     assert_eq!(deleted.rows_deleted, 5);
 }
+
+/// A delete by rowid read from a plan does on an encrypted catalog what
+/// `delete_rowids` does: these rows' deletions are within the inlining limit,
+/// so they are recorded inlined and commit, as no Parquet may be written.
+/// Nothing refuses the plan for the catalog's encryption.
+#[tokio::test(flavor = "multi_thread")]
+async fn planned_rowid_deletes_act_as_held_ids_do() {
+    let ids: Vec<i64> = vec![0, 1, 2, 25, 25, 99];
+    let held = {
+        let lake = encrypted_lake(100).await;
+        let (ctx, table) = lake.table().await;
+        table.delete_rowids(&ctx.state(), &ids).await.unwrap()
+    };
+    let lake = encrypted_lake(100).await;
+    let (ctx, table) = lake.table().await;
+    let batch = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![Field::new(
+            "rowid",
+            DataType::Int64,
+            false,
+        )])),
+        vec![Arc::new(arrow::array::Int64Array::from(ids.clone()))],
+    )
+    .unwrap();
+    let plan: Arc<dyn datafusion::physical_plan::ExecutionPlan> =
+        datafusion::datasource::memory::MemorySourceConfig::try_new_exec(
+            &[vec![batch.clone()]],
+            batch.schema(),
+            None,
+        )
+        .unwrap();
+    let planned = table
+        .keyed_mutation(&[])
+        .delete_rowids_from(&ctx.state(), plan)
+        .await
+        .unwrap();
+    assert_eq!(planned.rows_deleted, 4);
+    assert_eq!(planned, held);
+}

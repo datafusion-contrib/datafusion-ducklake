@@ -3843,7 +3843,8 @@ impl DuckLakeTable {
         Ok(deleted)
     }
 
-    /// The rows of `table_file` whose embedded rowid is one of `wanted`, as
+    /// The rows of `table_file` whose embedded rowid is one of `wanted`
+    /// (`sorted` holds the same ids, ascending and distinct), as
     /// `(position, embedded rowid, embedded snapshot)`, or `None` when the
     /// file embeds no row ids. With `with_snapshot` (a partial file read at a
     /// snapshot before its last), the snapshot is read too, a NULL one as
@@ -3858,6 +3859,7 @@ impl DuckLakeTable {
         state: &dyn Session,
         table_file: &DuckLakeTableFile,
         wanted: &HashSet<i64>,
+        sorted: &[i64],
         with_snapshot: bool,
         accounting: &crate::rowid_lookup::RowIdReadAccounting<'_>,
     ) -> DataFusionResult<Option<Vec<(i64, i64, Option<i64>)>>> {
@@ -3868,15 +3870,13 @@ impl DuckLakeTable {
         if with_snapshot && file_cfg.embedded_snapshot_parquet_name.is_none() {
             return Err(missing_snapshot_column(table_file, self.snapshot_id));
         }
-        let mut sorted: Vec<i64> = wanted.iter().copied().collect();
-        sorted.sort_unstable();
         if let Some((min, max)) = file_cfg.embedded_row_id_bounds
-            && !any_id_within(&sorted, min, max)
+            && !any_id_within(sorted, min, max)
         {
             return Ok(Some(Vec::new()));
         }
         let selection = self
-            .embedded_row_id_candidates(state, &table_file.file, &sorted)
+            .embedded_row_id_candidates(state, &table_file.file, sorted)
             .await?;
         if selection
             .as_ref()
