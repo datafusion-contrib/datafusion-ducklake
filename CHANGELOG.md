@@ -63,10 +63,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- A merge's read-ahead (`MergeOptions::read_ahead_partitions`) is bounded by a `FairSpillPool`:
-  every batch read ahead is charged to one reservation, so the pool judges the read-ahead by all
-  it holds rather than by one batch, and refuses it, falling back to sequential reads, when it
-  would pass the consumer's share. (#462)
+- The read-ahead of a merge (`MergeOptions::read_ahead_partitions`) and of a delete rewrite is
+  bounded by a `FairSpillPool`: every batch read ahead is charged to one reservation, so the pool
+  judges the read-ahead by all it holds rather than by one batch, and refuses it, falling back to
+  sequential reads, when it would pass the consumer's share. (#462)
 
 ## [0.10.0] - 2026-12-03
 
