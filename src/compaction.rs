@@ -100,10 +100,12 @@ pub struct MergeOptions {
     /// requests are slow a larger window saves time: merging 1,000 small
     /// files with 30 ms added to each read took about 17% longer than
     /// opening every source at once with the default 2, about 5-7% longer
-    /// with 8, at the same memory, and about 50% longer with `0`; on local
-    /// storage the window cost nothing measurable. The extra time is about
-    /// one read's latency for every `read_ahead_partitions + 1` sources. Each
-    /// partition read ahead holds more of wider rows.
+    /// with 8, and about 50% longer with `0`; on local storage the window cost
+    /// nothing measurable. The extra time is about one read's latency for
+    /// every `read_ahead_partitions + 1` sources. Each partition read ahead
+    /// holds up to two decoded batches and its reader's row group, so memory
+    /// grows with the window: merging files of 4 KiB rows in 16 MiB row
+    /// groups held about 130 MiB at 2 and 245 MiB at 8.
     ///
     /// A delete rewrite takes no options: it reads its file's ranges the same
     /// way, always 2 ahead.

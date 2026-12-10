@@ -44,8 +44,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a store whose reads are slow it takes longer, since each source's first read waits for the
   window: with 30 ms added to each read, about 17% longer at the default of 2, 5-7% longer at 8,
   and about 50% longer at `0`, which now also reads a merge of files that are not rowid-adjacent
-  one source at a time; on local storage no measurable difference. A delete rewrite reads its file's ranges the same way, always
-  2 ahead; it writes the same rows in the same order as before.
+  one source at a time; on local storage no measurable difference. A delete rewrite reads its
+  file's ranges the same way, always 2 ahead; it writes the same rows in the same order as before.
 - **BREAKING** (behaviour): the `DeleteFileInfo` that `DuckLakeTableWriter::write_delete_file`
   returns carries no copy of its positions. A delete file is written with its `file_path` column
   built 64Ki rows at a time, so a statement deleting many rows of a data file holds 8 bytes a row
