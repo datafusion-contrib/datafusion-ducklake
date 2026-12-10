@@ -176,15 +176,36 @@ impl PositionLog {
     ///
     /// At most [`MERGE_FAN_IN`] runs are read back at once: more are merged
     /// into longer runs first, that many at a time. The read buffers of the
-    /// runs read at once are taken from the pool first, and the buffer keeps
-    /// its bytes there until the merge is dropped.
+    /// runs read at once ([`RUN_READ_BYTES`] each) are taken from the pool
+    /// first; when it refuses them, fewer runs are merged at a time, down to
+    /// two, so reading back needs room for two runs' buffers and a block of
+    /// positions however many runs there are. The buffer keeps its bytes in
+    /// the pool until the merge is dropped.
     pub(super) async fn into_merged(mut self) -> DataFusionResult<MergedPositions> {
-        while self.runs.len() > MERGE_FAN_IN {
-            let group: Vec<_> = self.runs.drain(..MERGE_FAN_IN).collect();
-            let merged = self.merge_runs(group).await?;
+        let mut fan_in = MERGE_FAN_IN;
+        let runs_reservation = loop {
+            if self.runs.len() <= fan_in {
+                match self.reserve_run_reads(self.runs.len()) {
+                    Ok(reservation) => break reservation,
+                    Err(_) if self.runs.len() > 2 => {
+                        fan_in = (self.runs.len() / 2).max(2);
+                        continue;
+                    },
+                    Err(error) => return Err(error),
+                }
+            }
+            let reservation = match self.reserve_merge(fan_in) {
+                Ok(reservation) => reservation,
+                Err(_) if fan_in > 2 => {
+                    fan_in = (fan_in / 2).max(2);
+                    continue;
+                },
+                Err(error) => return Err(error),
+            };
+            let group: Vec<_> = self.runs.drain(..fan_in).collect();
+            let merged = self.merge_runs(group, reservation).await?;
             self.runs.push(merged);
-        }
-        let runs_reservation = self.reserve_run_reads(self.runs.len())?;
+        };
         self.buffer.sort_unstable();
         let mut sources = Vec::with_capacity(self.runs.len() + 1);
         for run in &self.runs {
@@ -210,20 +231,28 @@ impl PositionLog {
         Ok(reservation)
     }
 
-    /// `runs` merged into one run, written a block of positions at a time.
+    /// The memory a merge of `runs` runs into one holds: their read buffers
+    /// and a block of positions written, taken from the pool.
+    fn reserve_merge(&self, runs: usize) -> DataFusionResult<MemoryReservation> {
+        let reservation = MemoryConsumer::new("keyed mutation position runs").register(&self.pool);
+        reservation
+            .try_grow(runs * RUN_READ_BYTES + WRITE_BLOCK_ENTRIES * ENTRY_BYTES)
+            .map_err(|error| refused(error, "the runs of matched positions it merges"))?;
+        Ok(reservation)
+    }
+
+    /// `runs` merged into one run, written a block of positions at a time,
+    /// in the memory `reservation` holds ([`Self::reserve_merge`]).
     async fn merge_runs(
         &self,
         runs: Vec<Arc<dyn SpillFile>>,
+        reservation: MemoryReservation,
     ) -> DataFusionResult<Arc<dyn SpillFile>> {
         let Some(disk) = &self.disk else {
             return Err(DataFusionError::Internal(
                 "a keyed mutation's held position log has no runs to merge".to_string(),
             ));
         };
-        let reservation = self.reserve_run_reads(runs.len())?;
-        reservation
-            .try_grow(WRITE_BLOCK_ENTRIES * ENTRY_BYTES)
-            .map_err(|error| refused(error, "the runs of matched positions it merges"))?;
         let file = disk.create_tmp_file("keyed mutation positions")?;
         let mut writer = Some(file.open_writer()?);
         let mut merged = MergedPositions {

@@ -777,8 +777,10 @@ impl<'a> KeyedMutation<'a> {
     /// - the buffer of matched positions, 16 bytes a position, before it
     ///   grows (a growth the pool refuses spills the buffer instead);
     /// - 128 KiB for each run of matched positions read back, at most 32 at
-    ///   once (more are merged into longer runs first), and a block written
-    ///   while they are merged;
+    ///   once (more are merged into longer runs first), and a block of 128 KiB
+    ///   written while they are merged; when the pool refuses room for 32
+    ///   runs, fewer are merged at a time, down to two, so reading back a log
+    ///   that spilled needs room for about 384 KiB however few its positions;
     /// - while a data file's deletions are recorded: its matched positions
     ///   (8 bytes each), its delete file's deletions and, for a merged file,
     ///   the positions of its later rows, each as its hash table holds them,
@@ -804,9 +806,11 @@ impl<'a> KeyedMutation<'a> {
     /// what the memory was for; delete files already written are removed. A
     /// sort the pool refuses spills first, and fails only when spilling does
     /// not make room. A data file whose recording the pool refuses while
-    /// others are being recorded waits for them to finish and is tried again;
-    /// alone, it fails. The pool is not a hard bound: it shares memory as
-    /// its own rules do, and a refusal may clear once other work lets go.
+    /// other files are being recorded keeps its positions charged and waits
+    /// until one of them is recorded, then is tried again; refused with no
+    /// other file in flight, it fails the mutation. The pool is not a hard
+    /// bound: it shares memory as its own rules do, and a refusal may clear
+    /// once other work lets go.
     pub fn memory_bound(&self) -> usize {
         self.options
             .sort_memory_bytes
@@ -1748,18 +1752,24 @@ impl<'a> KeyedMutation<'a> {
         let mut in_flight: futures::stream::FuturesUnordered<
             BoxFuture<'_, DataFusionResult<FileRecording>>,
         > = futures::stream::FuturesUnordered::new();
-        // Files whose recording the session's pool refused while others were
-        // in flight, to try again once fewer are; and a file the pool refused
-        // while its positions were read back, to read on from.
-        let mut refused: std::collections::VecDeque<position_log::FilePositions> =
+        // Files whose recording the session's pool refused while other files
+        // were in flight: `waiting` until one of those is recorded and lets go
+        // of its memory, then `ready` to be tried again. A refused file wakes
+        // none: it keeps its positions, and waking on it could pass the same
+        // refusals round the files in flight forever. While any file waits or
+        // is ready, no further file is read back, so that retries go first.
+        // And a file the pool refused while its positions were read back, to
+        // read on from once a file in flight has finished.
+        let mut waiting: Vec<position_log::FilePositions> = Vec::new();
+        let mut ready: std::collections::VecDeque<position_log::FilePositions> =
             std::collections::VecDeque::new();
         let mut partial: Option<position_log::FilePositions> = None;
         let mut exhausted = false;
         loop {
             while recorded.failure.is_none() && in_flight.len() < concurrency {
-                let next = match refused.pop_front() {
+                let next = match ready.pop_front() {
                     Some(file) => file,
-                    None if exhausted => break,
+                    None if exhausted || !waiting.is_empty() => break,
                     None => match merged.next_file(partial.take()).await {
                         Ok(position_log::NextFile::File(next)) => next,
                         Ok(position_log::NextFile::Done) => {
@@ -1789,7 +1799,6 @@ impl<'a> KeyedMutation<'a> {
                     )));
                     break;
                 };
-                let alone = in_flight.is_empty();
                 in_flight.push(Box::pin(self.record_file(
                     context,
                     state,
@@ -1797,24 +1806,40 @@ impl<'a> KeyedMutation<'a> {
                     next,
                     filter.then_some(inlined_deletes),
                     commit_snapshot,
-                    alone,
                 )));
             }
-            match in_flight.next().await {
-                Some(Ok(FileRecording::Recorded {
+            let Some(done) = in_flight.next().await else {
+                break;
+            };
+            match done {
+                Ok(FileRecording::Recorded {
                     deletions,
                     rows,
                     held,
-                })) => {
+                }) => {
+                    // It let go of what it took beyond what it keeps: the
+                    // files waiting for that may go again.
+                    ready.extend(waiting.drain(..));
                     recorded.deletions.absorb(deletions);
                     recorded.rows += rows;
                     recorded.held.push(held);
                 },
-                Some(Ok(FileRecording::Refused(file))) => refused.push_back(file),
-                Some(Err(error)) => {
+                // With no other file in flight, nothing will give memory
+                // back: the refusal fails the mutation.
+                Ok(FileRecording::Refused(file, error)) => {
+                    if in_flight.is_empty() {
+                        recorded.failure =
+                            recorded.failure.or(Some(from_df(position_log::refused(
+                                error,
+                                "a data file's deletions as it records them",
+                            ))));
+                    } else {
+                        waiting.push(file);
+                    }
+                },
+                Err(error) => {
                     recorded.failure = recorded.failure.or(Some(from_df(error)));
                 },
-                None => break,
             }
         }
         Ok(recorded)
@@ -1824,13 +1849,15 @@ impl<'a> KeyedMutation<'a> {
     /// inlined deletions when the positions are to be cleared of the rows
     /// that are not live ([`Self::record_matches`]).
     ///
-    /// What the recording holds is taken from the session's pool before it
-    /// is held, under `found`'s reservation: the delete map read, the set of
-    /// later rows, and the positions the deletions copy or keep until the
-    /// commit, which stay taken in the reservation returned. A charge the pool
-    /// refuses before anything is written gives the positions back to be
-    /// recorded again once fewer files are in flight, unless this file was
-    /// `alone`, when nothing would give memory back and the refusal fails it.
+    /// What the recording holds is taken from the session's pool under
+    /// `found`'s reservation, which already holds the positions: the delete
+    /// map and the set of later rows once they are read, before they are
+    /// used, and the positions the deletions copy or keep until the commit
+    /// before they are copied. What the deletions keep stays taken in the
+    /// reservation returned. A charge the pool refuses, which comes before
+    /// anything is written, gives the positions back with their reservation,
+    /// still holding their bytes, and the refusal ([`FileRecording::Refused`]),
+    /// for [`Self::record_matches`] to try again or fail.
     #[allow(clippy::too_many_arguments)]
     async fn record_file(
         &self,
@@ -1840,7 +1867,6 @@ impl<'a> KeyedMutation<'a> {
         found: position_log::FilePositions,
         filter: Option<&HashMap<i64, std::collections::HashSet<i64>>>,
         commit_snapshot: i64,
-        alone: bool,
     ) -> DataFusionResult<FileRecording> {
         let table = self.table;
         let position_log::FilePositions {
@@ -1848,23 +1874,21 @@ impl<'a> KeyedMutation<'a> {
             mut positions,
             reservation,
         } = found;
-        // The bytes taken here beyond the positions, given back on a refusal
-        // so the positions go back with only their own.
+        // The positions' own bytes, which go back with them on a refusal;
+        // what was taken here beyond them is given back.
         let own = reservation.size();
-        let refused = |error: DataFusionError, positions: Vec<i64>| {
-            if alone {
-                return Err(position_log::refused(
+        let refused =
+            |error: DataFusionError, positions: Vec<i64>, reservation: MemoryReservation| {
+                reservation.shrink(reservation.size() - own);
+                Ok(FileRecording::Refused(
+                    position_log::FilePositions {
+                        data_file_id,
+                        positions,
+                        reservation,
+                    },
                     error,
-                    "a data file's deletions as it records them",
-                ));
-            }
-            reservation.shrink(reservation.size() - own);
-            Ok(FileRecording::Refused(position_log::FilePositions {
-                data_file_id,
-                positions,
-                reservation: reservation.new_empty(),
-            }))
-        };
+                ))
+            };
         let existing = if filter.is_some()
             || needs_existing_deletes(file, positions.len(), context.inline_limit)
         {
@@ -1877,7 +1901,7 @@ impl<'a> KeyedMutation<'a> {
         };
         let entry = std::mem::size_of::<(i64, Option<i64>)>();
         if let Err(error) = reservation.try_grow(map_bytes(existing.capacity(), entry)) {
-            return refused(error, positions);
+            return refused(error, positions, reservation);
         }
         if let Some(inlined_deletes) = filter {
             // A merged file read before its `partial_max` holds rows of later
@@ -1887,7 +1911,7 @@ impl<'a> KeyedMutation<'a> {
             if let Err(error) =
                 reservation.try_grow(map_bytes(later.capacity(), std::mem::size_of::<i64>()))
             {
-                return refused(error, positions);
+                return refused(error, positions, reservation);
             }
             let inlined = inlined_deletes.get(&data_file_id);
             positions.retain(|position| {
@@ -1903,7 +1927,7 @@ impl<'a> KeyedMutation<'a> {
         let copied = positions.len() * std::mem::size_of::<(i64, i64)>()
             + existing.len() * std::mem::size_of::<(i64, i64)>();
         if let Err(error) = reservation.try_grow(copied) {
-            return refused(error, positions);
+            return refused(error, positions, reservation);
         }
         let mut deletions = FileDeletions::dated(commit_snapshot);
         deletions
@@ -2276,9 +2300,9 @@ enum FileRecording {
         /// What `deletions` keep until the commit, in the session's pool.
         held: MemoryReservation,
     },
-    /// The session's pool had no room; the file's positions, to record
-    /// again.
-    Refused(position_log::FilePositions),
+    /// The session's pool had no room: the file's positions, still charged,
+    /// to record again, and the refusal.
+    Refused(position_log::FilePositions, DataFusionError),
 }
 
 /// The outcome of [`KeyedMutation::record_matches`].
@@ -2289,8 +2313,8 @@ struct Recorded {
     rows: u64,
     /// The first failure, after which no further file was recorded.
     failure: Option<DuckLakeError>,
-    /// What the deletions hold until the commit, in the caller's pool
-    /// ([`KeyedMutationOptions::memory_pool`]).
+    /// What the deletions hold until the commit, in the session's memory
+    /// pool.
     held: Vec<MemoryReservation>,
 }
 

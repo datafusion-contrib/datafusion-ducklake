@@ -3744,6 +3744,8 @@ fn a_planned_rowid_delete_allocates_a_fraction_of_its_ids() {
 struct TrackingPool {
     inner: datafusion::execution::memory_pool::FairSpillPool,
     peak: AtomicUsize,
+    /// Each reservation refused: its consumer's name and the bytes asked.
+    refusals: std::sync::Mutex<Vec<(String, usize)>>,
 }
 
 impl TrackingPool {
@@ -3751,6 +3753,7 @@ impl TrackingPool {
         Arc::new(Self {
             inner: datafusion::execution::memory_pool::FairSpillPool::new(limit),
             peak: AtomicUsize::new(0),
+            refusals: std::sync::Mutex::new(Vec::new()),
         })
     }
 
@@ -3817,7 +3820,13 @@ impl datafusion::execution::memory_pool::MemoryPool for TrackingPool {
         reservation: &datafusion::execution::memory_pool::MemoryReservation,
         additional: usize,
     ) -> datafusion::error::Result<()> {
-        self.inner.try_grow(reservation, additional)?;
+        if let Err(error) = self.inner.try_grow(reservation, additional) {
+            self.refusals
+                .lock()
+                .unwrap()
+                .push((reservation.consumer().name().to_string(), additional));
+            return Err(error);
+        }
         self.note();
         Ok(())
     }
@@ -4154,4 +4163,123 @@ async fn a_large_enough_session_pool_changes_nothing() {
     );
     assert!(pool.peak() > 0);
     assert_eq!(pool.reserved(), 0);
+}
+
+/// Two Parquet files of 20,000 rows and a delete of 12,000 rows of each, its
+/// positions recorded two files at once (`concurrency` 2) or one
+/// (`concurrency` 1) on a session whose pool is swept upward from `from`
+/// bytes, a little below where the recording becomes what refuses:
+/// at each size the delete either commits what `delete_by_keys` commits, or
+/// is refused committing nothing, and the pool is empty after it. Recording
+/// a file copies its 12,000 positions (16 bytes each), which, with the
+/// positions read back, is most of what the delete holds at once.
+async fn sweep_recording(
+    concurrency: usize,
+    from: usize,
+) -> Vec<(usize, Result<KeyedMutationResult, String>, bool)> {
+    const COPY: usize = 12_000 * 16;
+    let seed = |lake: Lake| async move {
+        create(&lake, "t").await;
+        lake.append_parquet("t", &batch(0..20_000, "a")).await;
+        lake.append_parquet("t", &batch(20_000..40_000, "b")).await;
+        lake
+    };
+    let keys: Vec<i64> = (0..12_000).chain(20_000..32_000).collect();
+    let expected = {
+        let lake = seed(sqlite()(Some(3)).await).await;
+        let (ctx, table) = lake.table("t").await;
+        table
+            .keyed_mutation(&["id"])
+            .delete_by_keys(&ctx.state(), vec![batch(keys.iter().copied(), "")])
+            .await
+            .unwrap();
+        state_of(&lake, "t").await
+    };
+    let mut outcomes = Vec::new();
+    let mut limit = from;
+    while limit < 4 << 20 {
+        let lake = seed(sqlite()(Some(3)).await).await;
+        let before = state_of(&lake, "t").await;
+        let files_before = walk_files(&lake.data);
+        let pool = TrackingPool::new(limit);
+        let ctx = pool.session();
+        let table = table_in(&lake, &ctx, "t").await;
+        let outcome = table
+            .keyed_mutation(&["id"])
+            .with_concurrency(concurrency)
+            .with_options(
+                KeyedMutationOptions::default()
+                    .with_sort_memory_bytes(64 << 10)
+                    .with_key_chunk_bytes(64 << 10)
+                    .with_position_buffer_bytes(1 << 20),
+            )
+            .delete_by_keys_from(&ctx.state(), plan(&[batch(keys.iter().copied(), "")]))
+            .await;
+        assert_eq!(pool.reserved(), 0, "under {limit} bytes: left reserved");
+        let copy_refused = pool
+            .refusals
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(consumer, bytes)| consumer == "keyed mutation file positions" && *bytes == COPY);
+        match &outcome {
+            Ok(_) => assert_eq!(state_of(&lake, "t").await, expected, "under {limit} bytes"),
+            Err(error) => {
+                assert!(refused_by_pool(error), "under {limit} bytes: {error}");
+                assert_eq!(state_of(&lake, "t").await, before, "under {limit} bytes");
+                assert_eq!(walk_files(&lake.data), files_before, "under {limit} bytes");
+            },
+        }
+        let done = outcome.is_ok() && !copy_refused;
+        outcomes.push((
+            limit,
+            outcome.map_err(|error| error.to_string()),
+            copy_refused,
+        ));
+        if done {
+            break;
+        }
+        limit += 32 << 10;
+    }
+    outcomes
+}
+
+/// Recording two files at once under a pool with room for one file's copy
+/// of its positions but not both: the file refused waits, keeping its
+/// positions charged, until the other is recorded, then is recorded itself,
+/// and the delete commits what the held delete commits. Guards against a
+/// refused file failing the mutation while another is in flight, and
+/// against the retry dropping or repeating its positions.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_refused_while_another_records_waits_and_is_retried() {
+    let outcomes = sweep_recording(2, 768 << 10).await;
+    assert!(
+        outcomes
+            .iter()
+            .any(|(_, outcome, copy_refused)| outcome.is_ok() && *copy_refused),
+        "no size let a refused file be recorded on retry: {outcomes:#?}"
+    );
+}
+
+/// Recording one file at a time, a file whose copy the pool refuses has no
+/// other file in flight to wait for, and fails the delete with the pool's
+/// refusal, committing nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_refused_alone_fails_the_mutation() {
+    let outcomes = sweep_recording(1, 448 << 10).await;
+    assert!(
+        outcomes.iter().any(|(_, outcome, copy_refused)| {
+            *copy_refused
+                && outcome.as_ref().is_err_and(|error| {
+                    error.contains("could not hold a data file's deletions as it records them")
+                })
+        }),
+        "no size refused a lone file's recording: {outcomes:#?}"
+    );
+    assert!(
+        !outcomes
+            .iter()
+            .any(|(_, outcome, copy_refused)| outcome.is_ok() && *copy_refused),
+        "a lone file's refused recording was retried: {outcomes:#?}"
+    );
 }

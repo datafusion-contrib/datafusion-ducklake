@@ -45,11 +45,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   being matched, the buffer and the runs of matched positions, what recording a data file's
   deletions holds and what the deletions keep until the commit, and the matched inlined rows. A
   reservation the pool refuses fails the mutation with DataFusion's `ResourcesExhausted`, its
-  chain kept, before anything is committed; the methods taking batches are charged the same way
-  for the positions they hold and record. The position buffer spills when the pool refuses it
-  room, at most 32 runs of positions are read back at once (more are merged first), a data file
-  whose recording the pool refuses waits for the files in flight, and a staged batch is cut into
-  the sort's pieces as the sort reads them rather than all at once. `KeyedMutation::memory_bound`
+  chain kept, before anything is committed. `KeyedMutation::delete_by_keys`, `update_by_keys` and
+  `upsert_by_keys`, which take batches, are charged the same way for the positions they hold and
+  record; `DuckLakeTable::delete_rowids`, `delete_positions` and `update_rowids` use none of these
+  structures and are not charged. The position buffer spills when the pool refuses it room, at
+  most 32 runs of positions are read back at once (more are merged first, fewer at a time when the
+  pool refuses room for 32 read buffers, down to two), a data file whose recording the pool
+  refuses while other files are being recorded keeps its positions charged and waits until one of
+  them is recorded, then is tried again (refused with none in flight, it fails the mutation), and
+  a staged batch is cut into the sort's pieces as the sort reads them rather than all at once. `KeyedMutation::memory_bound`
   is the sum of the configured sizes and no longer presented as a bound.
 
 - **BREAKING** (behaviour): `update_by_keys` writes each new row version as it is matched rather
