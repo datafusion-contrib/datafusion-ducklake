@@ -61,6 +61,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   record that file's new ones, rather than holding every matched file's deletions from the match
   to the commit. What is matched and written is unchanged.
 
+### Fixed
+
+- A merge's read-ahead (`MergeOptions::read_ahead_partitions`) is bounded by a `FairSpillPool`:
+  every batch read ahead is charged to one reservation, so the pool judges the read-ahead by all
+  it holds rather than by one batch, and refuses it, falling back to sequential reads, when it
+  would pass the consumer's share. (#462)
+
 ## [0.10.0] - 2026-12-03
 
 ### Added
