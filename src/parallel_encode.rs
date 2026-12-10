@@ -65,11 +65,19 @@
 //! encodes on the writing thread, a loose pool's appends its earliest out
 //! and, with none out, hands the row group out regardless). It decides only
 //! when and on which thread a row group is encoded: row groups, encodings
-//! and files are the same with or without it. Bytes already held are
-//! counted, never refused, so it can hold more than its limit by the write's
-//! own row groups: one being assembled, one encoded on the writing thread
-//! (a strict pool) or handed out with none out (a loose pool), and the
-//! excess of a row group's true size over its charge.
+//! and files are the same with or without it. Before the row group being
+//! assembled grows past the budget, its queue appends its earliest row
+//! group out, waiting for its encoding if need be, until the budget has room
+//! or the queue has none out; only then does the row group grow past the
+//! budget, as the queue could not otherwise go on. Bytes already held are
+//! counted, never refused, so the budget holds more than its limit only by
+//! what a queue with none of its own out holds: the row group it assembles,
+//! that row group encoded on the writing thread (a strict pool) or handed
+//! out (a loose pool), and the excess of an encoded row group's true size
+//! over its charge. The queues of one write (its files, lanes and open
+//! partitions) each append only their own row groups, so another queue's
+//! row groups out can leave a queue none to append while the budget is
+//! spent.
 //!
 //! # Failure
 //!
@@ -816,6 +824,9 @@ impl RowGroupQueue {
             let head = rest.slice(0, take);
             rest = rest.slice(take, rest.num_rows() - take);
             let bytes = sliced_memory_size(&head);
+            if let Some(memory) = self.encode_memory.clone() {
+                self.make_room(&memory, self.assembly.bytes + bytes, deliver)?;
+            }
             let assembly = &mut self.assembly;
             assembly.rows += head.num_rows();
             assembly.bytes += bytes;
@@ -838,6 +849,42 @@ impl RowGroupQueue {
             }
         }
         self.deliver_ready(deliver)
+    }
+
+    /// Make room in the write's own budget, `memory`, for the row group
+    /// being assembled to hold `bytes`, before it does: while the budget has
+    /// none, pass `deliver` this queue's earliest row group out, waiting for
+    /// its encoding if it is not done, which gives its bytes back. With none
+    /// out, the row group grows past the budget all the same (the queue
+    /// cannot otherwise go on), counted as it is held. The row group's
+    /// boundaries do not depend on the budget.
+    fn make_room(
+        &mut self,
+        memory: &Arc<dyn MemoryPool>,
+        bytes: usize,
+        deliver: &mut Deliver<'_>,
+    ) -> Result<()> {
+        let pooled = !self.pool.budget.checked;
+        let pool = Arc::clone(&self.pool);
+        let reservation = self
+            .assembly
+            .reservation
+            .get_or_insert_with(|| pool.reserve_in(Some(memory), pooled));
+        if reservation.try_grow_session(bytes) {
+            return Ok(());
+        }
+        while self.appended < self.dispatched {
+            self.deliver_next(deliver)?;
+            let reservation = self
+                .assembly
+                .reservation
+                .as_mut()
+                .expect("the reservation made above");
+            if reservation.try_grow_session(bytes) {
+                return Ok(());
+            }
+        }
+        Ok(())
     }
 
     /// Hand out the row group being assembled, then wait for every row group
@@ -1919,5 +1966,289 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    /// A memory pool of `limit` bytes recording the most it held at once.
+    #[derive(Debug)]
+    struct PeakMemory {
+        inner: datafusion::execution::memory_pool::GreedyMemoryPool,
+        peak: AtomicUsize,
+    }
+
+    impl PeakMemory {
+        fn new(limit: usize) -> Arc<Self> {
+            Arc::new(Self {
+                inner: datafusion::execution::memory_pool::GreedyMemoryPool::new(limit),
+                peak: AtomicUsize::new(0),
+            })
+        }
+
+        fn peak(&self) -> usize {
+            self.peak.load(Ordering::Relaxed)
+        }
+
+        fn note(&self) {
+            self.peak
+                .fetch_max(self.inner.reserved(), Ordering::Relaxed);
+        }
+    }
+
+    impl std::fmt::Display for PeakMemory {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "PeakMemory")
+        }
+    }
+
+    impl MemoryPool for PeakMemory {
+        fn name(&self) -> &str {
+            "PeakMemory"
+        }
+
+        fn grow(&self, reservation: &MemoryReservation, additional: usize) {
+            self.inner.grow(reservation, additional);
+            self.note();
+        }
+
+        fn shrink(&self, reservation: &MemoryReservation, shrink: usize) {
+            self.inner.shrink(reservation, shrink);
+        }
+
+        fn try_grow(
+            &self,
+            reservation: &MemoryReservation,
+            additional: usize,
+        ) -> datafusion::error::Result<()> {
+            self.inner.try_grow(reservation, additional)?;
+            self.note();
+            Ok(())
+        }
+
+        fn reserved(&self) -> usize {
+            self.inner.reserved()
+        }
+
+        fn memory_limit(&self) -> datafusion::execution::memory_pool::MemoryLimit {
+            self.inner.memory_limit()
+        }
+    }
+
+    /// One sorted `id` column.
+    fn ids_schema() -> SchemaRef {
+        Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]))
+    }
+
+    fn ids(lo: i64, hi: i64) -> RecordBatch {
+        RecordBatch::try_new(
+            ids_schema(),
+            vec![Arc::new(Int64Array::from_iter_values(lo..hi)) as ArrayRef],
+        )
+        .unwrap()
+    }
+
+    fn ids_queue(props: &DataFileProperties) -> RowGroupQueue {
+        RowGroupQueue::try_new(ids_schema(), props, 1)
+            .unwrap()
+            .unwrap()
+    }
+
+    /// `input` written through a queue of `props` in one push.
+    fn ids_file(input: &RecordBatch, props: &DataFileProperties) -> Vec<u8> {
+        let mut queue = ids_queue(props);
+        let mut file = RowGroupAppender::try_new(Vec::new(), ids_schema(), &props.props).unwrap();
+        let mut deliver = |group: EncodedRowGroup| file.append(group).map(|_| ());
+        queue.push(input, &mut deliver).unwrap();
+        queue.finish(&mut deliver).unwrap();
+        file.into_inner().unwrap()
+    }
+
+    /// Hold each of the first `gated` row groups of `queue` at its encode
+    /// until its sender, returned in order, sends.
+    fn gate(queue: &mut RowGroupQueue, gated: usize) -> Vec<mpsc::Sender<()>> {
+        let (opens, waits): (Vec<_>, Vec<_>) = (0..gated).map(|_| mpsc::channel::<()>()).unzip();
+        let waits = Mutex::new(waits.into_iter().map(Some).collect::<Vec<_>>());
+        Arc::get_mut(&mut queue.encoding).unwrap().before_encode =
+            Some(Arc::new(move |sequence| {
+                let gate = lock(&waits)
+                    .get_mut(sequence as usize)
+                    .and_then(Option::take);
+                if let Some(gate) = gate {
+                    gate.recv().unwrap();
+                }
+            }));
+        opens
+    }
+
+    /// A thread that sends on `open` once a queue of `pool` waits for a row
+    /// group of its own, and returns whether one did within a minute.
+    fn open_on_wait(
+        pool: &Arc<EncodePool>,
+        open: mpsc::Sender<()>,
+    ) -> std::thread::JoinHandle<bool> {
+        let pool = Arc::clone(pool);
+        std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            while pool.budget.waits.load(Ordering::Relaxed) == 0 {
+                if std::time::Instant::now() >= deadline {
+                    open.send(()).unwrap();
+                    return false;
+                }
+                std::thread::yield_now();
+            }
+            open.send(()).unwrap();
+            true
+        })
+    }
+
+    /// A write's own encode budget holds what the write holds when an
+    /// encoded row group waits to be appended while the next is encoded and
+    /// the same batch carries on into the row group after that. Row group 0
+    /// is encoded and waits; a push hands out row group 1, held at its
+    /// encode, and assembles 9,000 of row group 2's 10,000 rows. The budget
+    /// has room for row group 0's chunks, row group 1's charge and a quarter
+    /// of a row group, so before row group 2 grows past it the queue
+    /// appends row group 0. The file is the one written without a budget.
+    /// Guards against an assembly that grows the budget past its limit, and
+    /// counts the excess, while a row group it could append waits.
+    #[test]
+    fn assembly_appends_a_finished_row_group_before_outgrowing_the_encode_budget() {
+        let pool = EncodePool::new(2, None).unwrap();
+        let unbudgeted = props(Some(10_000), None, Arc::clone(&pool));
+        let group = sliced_memory_size(&ids(0, 10_000));
+        let encoded = encode_row_group(&ids_queue(&unbudgeted).encoding, &[ids(0, 10_000)])
+            .unwrap()
+            .2;
+        let limit = encoded + 2 * group + group / 4;
+        let memory = PeakMemory::new(limit);
+        let budgeted = DataFileProperties {
+            encode_memory: Some(Arc::clone(&memory) as Arc<dyn MemoryPool>),
+            ..unbudgeted.clone()
+        };
+        let mut queue = ids_queue(&budgeted);
+        let opens = gate(&mut queue, 2);
+        let mut file =
+            RowGroupAppender::try_new(Vec::new(), ids_schema(), &budgeted.props).unwrap();
+        let mut appended = 0;
+        let mut deliver = |group: EncodedRowGroup| {
+            file.append(group)?;
+            appended += 1;
+            Ok(())
+        };
+        let input = ids(0, 30_000);
+        queue.push(&input.slice(0, 10_000), &mut deliver).unwrap();
+        // Row group 0 encodes and waits to be appended, holding its chunks.
+        opens[0].send(()).unwrap();
+        let (sequence, outcome) = queue
+            .results
+            .recv_timeout(std::time::Duration::from_secs(60))
+            .expect("row group 0 never finished");
+        assert_eq!(sequence, 0);
+        queue.done.insert(sequence, outcome);
+        queue
+            .push(&input.slice(10_000, 19_000), &mut deliver)
+            .unwrap();
+        assert!(
+            memory.peak() <= limit,
+            "the write held {} bytes of a {limit}-byte budget",
+            memory.peak()
+        );
+        let opener = open_on_wait(&pool, opens[1].clone());
+        queue
+            .push(&input.slice(29_000, 1_000), &mut deliver)
+            .unwrap();
+        queue.finish(&mut deliver).unwrap();
+        opener.join().unwrap();
+        assert_eq!(appended, 3);
+        assert!(
+            memory.peak() <= limit,
+            "the write held {} bytes of a {limit}-byte budget",
+            memory.peak()
+        );
+        assert_eq!(memory.reserved(), 0);
+        let bytes = file.into_inner().unwrap();
+        assert_eq!(
+            bytes,
+            ids_file(&input, &unbudgeted),
+            "the budget changed the file"
+        );
+        assert_eq!(row_group_rows(&bytes), vec![10_000, 10_000, 10_000]);
+    }
+
+    /// Row group 0 is handed out and held at its encode; the next push
+    /// assembles 9,000 rows of row group 1. The budget has room for row group
+    /// 0's charge and half a row group, so the queue waits for row group 0's
+    /// encoding and appends it before row group 1 grows past the budget. The
+    /// file is the one written without a budget. Guards against an assembly
+    /// that grows past the budget while a row group of its queue is out.
+    #[test]
+    fn assembly_waits_for_an_encoding_before_outgrowing_the_encode_budget() {
+        let pool = EncodePool::new(2, None).unwrap();
+        let unbudgeted = props(Some(10_000), None, Arc::clone(&pool));
+        let group = sliced_memory_size(&ids(0, 10_000));
+        let limit = 2 * group + group / 2;
+        let memory = PeakMemory::new(limit);
+        let budgeted = DataFileProperties {
+            encode_memory: Some(Arc::clone(&memory) as Arc<dyn MemoryPool>),
+            ..unbudgeted.clone()
+        };
+        let mut queue = ids_queue(&budgeted);
+        let opens = gate(&mut queue, 1);
+        let mut file =
+            RowGroupAppender::try_new(Vec::new(), ids_schema(), &budgeted.props).unwrap();
+        let appended = AtomicUsize::new(0);
+        let mut deliver = |group: EncodedRowGroup| {
+            file.append(group)?;
+            appended.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        };
+        let input = ids(0, 20_000);
+        queue.push(&input.slice(0, 10_000), &mut deliver).unwrap();
+        let opener = open_on_wait(&pool, opens[0].clone());
+        queue
+            .push(&input.slice(10_000, 9_000), &mut deliver)
+            .unwrap();
+        assert!(
+            opener.join().unwrap(),
+            "the queue never waited for row group 0"
+        );
+        assert_eq!(
+            appended.load(Ordering::Relaxed),
+            1,
+            "row group 0 was not appended before row group 1 grew"
+        );
+        queue
+            .push(&input.slice(19_000, 1_000), &mut deliver)
+            .unwrap();
+        queue.finish(&mut deliver).unwrap();
+        assert_eq!(appended.load(Ordering::Relaxed), 2);
+        assert!(
+            memory.peak() <= limit,
+            "the write held {} bytes of a {limit}-byte budget",
+            memory.peak()
+        );
+        assert_eq!(memory.reserved(), 0);
+        let bytes = file.into_inner().unwrap();
+        assert_eq!(
+            bytes,
+            ids_file(&input, &unbudgeted),
+            "the budget changed the file"
+        );
+        assert_eq!(row_group_rows(&bytes), vec![10_000, 10_000]);
+    }
+
+    /// A budget smaller than one row group still writes every row, one row
+    /// group at a time past it (the one excess it allows), and the file is
+    /// the one written without a budget.
+    #[test]
+    fn a_write_budget_smaller_than_a_row_group_still_writes_the_same_file() {
+        let pool = EncodePool::new(2, None).unwrap();
+        let unbudgeted = props(Some(10_000), None, Arc::clone(&pool));
+        let memory = PeakMemory::new(1_000);
+        let budgeted = DataFileProperties {
+            encode_memory: Some(Arc::clone(&memory) as Arc<dyn MemoryPool>),
+            ..unbudgeted.clone()
+        };
+        let input = ids(0, 45_000);
+        assert_eq!(ids_file(&input, &budgeted), ids_file(&input, &unbudgeted));
+        assert_eq!(memory.reserved(), 0);
     }
 }

@@ -91,6 +91,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   bounded by a `FairSpillPool`: every batch read ahead is charged to one reservation, so the pool
   judges the read-ahead by all it holds rather than by one batch, and refuses it, falling back to
   sequential reads, when it would pass the consumer's share. (#462)
+- A write with its own encode budget (`DuckLakeWriteOptions::encode_memory`) no longer grows the
+  row group it assembles past the budget while row groups it could append are out: an encoded row
+  group waiting to be appended, or one still encoding, is appended first, waiting for its
+  encoding if need be. Only a queue with none of its row groups out lets a row group grow past
+  the budget. Row groups, encodings and files are unchanged, and nothing changes without a
+  budget.
 
 ## [0.10.0] - 2026-12-03
 
