@@ -24,7 +24,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   matches at a time (128 MiB) and the buffer of matched positions it keeps before spilling
   (32 MiB); `KeyedMutation::memory_bound` gives their sum. The options do not apply to the methods
   that take batches.
-- `DuckLakeTable::restore_rows_to_with` and `RestoreOptions::batch_target_bytes`: a restore that
+- `DuckLakeTable::restore_rows_to_with` and `RestoreOptions`: `position_buffer_bytes`, the
+  positions a restore's logs hold before they spill (32 MiB by default), and
+  `batch_target_bytes`, a restore that
   reads each data file it restores rows from in batches of about that many bytes, sized from that
   file's footer (at least one row, at most the session's batch size), so a very wide file no longer
   sets the batch size of every file. The rows restored are unchanged; files rolled at a target
@@ -102,13 +104,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   manager, then reads them back a file at a time as it writes the restored rows and records the
   deletions. What it holds is taken from the session's memory pool, and a reservation the pool
   refuses fails the restore with DataFusion's `ResourcesExhausted` before anything is committed.
-  The rows, files and catalog rows it writes are unchanged.
+  The rows, files and catalog rows it writes are unchanged. A restore whose positions pass a log's
+  buffer (`RestoreOptions::position_buffer_bytes`, 32 MiB by default, about two million
+  positions) now needs the session's disk manager to spill them; a session with the disk manager
+  disabled fails such a restore, which it used to run.
 - A write with its own encode budget (`DuckLakeWriteOptions::encode_memory`) split into lanes, or
   writing several partitions at once, gives each lane an equal share of the budget (`1 / n` of
-  its limit) and each open partition `1 / max_open_partitions` of it, so one lane or partition no
-  longer spends another's room and then, with none of its own row groups out, goes past the
-  budget. A queue past its share appends its own row groups first. The files written are
-  unchanged.
+  its limit) and each open partition an equal share of the budget (or its lane's share) over the
+  partitions open at the time, so one lane or partition no longer spends another's room and
+  then, with none of its own row groups out, goes past the budget. A queue past its share appends
+  its own row groups first. The files written are unchanged.
 - A write with its own encode budget (`DuckLakeWriteOptions::encode_memory`) no longer grows the
   row group it assembles past the budget while row groups it could append are out: an encoded row
   group waiting to be appended, or one still encoding, is appended first, waiting for its

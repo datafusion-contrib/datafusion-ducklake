@@ -77,8 +77,9 @@
 //! row group's true size over its charge; about three row groups' in-memory
 //! size a queue. The queues of one write that write at once (its lanes, its
 //! open partitions) each append only their own row groups, so each writes
-//! from a share of the budget ([`BudgetShare`]): one queue never spends
-//! another's room.
+//! from a share of the budget: a lane from `1 / n` of it ([`BudgetShare`]),
+//! an open partition from its share over the partitions open at the time
+//! ([`BudgetSplit`]). One queue never spends another's room.
 //!
 //! # Failure
 //!
@@ -463,6 +464,120 @@ impl MemoryPool for BudgetShare {
 
     fn memory_limit(&self) -> datafusion::execution::memory_pool::MemoryLimit {
         datafusion::execution::memory_pool::MemoryLimit::Finite(self.limit)
+    }
+}
+
+/// A write's own encode budget split over the queues of it open at once,
+/// changing as they open and close (a partitioned write's open partitions):
+/// each member ([`BudgetSplit::member`]) holds at most the budget's limit
+/// over the members open when it asks, and takes every byte it holds from
+/// the budget too. A member that holds more than a new, smaller share
+/// drains its own row groups before it takes more, as a queue past its
+/// share does; nothing waits on another member.
+#[derive(Debug)]
+pub(crate) struct BudgetSplit {
+    budget: Arc<dyn MemoryPool>,
+    limit: usize,
+    open: AtomicUsize,
+}
+
+impl BudgetSplit {
+    /// A split of `budget`, with no member yet.
+    pub(crate) fn new(budget: Arc<dyn MemoryPool>) -> Arc<Self> {
+        let limit = match budget.memory_limit() {
+            datafusion::execution::memory_pool::MemoryLimit::Finite(limit) => limit,
+            _ => usize::MAX,
+        };
+        Arc::new(Self {
+            budget,
+            limit,
+            open: AtomicUsize::new(0),
+        })
+    }
+
+    /// A member's pool, open until it (and every reservation on it) drops.
+    pub(crate) fn member(self: &Arc<Self>) -> Arc<dyn MemoryPool> {
+        self.open.fetch_add(1, Ordering::SeqCst);
+        Arc::new(SplitMember {
+            split: Arc::clone(self),
+            reserved: AtomicUsize::new(0),
+            parent: MemoryConsumer::new("ducklake encode share").register(&self.budget),
+        })
+    }
+
+    /// What a member may hold now.
+    fn share(&self) -> usize {
+        self.limit / self.open.load(Ordering::SeqCst).max(1)
+    }
+}
+
+/// One member of a [`BudgetSplit`].
+#[derive(Debug)]
+struct SplitMember {
+    split: Arc<BudgetSplit>,
+    reserved: AtomicUsize,
+    /// What the member holds, in the budget.
+    parent: MemoryReservation,
+}
+
+impl Drop for SplitMember {
+    fn drop(&mut self) {
+        self.split.open.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+impl std::fmt::Display for SplitMember {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "ducklake encode share({} bytes)", self.split.share())
+    }
+}
+
+impl MemoryPool for SplitMember {
+    fn name(&self) -> &str {
+        "ducklake encode share"
+    }
+
+    fn grow(&self, _reservation: &MemoryReservation, additional: usize) {
+        self.reserved.fetch_add(additional, Ordering::SeqCst);
+        self.parent.grow(additional);
+    }
+
+    fn shrink(&self, _reservation: &MemoryReservation, shrink: usize) {
+        self.reserved.fetch_sub(shrink, Ordering::SeqCst);
+        self.parent.shrink(shrink);
+    }
+
+    fn try_grow(
+        &self,
+        _reservation: &MemoryReservation,
+        additional: usize,
+    ) -> datafusion::error::Result<()> {
+        let limit = self.split.share();
+        self.reserved
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |reserved| {
+                reserved
+                    .checked_add(additional)
+                    .filter(|reserved| *reserved <= limit)
+            })
+            .map_err(|reserved| {
+                datafusion::error::DataFusionError::ResourcesExhausted(format!(
+                    "{additional} bytes asked of an encode budget share of {limit} with \
+                     {reserved} held"
+                ))
+            })?;
+        if let Err(error) = self.parent.try_grow(additional) {
+            self.reserved.fetch_sub(additional, Ordering::SeqCst);
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    fn reserved(&self) -> usize {
+        self.reserved.load(Ordering::SeqCst)
+    }
+
+    fn memory_limit(&self) -> datafusion::execution::memory_pool::MemoryLimit {
+        datafusion::execution::memory_pool::MemoryLimit::Finite(self.split.share())
     }
 }
 

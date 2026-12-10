@@ -71,7 +71,8 @@
 //! The data files are compared `target_partitions` at a time. Each holds its
 //! delete map and the sets of positions it compares while it is compared;
 //! the positions it removes and restores are then logged, past a buffer of
-//! 2 MiB a log spilling sorted runs to the session's disk manager, and read
+//! [`RestoreOptions::position_buffer_bytes`] (32 MiB by default) a log
+//! spilling sorted runs to the session's disk manager, and read
 //! back a file at a time: those restored as that file's rows are read, those
 //! removed as its deletions are recorded, as a keyed mutation records its
 //! own. So the restore holds the positions of a few files at a time, not of
@@ -112,7 +113,7 @@ use crate::table_writer::DuckLakeTableWriter;
 /// How [`DuckLakeTable::restore_rows_to_with`] reads. The default reads as
 /// [`DuckLakeTable::restore_rows_to`] does. No option changes the rows a
 /// restore writes, or their row ids.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct RestoreOptions {
     /// The bytes each batch of a restored data file's rows is read in: the
@@ -131,9 +132,33 @@ pub struct RestoreOptions {
     /// them at a batch boundary, so smaller batches can cut the same rows
     /// into more files, as a smaller session batch size does.
     pub batch_target_bytes: Option<usize>,
+    /// The bytes of positions (16 each) each of the restore's three logs
+    /// (the positions it removes, and the two lists of those it restores)
+    /// holds before it sorts them and spills them to the session's disk
+    /// manager, which a restore of more positions than this needs. 32 MiB by
+    /// default, as a keyed mutation's
+    /// [`position_buffer_bytes`](crate::KeyedMutationOptions::position_buffer_bytes);
+    /// at least one position is held.
+    pub position_buffer_bytes: usize,
+}
+
+impl Default for RestoreOptions {
+    fn default() -> Self {
+        Self {
+            batch_target_bytes: None,
+            position_buffer_bytes: crate::KeyedMutationOptions::default().position_buffer_bytes,
+        }
+    }
 }
 
 impl RestoreOptions {
+    /// Set [`position_buffer_bytes`](Self::position_buffer_bytes).
+    #[must_use]
+    pub fn with_position_buffer_bytes(mut self, bytes: usize) -> Self {
+        self.position_buffer_bytes = bytes;
+        self
+    }
+
     /// Set [`batch_target_bytes`](Self::batch_target_bytes).
     #[must_use]
     pub fn with_batch_target_bytes(mut self, bytes: usize) -> Self {
@@ -245,10 +270,6 @@ struct RestoreContext<'a> {
     concurrency: usize,
     options: RestoreOptions,
 }
-
-/// The bytes of positions each of a restore's position logs holds before it
-/// spills to the session's disk manager.
-const POSITION_BUFFER_BYTES: usize = 2 << 20;
 
 /// One data file's rows (as read at the mark) the restore inserts again; its
 /// positions are in one of the diff's logs.
@@ -541,13 +562,13 @@ impl<'a> RestoreContext<'a> {
 
         let mut diff = RestoreDiff {
             ended: Vec::new(),
-            removed: spilling_position_log(state, POSITION_BUFFER_BYTES),
+            removed: spilling_position_log(state, self.options.position_buffer_bytes),
             removed_files: HashMap::new(),
             removed_inlined: Vec::new(),
             rows_removed: 0,
             restored: Vec::new(),
-            restored_only: spilling_position_log(state, POSITION_BUFFER_BYTES),
-            restored_all_but: spilling_position_log(state, POSITION_BUFFER_BYTES),
+            restored_only: spilling_position_log(state, self.options.position_buffer_bytes),
+            restored_all_but: spilling_position_log(state, self.options.position_buffer_bytes),
             restored_inlined: Vec::new(),
             rows_restored: 0,
         };

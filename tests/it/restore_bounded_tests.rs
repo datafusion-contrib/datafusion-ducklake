@@ -476,8 +476,8 @@ async fn mostly_deleted(limit: usize) -> (Lake, i64) {
 }
 
 /// A restore that deletes 999,990 rows position by position and inserts
-/// 900,000 again, files compared two at a time, allocates at most 15 MiB at
-/// once: the positions it handles take about 30 MB as lists, and more as the
+/// 900,000 again, files compared two at a time and positions logged past
+/// 2 MiB a log, allocates at most 15 MiB at once: the positions it handles take about 30 MB as lists, and more as the
 /// sets it compares them in, so it holds them for a few files at a time and
 /// logs the rest to disk. Before its positions were logged, it held every
 /// file's until the commit and allocated 27.7 MB at once here. Guards against
@@ -494,8 +494,10 @@ fn a_large_restore_holds_a_few_files_positions_at_a_time() {
     );
     let table = rt.block_on(crate::keyed_bounded_tests::table_in(&lake, &ctx, "t"));
     let state = ctx.state();
-    let (result, measured) =
-        crate::test_alloc::measure(|| rt.block_on(Box::pin(table.restore_rows_to(&state, mark))));
+    let options = RestoreOptions::default().with_position_buffer_bytes(2 << 20);
+    let (result, measured) = crate::test_alloc::measure(|| {
+        rt.block_on(Box::pin(table.restore_rows_to_with(&state, mark, options)))
+    });
     let result = result.unwrap();
     assert_eq!(
         (result.rows_removed, result.rows_restored),
