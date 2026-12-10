@@ -6099,15 +6099,19 @@ pub(crate) fn with_postgres_commit_lock(
     // The operation runs between the two catalog calls, not inside one: it
     // is not `Send`, and a catalog call's future may be polled on another
     // thread. The transaction, and so the lock, ends on drop if it panics.
-    let tx = block_on(async {
+    // Held between the calls in a guard that drops it inside the catalog
+    // runtime, as a transaction's drop needs one: the caller's thread may
+    // have none, here or while unwinding a panic of the operation.
+    let tx = crate::metadata_provider::OnCatalogRuntime::new(block_on(async {
         let mut tx = pool.begin().await?;
         sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
             .bind(identity)
             .execute(&mut *tx)
             .await?;
         Ok::<_, crate::DuckLakeError>(tx)
-    })?;
+    })?);
     let result = operation();
+    let tx = tx.take();
     let unlock = block_on(tx.rollback());
     match (result, unlock) {
         (Err(e), _) => Err(e),

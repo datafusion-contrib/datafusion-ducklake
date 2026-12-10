@@ -4266,6 +4266,36 @@ where
     drive()
 }
 
+#[cfg(any(feature = "metadata-postgres", feature = "metadata-mysql"))]
+/// A value whose drop needs a Tokio runtime (a pooled connection, whose drop
+/// spawns its return to the pool, or a transaction), held between catalog
+/// calls on the caller's thread, which may have no runtime. However it is
+/// dropped (at the end of a call, or while unwinding a panic) it is dropped
+/// inside the catalog runtime's context.
+pub(crate) struct OnCatalogRuntime<T>(Option<T>);
+
+#[cfg(any(feature = "metadata-postgres", feature = "metadata-mysql"))]
+impl<T> OnCatalogRuntime<T> {
+    pub(crate) fn new(value: T) -> Self {
+        Self(Some(value))
+    }
+
+    /// The value, to move into a catalog call.
+    pub(crate) fn take(mut self) -> T {
+        self.0.take().expect("taken only once")
+    }
+}
+
+#[cfg(any(feature = "metadata-postgres", feature = "metadata-mysql"))]
+impl<T> Drop for OnCatalogRuntime<T> {
+    fn drop(&mut self) {
+        if let Some(value) = self.0.take() {
+            let _catalog = catalog_runtime().enter();
+            drop(value);
+        }
+    }
+}
+
 #[cfg(any(feature = "metadata-postgres", feature = "metadata-mysql", feature = "metadata-sqlite"))]
 /// Opens a connection pool on the catalog runtime.
 ///

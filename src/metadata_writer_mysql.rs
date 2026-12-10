@@ -4671,7 +4671,11 @@ impl MetadataWriter for MySqlMetadataWriter {
         // The operation runs between the two catalog calls, not inside one:
         // it is not `Send`, and a catalog call's future may be polled on
         // another thread.
-        let mut connection = self.block_on(async {
+        // Held between the calls in a guard that drops it inside the catalog
+        // runtime, as a pooled connection's drop needs one: the caller's
+        // thread may have none, here or while unwinding a panic of the
+        // operation.
+        let connection = crate::metadata_provider::OnCatalogRuntime::new(self.block_on(async {
             let mut connection = self.pool.acquire().await?;
             // Named locks outlive transactions; close also releases the lock after a panic or failed unlock.
             connection.close_on_drop();
@@ -4686,15 +4690,20 @@ impl MetadataWriter for MySqlMetadataWriter {
                 ));
             }
             Ok(connection)
-        })?;
+        })?);
         let result = operation();
-        let unlock = self.block_on(async {
-            Ok(sqlx::query_scalar::<_, Option<i64>>(
+        let mut connection = connection.take();
+        let unlock = self.block_on(async move {
+            let unlock = sqlx::query_scalar::<_, Option<i64>>(
                 "SELECT RELEASE_LOCK(SHA2(CONCAT(DATABASE(), ':', ?), 256))",
             )
             .bind(identity)
             .fetch_one(&mut *connection)
-            .await)
+            .await;
+            // Dropped here, inside the catalog call: it closes, which also
+            // releases the lock if the release above failed.
+            drop(connection);
+            Ok(unlock)
         })?;
         match (result, unlock) {
             (Err(e), _) => Err(e),
