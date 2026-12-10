@@ -44,8 +44,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a store whose reads are slow it takes longer, since each source's first read waits for the
   window: with 30 ms added to each read, about 17% longer at the default of 2, 5-7% longer at 8,
   and about 50% longer at `0`, which now also reads a merge of files that are not rowid-adjacent
-  one source at a time; on local storage no measurable difference. A delete rewrite reads its file's ranges the same way, always
-  2 ahead; it writes the same rows in the same order as before.
+  one source at a time; on local storage no measurable difference. A delete rewrite reads its
+  file's ranges the same way, always 2 ahead; it writes the same rows in the same order as before.
 - **BREAKING** (behaviour): the `DeleteFileInfo` that `DuckLakeTableWriter::write_delete_file`
   returns carries no copy of its positions. A delete file is written with its `file_path` column
   built 64Ki rows at a time, so a statement deleting many rows of a data file holds 8 bytes a row
@@ -60,6 +60,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `delete_by_keys` and `upsert_by_keys` read each matched file's existing deletions when they
   record that file's new ones, rather than holding every matched file's deletions from the match
   to the commit. What is matched and written is unchanged.
+
+### Fixed
+
+- The read-ahead of a merge (`MergeOptions::read_ahead_partitions`) and of a delete rewrite is
+  bounded by a `FairSpillPool`: every batch read ahead is charged to one reservation, so the pool
+  judges the read-ahead by all it holds rather than by one batch, and refuses it, falling back to
+  sequential reads, when it would pass the consumer's share. (#462)
 
 ## [0.10.0] - 2026-12-03
 

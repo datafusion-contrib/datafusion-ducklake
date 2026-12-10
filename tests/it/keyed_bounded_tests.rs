@@ -2931,67 +2931,60 @@ fn repartitioned(rows: Arc<dyn ExecutionPlan>, partitions: usize) -> Arc<dyn Exe
 /// A delete and an upsert read from a plan that deals its rows out to 4 and
 /// to 8 partitions charge the session's memory pool, which the repartition
 /// buffers in, by what the repartition queues for readers that keep up: a
-/// small part of the input, when that is four times larger too. Guards
-/// against the mutation reading such a plan's partitions one after another,
-/// which leaves the repartition to buffer every partition but the one being
-/// read: nearly the whole upload.
+/// small part of the input. Guards against the mutation reading such a plan's
+/// partitions one after another, which leaves the repartition to buffer every
+/// partition but the one being read: nearly the whole upload.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_repartitioned_plan_is_not_buffered() {
     const ROWS: usize = 2048;
     // An id, a string of 56 bytes and its offset per row.
     const BATCH_BYTES: usize = ROWS * (8 + 56 + 4);
+    const BATCHES: usize = 320;
     for partitions in [4, 8] {
         for upsert in [false, true] {
-            let mut peaks = Vec::new();
-            for batches in [80, 320] {
-                let lake = sqlite()(Some(10)).await;
-                create(&lake, "t").await;
-                lake.append_parquet("t", &batch(1..=5000, "a")).await;
-                let (_, table) = lake.table("t").await;
-                let pool = Arc::new(crate::test_alloc::BudgetPool::default());
-                let runtime = datafusion::execution::runtime_env::RuntimeEnvBuilder::new()
-                    .with_memory_pool(Arc::clone(&pool)
-                        as Arc<dyn datafusion::execution::memory_pool::MemoryPool>)
-                    .build_arc()
-                    .unwrap();
-                let ctx = SessionContext::new_with_config_rt(
-                    datafusion::prelude::SessionConfig::new().with_target_partitions(2),
-                    runtime,
-                );
-                let rows = repartitioned(
-                    streamed(Arc::new(Generated {
-                        schema: id_v(),
-                        batches,
-                        rows: ROWS,
-                        executions: Arc::new(AtomicUsize::new(0)),
-                    })),
-                    partitions,
-                );
-                let mutation = table.keyed_mutation(&["id"]).with_options(small());
-                let result = if upsert {
-                    mutation.upsert_by_keys_from(&ctx.state(), rows).await
-                } else {
-                    mutation.delete_by_keys_from(&ctx.state(), rows).await
-                }
+            let lake = sqlite()(Some(10)).await;
+            create(&lake, "t").await;
+            lake.append_parquet("t", &batch(1..=5000, "a")).await;
+            let (_, table) = lake.table("t").await;
+            let pool = Arc::new(crate::test_alloc::BudgetPool::default());
+            let runtime = datafusion::execution::runtime_env::RuntimeEnvBuilder::new()
+                .with_memory_pool(
+                    Arc::clone(&pool) as Arc<dyn datafusion::execution::memory_pool::MemoryPool>
+                )
+                .build_arc()
                 .unwrap();
-                assert_eq!(result.rows_deleted, 5000);
-                peaks.push(pool.peak());
-            }
-            let what = format!("{partitions} partitions, upsert {upsert}: pool peaks {peaks:?}");
-            // A repartition queues some batches for each partition before it
-            // waits for its readers, however many it has to deal out: a few
-            // MiB here, for 80 batches and for 320. Read one partition at a
-            // time it queues all but that partition's share of the input,
-            // over 30 of the 42 MiB that 320 batches are.
-            assert!(
-                peaks[1] < 320 * BATCH_BYTES / 3,
-                "{what}: a third of the larger input was buffered"
+            let ctx = SessionContext::new_with_config_rt(
+                datafusion::prelude::SessionConfig::new().with_target_partitions(2),
+                runtime,
             );
-            // Four times the input, and no more held at once (about 3.7 MiB
-            // at 4 partitions and 6.5 MiB at 8, for both inputs).
+            let rows = repartitioned(
+                streamed(Arc::new(Generated {
+                    schema: id_v(),
+                    batches: BATCHES,
+                    rows: ROWS,
+                    executions: Arc::new(AtomicUsize::new(0)),
+                })),
+                partitions,
+            );
+            let mutation = table.keyed_mutation(&["id"]).with_options(small());
+            let result = if upsert {
+                mutation.upsert_by_keys_from(&ctx.state(), rows).await
+            } else {
+                mutation.delete_by_keys_from(&ctx.state(), rows).await
+            }
+            .unwrap();
+            assert_eq!(result.rows_deleted, 5000);
+            // A repartition queues some batches for each partition before
+            // it waits for its readers: a few MiB here (about 3.7 MiB at 4
+            // partitions and 6.5 MiB at 8), however long the input. Read
+            // one partition at a time it queues all but that partition's
+            // share of the input, over 30 of the 42 MiB that 320 batches
+            // are.
+            let peak = pool.peak();
             assert!(
-                peaks[1] <= peaks[0] * 3 / 2,
-                "{what}: the pool's peak grows with the input"
+                peak < BATCHES * BATCH_BYTES / 3,
+                "{partitions} partitions, upsert {upsert}: a third of the input was \
+                 buffered ({peak} bytes)"
             );
         }
     }

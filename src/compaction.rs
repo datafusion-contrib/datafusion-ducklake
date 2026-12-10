@@ -100,10 +100,12 @@ pub struct MergeOptions {
     /// requests are slow a larger window saves time: merging 1,000 small
     /// files with 30 ms added to each read took about 17% longer than
     /// opening every source at once with the default 2, about 5-7% longer
-    /// with 8, at the same memory, and about 50% longer with `0`; on local
-    /// storage the window cost nothing measurable. The extra time is about
-    /// one read's latency for every `read_ahead_partitions + 1` sources. Each
-    /// partition read ahead holds more of wider rows.
+    /// with 8, and about 50% longer with `0`; on local storage the window cost
+    /// nothing measurable. The extra time is about one read's latency for
+    /// every `read_ahead_partitions + 1` sources. Each partition read ahead
+    /// holds up to two decoded batches and its reader's row group, so memory
+    /// grows with the window: merging files of 4 KiB rows in 16 MiB row
+    /// groups held about 130 MiB at 2 and 245 MiB at 8.
     ///
     /// A delete rewrite takes no options: it reads its file's ranges the same
     /// way, always 2 ahead.
@@ -728,11 +730,14 @@ fn source_ordered_output(
         return Ok(Box::pin(RecordBatchStreamAdapter::new(schema, stream)));
     }
     let context = without_work_stealing(&context);
-    let reservation = MemoryConsumer::new("DuckLakeMergeReadAhead")
-        // Spillable in the pool's sense: under pressure it gives memory up by
-        // reading ahead no further, so it takes a fair share, not the rest.
-        .with_can_spill(true)
-        .register(context.memory_pool());
+    let reservation = Arc::new(
+        MemoryConsumer::new("DuckLakeMergeReadAhead")
+            // Spillable in the pool's sense: under pressure it gives memory up
+            // by reading ahead no further, so it takes a fair share, not the
+            // rest.
+            .with_can_spill(true)
+            .register(context.memory_pool()),
+    );
     let state = ReadAhead {
         input,
         context,
@@ -789,6 +794,11 @@ struct ReadAheadShared {
     /// sequentially: no partition is read ahead, and producers already running
     /// hand their readers back.
     exhausted: AtomicBool,
+    /// Held while a producer grows the merge's reservation. A pool can check a
+    /// request against the reservation's size, which the reservation updates
+    /// only after the pool grants it, so two requests at once could each be
+    /// checked without the other.
+    growing: std::sync::Mutex<()>,
 }
 
 impl ReadAheadShared {
@@ -798,9 +808,56 @@ impl ReadAheadShared {
     }
 }
 
-/// A batch a producer decoded ahead of its turn, with the reservation that
-/// charges it to the pool until it is emitted.
-type ReadAheadItem = DataFusionResult<(RecordBatch, MemoryReservation)>;
+/// A batch a producer decoded ahead of its turn, with the charge that holds it
+/// in the pool until it is emitted.
+type ReadAheadItem = DataFusionResult<(RecordBatch, ReadAheadCharge)>;
+
+/// `bytes` of the merge's one read-ahead reservation, given back on drop.
+///
+/// Every batch read ahead is charged to that one reservation, not to one of its
+/// own, so a pool that judges a request by the size of the reservation making
+/// it (`FairSpillPool` does, for a spillable consumer) sees everything the
+/// read-ahead holds.
+struct ReadAheadCharge {
+    reservation: Arc<MemoryReservation>,
+    bytes: usize,
+}
+
+impl ReadAheadCharge {
+    /// Reserve `bytes`, or `None` when the pool refuses them.
+    fn try_new(
+        reservation: &Arc<MemoryReservation>,
+        shared: &ReadAheadShared,
+        bytes: usize,
+    ) -> Option<Self> {
+        let _growing = shared
+            .growing
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        reservation.try_grow(bytes).ok()?;
+        Some(Self {
+            reservation: Arc::clone(reservation),
+            bytes,
+        })
+    }
+
+    /// Charge `bytes` instead, without asking the pool: the batch is decoded
+    /// already, and a batch larger than any before it is charged in full.
+    fn resize(&mut self, bytes: usize) {
+        if bytes > self.bytes {
+            self.reservation.grow(bytes - self.bytes);
+        } else {
+            self.reservation.shrink(self.bytes - bytes);
+        }
+        self.bytes = bytes;
+    }
+}
+
+impl Drop for ReadAheadCharge {
+    fn drop(&mut self) {
+        self.reservation.shrink(self.bytes);
+    }
+}
 
 /// A partition being read ahead by a spawned producer.
 struct ReadAheadPartition {
@@ -827,8 +884,8 @@ struct ReadAhead {
     next_partition: usize,
     window: VecDeque<ReadAheadPartition>,
     current: Option<CurrentPartition>,
-    /// Empty; each read-ahead batch takes its own reservation from it.
-    reservation: MemoryReservation,
+    /// Holds every batch read ahead and not yet emitted.
+    reservation: Arc<MemoryReservation>,
     shared: Arc<ReadAheadShared>,
 }
 
@@ -850,7 +907,7 @@ impl ReadAhead {
             let producer = SpawnedTask::spawn(read_ahead_producer(
                 stream,
                 tx,
-                self.reservation.new_empty(),
+                Arc::clone(&self.reservation),
                 Arc::clone(&self.shared),
             ));
             self.window.push_back(ReadAheadPartition {
@@ -891,9 +948,9 @@ impl ReadAhead {
                 },
                 Some(CurrentPartition::ReadAhead(partition)) => {
                     match partition.batches.recv().await {
-                        // The reservation is released as the batch is handed on,
-                        // as the in-place reader's batch would be.
-                        Some(item) => return item.map(|(batch, _reservation)| Some(batch)),
+                        // The charge is released as the batch is handed on, as
+                        // the in-place reader's batch would be.
+                        Some(item) => return item.map(|(batch, _charge)| Some(batch)),
                         None => {
                             let Some(CurrentPartition::ReadAhead(partition)) = self.current.take()
                             else {
@@ -924,21 +981,18 @@ impl ReadAhead {
 async fn read_ahead_producer(
     mut stream: SendableRecordBatchStream,
     tx: tokio::sync::mpsc::Sender<ReadAheadItem>,
-    reservation: MemoryReservation,
+    reservation: Arc<MemoryReservation>,
     shared: Arc<ReadAheadShared>,
 ) -> Option<SendableRecordBatchStream> {
     loop {
         if shared.exhausted.load(Ordering::Relaxed) {
             return Some(stream);
         }
-        let charge = reservation.new_empty();
-        if charge
-            .try_grow(shared.largest_batch.load(Ordering::Relaxed))
-            .is_err()
-        {
+        let largest = shared.largest_batch.load(Ordering::Relaxed);
+        let Some(mut charge) = ReadAheadCharge::try_new(&reservation, &shared, largest) else {
             shared.exhausted.store(true, Ordering::Relaxed);
             return Some(stream);
-        }
+        };
         let item = match stream.next().await {
             None => return None,
             Some(Err(e)) => Err(e),
@@ -2178,8 +2232,11 @@ mod tests {
 
     mod read_ahead {
         use super::*;
-        use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+        use datafusion::execution::memory_pool::{
+            FairSpillPool, GreedyMemoryPool, MemoryPool, TrackConsumersPool,
+        };
         use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+        use std::num::NonZeroUsize;
         use std::time::{Duration, Instant};
 
         const PARTITIONS: usize = 6;
@@ -2414,16 +2471,62 @@ mod tests {
             // refuses one.
             for limit in [batch_bytes() / 2, 3 * batch_bytes()] {
                 for k in [1, 2, 4] {
-                    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(limit));
-                    let output =
-                        source_ordered_output(context(Arc::clone(&pool)), input(), k).unwrap();
-                    assert_eq!(
-                        values(output).await,
-                        expected,
-                        "limit={limit} read_ahead={k}"
-                    );
-                    assert_eq!(pool.reserved(), 0);
+                    let pools: [Arc<dyn MemoryPool>; 2] = [
+                        Arc::new(GreedyMemoryPool::new(limit)),
+                        Arc::new(FairSpillPool::new(limit)),
+                    ];
+                    for pool in pools {
+                        let output =
+                            source_ordered_output(context(Arc::clone(&pool)), input(), k).unwrap();
+                        assert_eq!(
+                            values(output).await,
+                            expected,
+                            "limit={limit} read_ahead={k}"
+                        );
+                        assert_eq!(pool.reserved(), 0);
+                    }
                 }
+            }
+        }
+
+        /// A pool that judges a spillable consumer by the size of the
+        /// reservation asking (`FairSpillPool`) still bounds the read-ahead as
+        /// a whole: the batches it holds never pass the pool's size.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn read_ahead_stays_within_a_fair_pool() {
+            let limit = 3 * batch_bytes();
+            for k in [2, 4, PARTITIONS] {
+                let pool = Arc::new(TrackConsumersPool::new(
+                    FairSpillPool::new(limit),
+                    NonZeroUsize::new(4).unwrap(),
+                ));
+                let shared: Arc<dyn MemoryPool> = Arc::clone(&pool) as _;
+                let mut output =
+                    source_ordered_output(context(Arc::clone(&shared)), input(), k).unwrap();
+                let mut seen = Vec::new();
+                while let Some(batch) = output.next().await {
+                    let batch = batch.unwrap();
+                    seen.extend(
+                        batch
+                            .column(0)
+                            .as_any()
+                            .downcast_ref::<Int64Array>()
+                            .unwrap()
+                            .values()
+                            .iter()
+                            .copied(),
+                    );
+                    assert!(
+                        pool.reserved() <= limit,
+                        "read_ahead={k}: {} held in a pool of {limit}",
+                        pool.reserved()
+                    );
+                }
+                assert_eq!(
+                    seen,
+                    (0..(PARTITIONS * BATCHES * ROWS) as i64).collect::<Vec<_>>()
+                );
+                assert_eq!(pool.reserved(), 0);
             }
         }
     }
