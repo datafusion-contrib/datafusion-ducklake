@@ -24,6 +24,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   matches at a time (128 MiB) and the buffer of matched positions it keeps before spilling
   (32 MiB); `KeyedMutation::memory_bound` gives their sum. The options do not apply to the methods
   that take batches.
+- `DuckLakeTable::restore_rows_to_with` and `RestoreOptions::batch_target_bytes`: a restore that
+  reads each data file it restores rows from in batches of about that many bytes, sized from that
+  file's footer (at least one row, at most the session's batch size), so a very wide file no longer
+  sets the batch size of every file. The rows restored are unchanged; files rolled at a target
+  size roll at batch boundaries, as under any batch size.
 - `KeyedMutation::delete_rowids_from`: `DuckLakeTable::delete_rowids` of rowids read from an
   execution plan of one `Int64` column, in bounded memory. The ids are sorted by the same spilling
   sort, located a chunk at a time (each chunk reading only the files whose rowid range may hold its

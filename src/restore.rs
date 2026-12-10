@@ -109,6 +109,39 @@ use crate::metadata_writer::{DroppedDataFile, InlinedRowRef, StagedTableData};
 use crate::table::{DuckLakeTable, rewrite_output_schema, rewrite_scanned_batch};
 use crate::table_writer::DuckLakeTableWriter;
 
+/// How [`DuckLakeTable::restore_rows_to_with`] reads. The default reads as
+/// [`DuckLakeTable::restore_rows_to`] does. No option changes the rows a
+/// restore writes, or their row ids.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct RestoreOptions {
+    /// The bytes each batch of a restored data file's rows is read in: the
+    /// file is read in batches of this many bytes over the widest row its
+    /// footer records (the largest uncompressed size per row of its row
+    /// groups), at least one row and at most the session's batch size. Each
+    /// file is sized on its own, so a very wide file does not shrink the
+    /// batches of the others. `None` (the default) reads every file in
+    /// batches of the session's batch size.
+    ///
+    /// The width is estimated from the footer: each column chunk at its
+    /// physical type's width, a byte array at the bytes its values held
+    /// before encoding where the writer recorded them (else its
+    /// uncompressed size) and a 4-byte offset a row. Restored rows written
+    /// to Parquet by a writer that rolls its files at a target size roll
+    /// them at a batch boundary, so smaller batches can cut the same rows
+    /// into more files, as a smaller session batch size does.
+    pub batch_target_bytes: Option<usize>,
+}
+
+impl RestoreOptions {
+    /// Set [`batch_target_bytes`](Self::batch_target_bytes).
+    #[must_use]
+    pub fn with_batch_target_bytes(mut self, bytes: usize) -> Self {
+        self.batch_target_bytes = Some(bytes);
+        self
+    }
+}
+
 /// What [`DuckLakeTable::restore_rows_to`] did.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
@@ -154,7 +187,19 @@ impl DuckLakeTable {
         state: &dyn Session,
         snapshot: i64,
     ) -> crate::Result<RestoreResult> {
-        let context = RestoreContext::new(self, state, snapshot)?;
+        self.restore_rows_to_with(state, snapshot, RestoreOptions::default())
+            .await
+    }
+
+    /// [`Self::restore_rows_to`] under `options`, which change how the
+    /// restore reads, not what it writes.
+    pub async fn restore_rows_to_with(
+        &self,
+        state: &dyn Session,
+        snapshot: i64,
+        options: RestoreOptions,
+    ) -> crate::Result<RestoreResult> {
+        let context = RestoreContext::new(self, state, snapshot, options)?;
         // Each step's state lives on the heap, keeping this future small for
         // a caller that awaits it inside its own.
         let diff = Box::pin(context.diff(state)).await?;
@@ -198,6 +243,7 @@ struct RestoreContext<'a> {
     /// The table's scoped `data_inlining_row_limit`.
     inline_limit: usize,
     concurrency: usize,
+    options: RestoreOptions,
 }
 
 /// The bytes of positions each of a restore's position logs holds before it
@@ -324,7 +370,12 @@ fn sorted(set: &HashSet<i64>) -> Vec<i64> {
 }
 
 impl<'a> RestoreContext<'a> {
-    fn new(head: &'a DuckLakeTable, state: &dyn Session, snapshot: i64) -> crate::Result<Self> {
+    fn new(
+        head: &'a DuckLakeTable,
+        state: &dyn Session,
+        snapshot: i64,
+        options: RestoreOptions,
+    ) -> crate::Result<Self> {
         let name = head.table_name();
         let writer = head.writer().cloned().ok_or_else(|| {
             DuckLakeError::InvalidConfig(format!(
@@ -402,6 +453,7 @@ impl<'a> RestoreContext<'a> {
             physical_schema,
             inline_limit,
             concurrency: state.config().target_partitions().max(1),
+            options,
         })
     }
 
@@ -763,9 +815,12 @@ impl<'a> RestoreContext<'a> {
                 ))
             },
         );
+        let batch_target_bytes = self.options.batch_target_bytes;
         let source = files
             .map(move |file| match file {
-                Ok((file, positions)) => file_rows(head, state, file, positions),
+                Ok((file, positions)) => {
+                    file_rows(head, state, file, positions, batch_target_bytes)
+                },
                 Err(error) => stream::once(async move { Err(error) }).boxed(),
             })
             .flatten()
@@ -1032,11 +1087,14 @@ async fn row_count(
 /// `[physical columns..., rowid]` with each row's `rowid`, its delete files
 /// not applied: the positions include rows deleted since. `file` need not be
 /// live at `table`'s snapshot. The positions are held until the stream ends.
+/// With `batch_target_bytes`, the file is read in batches of about that many
+/// bytes ([`file_batch_rows`]); without it, of the session's batch size.
 fn file_rows<'a>(
     table: &'a DuckLakeTable,
     state: &'a dyn Session,
     file: DuckLakeTableFile,
     positions: Positions,
+    batch_target_bytes: Option<usize>,
 ) -> BoxStream<'a, DataFusionResult<RecordBatch>> {
     let physical_schema = table.physical_schema();
     let out_schema = rewrite_output_schema(&physical_schema);
@@ -1048,8 +1106,14 @@ fn file_rows<'a>(
         let scan = table
             .build_update_scan_with_snapshot(state, &unmasked, false, None, None)
             .await?;
-        let rows =
-            datafusion::physical_plan::execute_stream(Arc::clone(&scan.scan), state.task_ctx())?;
+        let context = match batch_target_bytes {
+            Some(target) => {
+                let rows = file_batch_rows(table, state, &unmasked, target).await?;
+                with_batch_size(state, rows)
+            },
+            None => state.task_ctx(),
+        };
+        let rows = datafusion::physical_plan::execute_stream(Arc::clone(&scan.scan), context)?;
         Ok::<_, DataFusionError>(
             rows.map(move |batch| {
                 let Some(rewritten) = rewrite_scanned_batch(
@@ -1078,6 +1142,37 @@ fn file_rows<'a>(
     })
     .try_flatten()
     .boxed()
+}
+
+/// The rows of `file` that take about `target` bytes, by the widest row its
+/// footer records: at least one, at most the session's batch size.
+async fn file_batch_rows(
+    table: &DuckLakeTable,
+    state: &dyn Session,
+    file: &DuckLakeTableFile,
+    target: usize,
+) -> DataFusionResult<usize> {
+    let session = state.config().batch_size().max(1);
+    let widest = table.data_file_widest_row(state, &file.file).await?;
+    if widest == 0 {
+        return Ok(session);
+    }
+    Ok((target / widest).clamp(1, session))
+}
+
+/// `state`'s task context, reading batches of `rows` rows.
+fn with_batch_size(state: &dyn Session, rows: usize) -> Arc<datafusion::execution::TaskContext> {
+    let task = state.task_ctx();
+    Arc::new(datafusion::execution::TaskContext::new(
+        task.task_id(),
+        task.session_id(),
+        task.session_config().clone().with_batch_size(rows),
+        task.scalar_functions().clone(),
+        task.higher_order_functions().clone(),
+        task.aggregate_functions().clone(),
+        task.window_functions().clone(),
+        task.runtime_env(),
+    ))
 }
 
 /// The trailing `rowid` column of a `[physical columns..., rowid]` batch.
@@ -1308,5 +1403,109 @@ mod tests {
                 "{change}"
             );
         }
+    }
+
+    /// A narrow file and a wide one, read for a restore with a batch target
+    /// of 64 KiB: the narrow file in batches of many rows, the wide one in
+    /// batches of a few, each sized from its own footer; and every row read
+    /// either way. Guards against one batch size, the widest file's, for
+    /// every file.
+    #[cfg(all(feature = "write-sqlite", feature = "metadata-sqlite"))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn each_file_is_read_in_batches_of_its_own_rows() {
+        use crate::MetadataWriter as _;
+        use arrow::array::{Int64Array, StringArray};
+        use arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::catalog::TableProvider as _;
+        use datafusion::execution::memory_pool::MemoryConsumer;
+        let temp = tempfile::TempDir::new().unwrap();
+        let url = format!("sqlite:{}?mode=rwc", temp.path().join("c.db").display());
+        let writer = Arc::new(
+            crate::SqliteMetadataWriter::new_with_init(&url)
+                .await
+                .unwrap(),
+        );
+        writer.set_data_path(temp.path().to_str().unwrap()).unwrap();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("v", DataType::Utf8, false),
+        ]));
+        let rows = |ids: std::ops::Range<i64>, width: usize| {
+            RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int64Array::from_iter_values(ids.clone())) as _,
+                    Arc::new(StringArray::from_iter_values(
+                        ids.map(|id| format!("{id:0>width$}")),
+                    )),
+                ],
+            )
+            .unwrap()
+        };
+        let metadata: Arc<dyn crate::MetadataWriter> = writer.clone();
+        let table_writer = DuckLakeTableWriter::new(
+            metadata,
+            Arc::new(object_store::local::LocalFileSystem::new()),
+        )
+        .unwrap()
+        .with_options(&crate::DuckLakeWriteOptions::default().with_data_inlining_row_limit(0));
+        table_writer
+            .append_table("main", "t", &[rows(0..20_000, 8)])
+            .await
+            .unwrap();
+        table_writer
+            .append_table("main", "t", &[rows(20_000..20_200, 10_000)])
+            .await
+            .unwrap();
+        let provider = Arc::new(crate::SqliteMetadataProvider::new(&url).await.unwrap());
+        let ctx = datafusion::prelude::SessionContext::new();
+        let catalog = crate::DuckLakeCatalog::with_writer(provider, writer).unwrap();
+        crate::DuckLakeCatalog::register(&ctx, "lake", catalog);
+        let provider = ctx
+            .catalog("lake")
+            .unwrap()
+            .schema("main")
+            .unwrap()
+            .table("t")
+            .await
+            .unwrap()
+            .unwrap();
+        let table = (provider.as_ref() as &dyn std::any::Any)
+            .downcast_ref::<DuckLakeTable>()
+            .unwrap()
+            .clone();
+        assert_eq!(table.schema().fields().len(), 2);
+        let state = ctx.state();
+        let pool = Arc::clone(&state.runtime_env().memory_pool);
+        let mut read = Vec::new();
+        for file in table.files().unwrap() {
+            let mut sizes = Vec::new();
+            for target in [None, Some(64 << 10)] {
+                let positions = Positions {
+                    all_but: true,
+                    sorted: Vec::new(),
+                    _reservation: MemoryConsumer::new("test").register(&pool),
+                };
+                let batches: Vec<RecordBatch> =
+                    file_rows(&table, &state, file.clone(), positions, target)
+                        .try_collect()
+                        .await
+                        .unwrap();
+                let rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+                let widest = batches.iter().map(RecordBatch::num_rows).max().unwrap();
+                sizes.push((rows, widest));
+            }
+            read.push(sizes);
+        }
+        read.sort();
+        let session = state.config().batch_size();
+        // The wide file: 200 rows of 10 KB, six rows a batch with the target.
+        assert_eq!(read[0][0], (200, 200));
+        assert_eq!(read[0][1].0, 200);
+        assert!(read[0][1].1 <= 6, "{read:?}");
+        // The narrow file: 20,000 rows of about 20 bytes, thousands a batch.
+        assert_eq!(read[1][0], (20_000, session));
+        assert_eq!(read[1][1].0, 20_000);
+        assert!(read[1][1].1 >= 2_000, "{read:?}");
     }
 }

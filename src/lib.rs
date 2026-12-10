@@ -250,7 +250,7 @@ pub use multicatalog_provider::{MetadataReadSession, MulticatalogProvider};
 #[cfg(feature = "write")]
 pub use parallel_encode::EncodePool;
 #[cfg(feature = "restore")]
-pub use restore::RestoreResult;
+pub use restore::{RestoreOptions, RestoreResult};
 #[cfg(feature = "write")]
 pub use sql::execute_ducklake_sql;
 #[cfg(feature = "write")]

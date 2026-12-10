@@ -13,7 +13,7 @@ use arrow::datatypes::{DataType, Field, Schema};
 use datafusion::prelude::SessionContext;
 use datafusion_ducklake::{
     DuckLakeCatalog, DuckLakeTable, DuckLakeWriteOptions, InlinedFlushPolicy, MergeOptions,
-    RestoreResult, RewriteOptions,
+    RestoreOptions, RestoreResult, RewriteOptions,
 };
 use sqlx::{AssertSqlSafe, Row, TypeInfo, ValueRef};
 
@@ -203,9 +203,9 @@ fn parquet_files(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
     files
 }
 
-async fn restore(lake: &Lake, table: &str, mark: i64) -> RestoreResult {
+async fn restore(lake: &Lake, table: &str, mark: i64, options: &RestoreOptions) -> RestoreResult {
     let (ctx, handle) = lake.table(table).await;
-    Box::pin(handle.restore_rows_to(&ctx.state(), mark))
+    Box::pin(handle.restore_rows_to_with(&ctx.state(), mark, options.clone()))
         .await
         .unwrap()
 }
@@ -254,7 +254,7 @@ fn wide(ids: std::ops::RangeInclusive<i64>, width: usize) -> RecordBatch {
 /// of Parquet and inlined rows, files added since the mark with deletions of
 /// their own, a flush, merges and a rewrite, and restored rows written to
 /// several files.
-async fn histories() -> Vec<(String, Lake)> {
+async fn histories(options: &RestoreOptions) -> Vec<(String, Lake)> {
     let mut out = Vec::new();
     for limit in [0usize, 5] {
         // Deletes, updates and appends of Parquet and inlined rows.
@@ -285,8 +285,8 @@ async fn histories() -> Vec<(String, Lake)> {
         lake.sql("DELETE FROM lake.main.t WHERE id BETWEEN 300 AND 325")
             .await
             .unwrap();
-        restore(&lake, "t", m2).await;
-        restore(&lake, "t", m1).await;
+        restore(&lake, "t", m2, options).await;
+        restore(&lake, "t", m1, options).await;
         out.push((format!("mixes, limit {limit}"), lake));
 
         // A flush, merges and a rewrite inside the window.
@@ -332,8 +332,8 @@ async fn histories() -> Vec<(String, Lake)> {
         lake.sql("UPDATE lake.main.t SET v = 'late' WHERE id = 80")
             .await
             .unwrap();
-        restore(&lake, "t", m2).await;
-        restore(&lake, "t", m1).await;
+        restore(&lake, "t", m2, options).await;
+        restore(&lake, "t", m1, options).await;
         out.push((format!("flush and compaction, limit {limit}"), lake));
 
         // Many rows over several files, restored into several files.
@@ -355,11 +355,11 @@ async fn histories() -> Vec<(String, Lake)> {
         lake.sql("DELETE FROM lake.main.t WHERE id BETWEEN 7000 AND 7395")
             .await
             .unwrap();
-        let mut options = DuckLakeWriteOptions::default();
-        options.target_file_size = Some(4096);
-        options.max_row_group_rows = Some(64);
-        let (ctx, table) = table_with(&lake, "t", options).await;
-        Box::pin(table.restore_rows_to(&ctx.state(), mark))
+        let mut write = DuckLakeWriteOptions::default();
+        write.target_file_size = Some(4096);
+        write.max_row_group_rows = Some(64);
+        let (ctx, table) = table_with(&lake, "t", write).await;
+        Box::pin(table.restore_rows_to_with(&ctx.state(), mark, options.clone()))
             .await
             .unwrap();
         out.push((format!("several files, limit {limit}"), lake));
@@ -379,8 +379,41 @@ const RECORDED: &str = include_str!("fixtures/restore_parity.txt");
 /// which files end, and the rows and row groups of the files it writes.
 #[tokio::test(flavor = "multi_thread")]
 async fn restores_leave_the_recorded_outcome() {
+    check_recorded(&RestoreOptions::default()).await;
+}
+
+/// The same restores, each data file read in batches of about 2 KiB by its
+/// own footer (a few rows of the wide files, hundreds of the narrow), leave
+/// the same rows with the same row ids at every snapshot of each history,
+/// and the same catalog rows wherever the restored rows fit one file. (Where
+/// they roll over a target file size, a file rolls at a batch boundary, so
+/// smaller batches can cut them into more files, as a smaller session batch
+/// size does.) Guards against a batch size that changes the rows a restore
+/// writes.
+#[tokio::test(flavor = "multi_thread")]
+async fn batches_sized_per_file_restore_the_same_rows() {
+    let sized = RestoreOptions::default().with_batch_target_bytes(2048);
+    let default = histories(&RestoreOptions::default()).await;
+    let sized = histories(&sized).await;
+    for ((name, want), (_, got)) in default.iter().zip(&sized) {
+        for snapshot in 1..=want.head() {
+            assert_eq!(
+                got.rows_at("t", Some(snapshot)).await,
+                want.rows_at("t", Some(snapshot)).await,
+                "{name}, snapshot {snapshot}"
+            );
+        }
+        if !name.starts_with("several files") {
+            assert_eq!(outcome(got, "t").await, outcome(want, "t").await, "{name}");
+        }
+    }
+}
+
+/// Restores over [`histories`] under `options` leave the recorded outcome
+/// (or, with `RESTORE_PARITY_BLESS`, record it).
+async fn check_recorded(options: &RestoreOptions) {
     let mut found = Vec::new();
-    for (name, lake) in histories().await {
+    for (name, lake) in histories(options).await {
         found.push(format!("== {name}"));
         found.extend(outcome(&lake, "t").await);
     }

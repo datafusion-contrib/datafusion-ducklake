@@ -3473,6 +3473,70 @@ impl DuckLakeTable {
         Ok(facts.row_count)
     }
 
+    /// The most bytes a row of data file `file` takes decoded, by its
+    /// footer (kept in the session's file-metadata cache): of its row
+    /// groups, the largest estimate per row, each column chunk taken at its
+    /// physical type's width (a byte array at the bytes its values held
+    /// before encoding, where the writer recorded them, else its
+    /// uncompressed size, and a 4-byte offset each). 0 for a file of no
+    /// rows.
+    #[cfg(feature = "restore")]
+    pub(crate) async fn data_file_widest_row(
+        &self,
+        state: &dyn Session,
+        file: &DuckLakeFileData,
+    ) -> DataFusionResult<usize> {
+        use datafusion::parquet::basic::Type as PhysicalType;
+        let resolved = resolve_path(&self.table_path, &file.path, file.path_is_relative)
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        #[cfg(feature = "encryption")]
+        let encryption_key = file.encryption_key.as_deref();
+        #[cfg(not(feature = "encryption"))]
+        let encryption_key = None;
+        let metadata = fetch_parquet_metadata(
+            state,
+            self.object_store_url.as_ref(),
+            &resolved,
+            Some(file.file_size_bytes),
+            file.footer_size,
+            encryption_key,
+            None,
+        )
+        .await?;
+        Ok(metadata
+            .row_groups()
+            .iter()
+            .filter(|group| group.num_rows() > 0)
+            .map(|group| {
+                let rows = u64::try_from(group.num_rows()).unwrap_or(1);
+                let bytes: u64 = group
+                    .columns()
+                    .iter()
+                    .map(|column| {
+                        let width = match column.column_descr().physical_type() {
+                            PhysicalType::BOOLEAN => return rows.div_ceil(8),
+                            PhysicalType::INT32 | PhysicalType::FLOAT => 4,
+                            PhysicalType::INT64 | PhysicalType::DOUBLE => 8,
+                            PhysicalType::INT96 => 12,
+                            PhysicalType::FIXED_LEN_BYTE_ARRAY => {
+                                u64::try_from(column.column_descr().type_length()).unwrap_or(0)
+                            },
+                            PhysicalType::BYTE_ARRAY => {
+                                let values = column
+                                    .unencoded_byte_array_data_bytes()
+                                    .unwrap_or_else(|| column.uncompressed_size());
+                                return u64::try_from(values).unwrap_or(0) + 4 * rows;
+                            },
+                        };
+                        width * rows
+                    })
+                    .sum();
+                usize::try_from(bytes.div_ceil(rows)).unwrap_or(usize::MAX)
+            })
+            .max()
+            .unwrap_or(0))
+    }
+
     /// The `begin_snapshot` of delete file `delete_file_id`.
     pub(crate) fn delete_file_begin_snapshot(&self, delete_file_id: i64) -> DataFusionResult<i64> {
         self.provider
