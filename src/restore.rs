@@ -67,6 +67,28 @@
 //! files read at the mark. The restored rows are read file by file and
 //! streamed into the files they are written to; they are held in memory only
 //! when they are few enough to inline.
+//!
+//! The data files are compared `target_partitions` at a time. Each holds its
+//! delete map and the sets of positions it compares while it is compared;
+//! the positions it removes and restores are then logged, past a buffer of
+//! [`RestoreOptions::position_buffer_bytes`] (32 MiB by default) a log
+//! spilling sorted runs to the session's disk manager, and read
+//! back a file at a time: those restored as that file's rows are read, those
+//! removed as its deletions are recorded, as a keyed mutation records its
+//! own. So the restore holds the positions of a few files at a time, not of
+//! every file it changes, and needs the disk manager to spill them. What the
+//! deletions keep until the commit (positions inlined, and a rewritten delete
+//! file's) is held until it.
+//!
+//! All of these are taken from the session's memory pool (the runtime's
+//! `memory_pool`) as they are held, and given back as they are let go. A
+//! reservation the pool refuses fails the restore before anything is
+//! committed, with DataFusion's `ResourcesExhausted` (as
+//! [`DuckLakeError::DataFusion`], its chain kept), under a message saying
+//! what it could not hold; files it already wrote are removed. Not taken:
+//! the catalog's file lists, the inlined rows and inlined deletions, read
+//! whole, the batches being read and written, and the restored rows held to
+//! be inlined.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -75,18 +97,75 @@ use arrow::array::{BooleanArray, RecordBatch};
 use arrow::datatypes::SchemaRef;
 use datafusion::catalog::Session;
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
+use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use futures::future::BoxFuture;
 use futures::stream::{self, BoxStream};
 use futures::{StreamExt, TryStreamExt};
 
 use crate::DuckLakeError;
-use crate::delete_exec::{DeletionTarget, FileDeletions};
-use crate::keyed_mutation::from_df;
+use crate::keyed_mutation::position_log::{FilePositions, MergedPositions, NextFile, PositionLog};
+use crate::keyed_mutation::{Recorded, from_df, record_positions, spilling_position_log};
 use crate::metadata_provider::{DuckLakeTableColumn, DuckLakeTableFile};
 use crate::metadata_writer::{DroppedDataFile, InlinedRowRef, StagedTableData};
-use crate::rowid_lookup::bounded;
 use crate::table::{DuckLakeTable, rewrite_output_schema, rewrite_scanned_batch};
 use crate::table_writer::DuckLakeTableWriter;
+
+/// How [`DuckLakeTable::restore_rows_to_with`] reads. The default reads as
+/// [`DuckLakeTable::restore_rows_to`] does. No option changes the rows a
+/// restore writes, or their row ids.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct RestoreOptions {
+    /// The bytes each batch of a restored data file's rows is read in: the
+    /// file is read in batches of this many bytes over the widest row its
+    /// footer records (the largest uncompressed size per row of its row
+    /// groups), at least one row and at most the session's batch size. Each
+    /// file is sized on its own, so a very wide file does not shrink the
+    /// batches of the others. `None` (the default) reads every file in
+    /// batches of the session's batch size.
+    ///
+    /// The width is estimated from the footer: each column chunk at its
+    /// physical type's width, a byte array at the bytes its values held
+    /// before encoding where the writer recorded them (else its
+    /// uncompressed size) and a 4-byte offset a row. Restored rows written
+    /// to Parquet by a writer that rolls its files at a target size roll
+    /// them at a batch boundary, so smaller batches can cut the same rows
+    /// into more files, as a smaller session batch size does.
+    pub batch_target_bytes: Option<usize>,
+    /// The bytes of positions (16 each) each of the restore's three logs
+    /// (the positions it removes, and the two lists of those it restores)
+    /// holds before it sorts them and spills them to the session's disk
+    /// manager, which a restore of more positions than this needs. 32 MiB by
+    /// default, as a keyed mutation's
+    /// [`position_buffer_bytes`](crate::KeyedMutationOptions::position_buffer_bytes);
+    /// at least one position is held.
+    pub position_buffer_bytes: usize,
+}
+
+impl Default for RestoreOptions {
+    fn default() -> Self {
+        Self {
+            batch_target_bytes: None,
+            position_buffer_bytes: crate::KeyedMutationOptions::default().position_buffer_bytes,
+        }
+    }
+}
+
+impl RestoreOptions {
+    /// Set [`position_buffer_bytes`](Self::position_buffer_bytes).
+    #[must_use]
+    pub fn with_position_buffer_bytes(mut self, bytes: usize) -> Self {
+        self.position_buffer_bytes = bytes;
+        self
+    }
+
+    /// Set [`batch_target_bytes`](Self::batch_target_bytes).
+    #[must_use]
+    pub fn with_batch_target_bytes(mut self, bytes: usize) -> Self {
+        self.batch_target_bytes = Some(bytes);
+        self
+    }
+}
 
 /// What [`DuckLakeTable::restore_rows_to`] did.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -133,7 +212,19 @@ impl DuckLakeTable {
         state: &dyn Session,
         snapshot: i64,
     ) -> crate::Result<RestoreResult> {
-        let context = RestoreContext::new(self, state, snapshot)?;
+        self.restore_rows_to_with(state, snapshot, RestoreOptions::default())
+            .await
+    }
+
+    /// [`Self::restore_rows_to`] under `options`, which change how the
+    /// restore reads, not what it writes.
+    pub async fn restore_rows_to_with(
+        &self,
+        state: &dyn Session,
+        snapshot: i64,
+        options: RestoreOptions,
+    ) -> crate::Result<RestoreResult> {
+        let context = RestoreContext::new(self, state, snapshot, options)?;
         // Each step's state lives on the heap, keeping this future small for
         // a caller that awaits it inside its own.
         let diff = Box::pin(context.diff(state)).await?;
@@ -177,40 +268,30 @@ struct RestoreContext<'a> {
     /// The table's scoped `data_inlining_row_limit`.
     inline_limit: usize,
     concurrency: usize,
+    options: RestoreOptions,
 }
 
-/// One data file's rows the restore removes, with what the deletion is
-/// recorded against.
-struct RemovedPositions {
+/// One data file's rows (as read at the mark) the restore inserts again; its
+/// positions are in one of the diff's logs.
+struct RestoredFile {
     file: DuckLakeTableFile,
-    /// Its live delete file's positions and their snapshots.
-    existing: HashMap<i64, Option<i64>>,
-    /// Sorted, distinct, each live at the head.
-    positions: Vec<i64>,
+    /// Whether the logged positions are the file's rows not restored, every
+    /// other being restored, rather than the rows restored: the smaller of
+    /// the two, so a large file restored whole costs no list of its rows.
+    all_but: bool,
 }
 
-/// One data file's rows (as read at the mark) the restore inserts again.
-struct RestoredPositions {
-    file: DuckLakeTableFile,
-    positions: Positions,
-    /// How many rows `positions` selects.
-    rows: u64,
-}
-
-/// Positions of a data file, held as the smaller set: the deleted positions
-/// when every other row of a file is restored, so a large file restored
-/// whole costs no set of its rows.
-enum Positions {
-    Only(HashSet<i64>),
-    AllBut(HashSet<i64>),
+/// Positions of a data file, sorted and distinct, held as the smaller list
+/// (see [`RestoredFile::all_but`]), with their bytes in the session's pool.
+struct Positions {
+    all_but: bool,
+    sorted: Vec<i64>,
+    _reservation: MemoryReservation,
 }
 
 impl Positions {
     fn contains(&self, position: i64) -> bool {
-        match self {
-            Self::Only(positions) => positions.contains(&position),
-            Self::AllBut(positions) => !positions.contains(&position),
-        }
+        self.sorted.binary_search(&position).is_ok() != self.all_but
     }
 }
 
@@ -223,7 +304,6 @@ fn remaining(rows: i64, removed: &HashSet<i64>) -> u64 {
     (rows.max(0) as u64).saturating_sub(gone as u64)
 }
 
-/// The rows a restore removes and inserts again.
 /// What a restore reads from the catalog, in one consistent read.
 struct RestoreReads {
     head_files: Vec<DuckLakeTableFile>,
@@ -234,29 +314,89 @@ struct RestoreReads {
     head_rows_at_mark: Vec<crate::metadata_provider::DuckLakeInlinedData>,
 }
 
-#[derive(Default)]
+/// The rows a restore removes and inserts again. The positions of data files
+/// are logged, spilling to the session's disk manager, rather than held: a
+/// restore of many rows holds a bounded part of them at a time.
 struct RestoreDiff {
     ended: Vec<DroppedDataFile>,
-    removed: Vec<RemovedPositions>,
+    /// The positions removed, by data file, each live at the head.
+    removed: PositionLog,
+    /// The data files `removed` holds positions of, by id.
+    removed_files: HashMap<i64, DuckLakeTableFile>,
     removed_inlined: Vec<InlinedRowRef>,
     rows_removed: u64,
-    restored: Vec<RestoredPositions>,
+    /// In catalog order.
+    restored: Vec<RestoredFile>,
+    /// The positions of the files of `restored` that restore them.
+    restored_only: PositionLog,
+    /// The positions of the files of `restored` (`all_but`) that do not.
+    restored_all_but: PositionLog,
     /// Inlined rows to insert again, `[physical columns..., rowid]`.
     restored_inlined: Vec<RecordBatch>,
     rows_restored: u64,
 }
 
-/// One data file's part of the diff.
+/// A data file at the mark, whether its positions are its rows not restored,
+/// its positions (sorted and distinct), and the rows restored.
+type RestoredPart = (DuckLakeTableFile, bool, Vec<i64>, u64);
+
+/// One data file's part of the diff, with the bytes its positions hold in
+/// the session's pool until they are logged.
 enum FileDiff {
     Ended(DroppedDataFile, u64),
     Changed {
-        removed: Option<Box<RemovedPositions>>,
-        restored: Option<Box<RestoredPositions>>,
+        /// The file and its removed positions, sorted and distinct.
+        removed: Option<Box<(DuckLakeTableFile, Vec<i64>)>>,
+        /// What it restores.
+        restored: Option<Box<RestoredPart>>,
+        _held: MemoryReservation,
     },
 }
 
+/// Take `bytes` for a data file's comparison from the session's pool through
+/// `reservation`, refusing it as the pool refuses.
+fn charge(reservation: &MemoryReservation, bytes: usize) -> DataFusionResult<()> {
+    reservation.try_grow(bytes).map_err(|error| {
+        error.context(
+            "a restore could not hold a data file's deletions as it compares the snapshots: \
+             the session's memory pool has no room for them",
+        )
+    })
+}
+
+/// The bytes a hash table of `capacity` entries of `entry` bytes takes: the
+/// entries and a control byte each.
+fn map_bytes(capacity: usize, entry: usize) -> usize {
+    capacity.saturating_mul(entry + 1)
+}
+
+/// The bytes a data file's delete map, as read, takes.
+fn entries_bytes(entries: &HashMap<i64, Option<i64>>) -> usize {
+    map_bytes(
+        entries.capacity(),
+        std::mem::size_of::<(i64, Option<i64>)>(),
+    )
+}
+
+/// The bytes a set of positions takes.
+fn set_bytes(set: &HashSet<i64>) -> usize {
+    map_bytes(set.capacity(), std::mem::size_of::<i64>())
+}
+
+/// `set` as a sorted list.
+fn sorted(set: &HashSet<i64>) -> Vec<i64> {
+    let mut list: Vec<i64> = set.iter().copied().collect();
+    list.sort_unstable();
+    list
+}
+
 impl<'a> RestoreContext<'a> {
-    fn new(head: &'a DuckLakeTable, state: &dyn Session, snapshot: i64) -> crate::Result<Self> {
+    fn new(
+        head: &'a DuckLakeTable,
+        state: &dyn Session,
+        snapshot: i64,
+        options: RestoreOptions,
+    ) -> crate::Result<Self> {
         let name = head.table_name();
         let writer = head.writer().cloned().ok_or_else(|| {
             DuckLakeError::InvalidConfig(format!(
@@ -334,10 +474,13 @@ impl<'a> RestoreContext<'a> {
             physical_schema,
             inline_limit,
             concurrency: state.config().target_partitions().max(1),
+            options,
         })
     }
 
-    /// The rows the restore removes and inserts again.
+    /// The rows the restore removes and inserts again. The data files are
+    /// compared `concurrency` at a time, each file's positions logged as its
+    /// comparison ends.
     async fn diff(&self, state: &dyn Session) -> crate::Result<RestoreDiff> {
         let head = self.head;
         let mark = &self.mark;
@@ -370,56 +513,70 @@ impl<'a> RestoreContext<'a> {
             .into_iter()
             .map(|file| (file.data_file_id, file))
             .collect();
+        let pool = Arc::clone(&state.runtime_env().memory_pool);
+        let reservation = || MemoryConsumer::new("restore comparison").register(&pool);
 
         let mut pending: Vec<BoxFuture<'_, DataFusionResult<FileDiff>>> = Vec::new();
         for file in head_files {
             let at_mark = mark_files.remove(&file.data_file_id);
             let head_inlined = head_inlined.get(&file.data_file_id);
             let mark_inlined = mark_inlined.get(&file.data_file_id);
+            let held = reservation();
             pending.push(Box::pin(async move {
                 match at_mark {
-                    None => added_file(head, state, file, head_inlined, self.inline_limit).await,
+                    None => {
+                        added_file(head, state, file, head_inlined, self.inline_limit, held).await
+                    },
                     Some(at_mark) => {
-                        shared_file(head, mark, state, file, at_mark, head_inlined, mark_inlined)
-                            .await
+                        shared_file(
+                            head,
+                            mark,
+                            state,
+                            file,
+                            at_mark,
+                            head_inlined,
+                            mark_inlined,
+                            held,
+                        )
+                        .await
                     },
                 }
             }));
         }
         for file in mark_files.into_values() {
             let mark_inlined = mark_inlined.get(&file.data_file_id);
+            let held = reservation();
             pending.push(Box::pin(async move {
                 let removed = removed_at(mark, state, &file, mark_inlined, None).await?;
+                charge(&held, set_bytes(&removed))?;
                 let rows = remaining(row_count(mark, state, &file).await?, &removed);
+                let all_but = sorted(&removed);
+                drop(removed);
                 Ok(FileDiff::Changed {
                     removed: None,
-                    restored: (rows > 0).then(|| {
-                        Box::new(RestoredPositions {
-                            file,
-                            positions: Positions::AllBut(removed),
-                            rows,
-                        })
-                    }),
+                    restored: (rows > 0).then(|| Box::new((file, true, all_but, rows))),
+                    _held: held,
                 })
             }));
         }
 
-        let mut diff = RestoreDiff::default();
-        let mut files = bounded(pending, self.concurrency).await.map_err(from_df)?;
-        // In catalog order, whatever order the reads finished in.
-        files.sort_by_key(|file| match file {
-            FileDiff::Ended(ended, _) => ended.data_file_id,
-            FileDiff::Changed {
-                removed,
-                restored,
-            } => removed
-                .as_ref()
-                .map(|removed| removed.file.data_file_id)
-                .or(restored.as_ref().map(|restored| restored.file.data_file_id))
-                .unwrap_or_default(),
-        });
-        for file in files {
-            match file {
+        let mut diff = RestoreDiff {
+            ended: Vec::new(),
+            removed: spilling_position_log(state, self.options.position_buffer_bytes),
+            removed_files: HashMap::new(),
+            removed_inlined: Vec::new(),
+            rows_removed: 0,
+            restored: Vec::new(),
+            restored_only: spilling_position_log(state, self.options.position_buffer_bytes),
+            restored_all_but: spilling_position_log(state, self.options.position_buffer_bytes),
+            restored_inlined: Vec::new(),
+            rows_restored: 0,
+        };
+        // Each file's positions are logged as its comparison ends, so only
+        // the files being compared hold theirs.
+        let mut files = stream::iter(pending).buffer_unordered(self.concurrency);
+        while let Some(file) = files.next().await {
+            match file.map_err(from_df)? {
                 FileDiff::Ended(ended, rows) => {
                     diff.rows_removed += rows;
                     diff.ended.push(ended);
@@ -427,18 +584,40 @@ impl<'a> RestoreContext<'a> {
                 FileDiff::Changed {
                     removed,
                     restored,
+                    _held,
                 } => {
                     if let Some(removed) = removed {
-                        diff.rows_removed += removed.positions.len() as u64;
-                        diff.removed.push(*removed);
+                        let (file, positions) = *removed;
+                        diff.rows_removed += positions.len() as u64;
+                        diff.removed
+                            .append(file.data_file_id, positions)
+                            .await
+                            .map_err(from_df)?;
+                        diff.removed_files.insert(file.data_file_id, file);
                     }
                     if let Some(restored) = restored {
-                        diff.rows_restored += restored.rows;
-                        diff.restored.push(*restored);
+                        let (file, all_but, positions, rows) = *restored;
+                        diff.rows_restored += rows;
+                        let log = if all_but {
+                            &mut diff.restored_all_but
+                        } else {
+                            &mut diff.restored_only
+                        };
+                        log.append(file.data_file_id, positions)
+                            .await
+                            .map_err(from_df)?;
+                        diff.restored.push(RestoredFile {
+                            file,
+                            all_but,
+                        });
                     }
                 },
             }
         }
+        drop(files);
+        // In catalog order, whatever order the comparisons finished in.
+        diff.ended.sort_by_key(|ended| ended.data_file_id);
+        diff.restored.sort_by_key(|file| file.file.data_file_id);
 
         // An inlined row version is the same version at both snapshots exactly
         // when its table, row id and begin snapshot agree: an update ends a
@@ -491,17 +670,26 @@ impl<'a> RestoreContext<'a> {
         let RestoreDiff {
             ended,
             removed,
+            removed_files,
             removed_inlined,
             rows_removed,
             restored,
+            restored_only,
+            restored_all_but,
             restored_inlined,
             rows_restored,
         } = diff;
         let head = self.head;
         let base_snapshot = head.snapshot_id();
         let table_name = head.table_name();
-        let (data, row_ids) =
-            Box::pin(self.stage_restored(state, restored, restored_inlined, rows_restored)).await?;
+        let (data, row_ids) = Box::pin(self.stage_restored(
+            state,
+            restored,
+            [restored_only, restored_all_but],
+            restored_inlined,
+            rows_restored,
+        ))
+        .await?;
         let data_files = |data: &StagedTableData| match data {
             StagedTableData::Files(files) => files
                 .iter()
@@ -511,10 +699,10 @@ impl<'a> RestoreContext<'a> {
         };
 
         // Each file's removed rows are deleted as official's
-        // `DuckLakeDelete::FlushDelete` deletes them, every outcome kept so a
-        // failure still knows the delete files the others wrote.
-        let commit_snapshot = match self.table_writer.next_snapshot_id() {
-            Ok(next) => next.map_or(base_snapshot + 1, |next| next.max(base_snapshot + 1)),
+        // `DuckLakeDelete::FlushDelete` deletes them, one file at a time read
+        // back from the log, as a keyed mutation records its deletions.
+        let recorded = match record_positions(head, state, removed, &removed_files).await {
+            Ok(recorded) => recorded,
             Err(error) => {
                 self.table_writer
                     .remove_unstaged(&self.schema_name, table_name, data_files(&data))
@@ -522,48 +710,22 @@ impl<'a> RestoreContext<'a> {
                 return Err(error);
             },
         };
-        let pending: Vec<BoxFuture<'_, DataFusionResult<DataFusionResult<FileDeletions>>>> =
-            removed
-                .iter()
-                .map(
-                    |file| -> BoxFuture<'_, DataFusionResult<DataFusionResult<FileDeletions>>> {
-                        Box::pin(async move {
-                            let mut deletions = FileDeletions::dated(commit_snapshot);
-                            let recorded = deletions
-                                .record(
-                                    head,
-                                    &self.table_writer,
-                                    &self.schema_name,
-                                    table_name,
-                                    &DeletionTarget::of_file(&file.file, &file.existing),
-                                    file.positions.clone(),
-                                    self.inline_limit,
-                                    base_snapshot,
-                                )
-                                .await;
-                            Ok(recorded.map(|()| deletions))
-                        })
-                    },
-                )
-                .collect();
-        let recorded = bounded(pending, self.concurrency).await.map_err(from_df)?;
-        let mut deletions = FileDeletions::default();
-        let mut failure = None;
-        for recorded in recorded {
-            match recorded {
-                Ok(recorded) => deletions.absorb(recorded),
-                Err(error) => failure = failure.or(Some(error)),
-            }
-        }
+        // What the deletions keep stays charged until the commit.
+        let Recorded {
+            deletions: mut recorded_deletions,
+            failure,
+            held: _held,
+            ..
+        } = recorded;
         if let Some(error) = failure {
             let mut written = data_files(&data);
             written.extend(
-                deletions
+                recorded_deletions
                     .positional
                     .iter()
                     .map(|entry| &entry.delete)
                     .chain(
-                        deletions
+                        recorded_deletions
                             .rewritten
                             .iter()
                             .map(|rewritten| &rewritten.entry.delete.delete),
@@ -573,8 +735,22 @@ impl<'a> RestoreContext<'a> {
             self.table_writer
                 .remove_unstaged(&self.schema_name, table_name, written)
                 .await;
-            return Err(from_df(error));
+            return Err(error);
         }
+        // In catalog order, whatever order the files were recorded in.
+        recorded_deletions
+            .positional
+            .sort_by_key(|entry| entry.data_file_id);
+        recorded_deletions
+            .rewritten
+            .sort_by_key(|rewritten| rewritten.entry.data_file_id);
+        recorded_deletions
+            .inlined
+            .sort_by_key(|inlined| inlined.data_file_id);
+        recorded_deletions
+            .dropped
+            .sort_by_key(|dropped| dropped.data_file_id);
+        let mut deletions = recorded_deletions;
         deletions.dropped.extend(ended);
         let files_ended = deletions.dropped.len();
 
@@ -618,11 +794,14 @@ impl<'a> RestoreContext<'a> {
 
     /// The restored rows as staged data: inlined with their row ids when they
     /// number at most the limit and the backend inlines them, else written to
-    /// Parquet files that embed their row ids, streamed file by file.
+    /// Parquet files that embed their row ids, streamed file by file. Each
+    /// file's positions are read back from `logs` (its restored positions,
+    /// then its positions not restored) as its rows are read.
     async fn stage_restored(
         &self,
         state: &dyn Session,
-        restored: Vec<RestoredPositions>,
+        restored: Vec<RestoredFile>,
+        logs: [PositionLog; 2],
         restored_inlined: Vec<RecordBatch>,
         rows: u64,
     ) -> crate::Result<(StagedTableData, Option<Vec<i64>>)> {
@@ -631,15 +810,45 @@ impl<'a> RestoreContext<'a> {
         }
         let head = self.head;
         let table_name = head.table_name();
-        let source = || -> BoxStream<'_, DataFusionResult<RecordBatch>> {
-            stream::iter(restored.iter())
-                .map(move |file| file_rows(head, state, &file.file, &file.positions))
-                .flatten()
-                .chain(stream::iter(restored_inlined.iter().cloned().map(Ok)))
-                .boxed()
-        };
+        let [only, all_but] = logs;
+        let cursors = [
+            LogCursor::new(only.into_merged().await.map_err(from_df)?),
+            LogCursor::new(all_but.into_merged().await.map_err(from_df)?),
+        ];
+        let files = stream::unfold(
+            (restored.into_iter(), cursors),
+            move |(mut files, mut cursors)| async move {
+                let file = files.next()?;
+                let cursor = &mut cursors[usize::from(file.all_but)];
+                let read = cursor.take(file.file.data_file_id).await;
+                Some((
+                    read.map(|(sorted, reservation)| {
+                        (
+                            file.file,
+                            Positions {
+                                all_but: file.all_but,
+                                sorted,
+                                _reservation: reservation,
+                            },
+                        )
+                    }),
+                    (files, cursors),
+                ))
+            },
+        );
+        let batch_target_bytes = self.options.batch_target_bytes;
+        let source = files
+            .map(move |file| match file {
+                Ok((file, positions)) => {
+                    file_rows(head, state, file, positions, batch_target_bytes)
+                },
+                Err(error) => stream::once(async move { Err(error) }).boxed(),
+            })
+            .flatten()
+            .chain(stream::iter(restored_inlined.into_iter().map(Ok)))
+            .boxed();
         if self.inline_limit > 0 && rows <= self.inline_limit as u64 {
-            let batches: Vec<RecordBatch> = source().try_collect().await.map_err(from_df)?;
+            let batches: Vec<RecordBatch> = source.try_collect().await.map_err(from_df)?;
             let width = self.physical_schema.fields().len();
             let new_versions = batches
                 .iter()
@@ -672,7 +881,7 @@ impl<'a> RestoreContext<'a> {
             return Ok((StagedTableData::Files(files), None));
         }
         let files =
-            crate::update_exec::write_rewritten_stream(self.restored_files_session()?, source())
+            crate::update_exec::write_rewritten_stream(self.restored_files_session()?, source)
                 .await
                 .map_err(from_df)?;
         Ok((StagedTableData::Files(files), None))
@@ -694,6 +903,48 @@ impl<'a> RestoreContext<'a> {
     }
 }
 
+/// A merged position log read file by file, in order of file id.
+struct LogCursor {
+    merged: MergedPositions,
+    /// The next file read and not yet taken.
+    next: Option<FilePositions>,
+    done: bool,
+}
+
+impl LogCursor {
+    fn new(merged: MergedPositions) -> Self {
+        Self {
+            merged,
+            next: None,
+            done: false,
+        }
+    }
+
+    /// The positions logged of data file `id`, with their reservation; none
+    /// when it has none. Files are taken in order of id.
+    async fn take(&mut self, id: i64) -> DataFusionResult<(Vec<i64>, MemoryReservation)> {
+        loop {
+            match &self.next {
+                Some(next) if next.data_file_id == id => {
+                    let next = self.next.take().expect("matched above");
+                    return Ok((next.positions, next.reservation));
+                },
+                Some(next) if next.data_file_id > id => break,
+                _ if self.done => break,
+                _ => {},
+            }
+            match self.merged.next_file(None).await? {
+                NextFile::File(file) => self.next = Some(file),
+                // Nothing else of the restore's is in flight to give memory
+                // back.
+                NextFile::Refused(_, error) => return Err(error),
+                NextFile::Done => self.done = true,
+            }
+        }
+        Ok((Vec::new(), self.merged.empty_reservation()))
+    }
+}
+
 /// A head file not live at the mark: all its live rows are removed, as
 /// official's `DELETE` removes every row of a file
 /// (`DuckLakeDelete::FlushDelete`). A file without a delete file is ended
@@ -702,36 +953,41 @@ impl<'a> RestoreContext<'a> {
 /// and is ended whole when they are more. A file with deletions already in
 /// `ducklake_inlined_delete_<table_id>` is never ended, as official does not
 /// count them towards its rows deleted; its live rows are deleted as a
-/// `DELETE` deletes them.
+/// `DELETE` deletes them. What the comparison holds is taken from the
+/// session's pool through `held`.
 async fn added_file(
     head: &DuckLakeTable,
     state: &dyn Session,
     file: DuckLakeTableFile,
     inlined: Option<&HashSet<i64>>,
     inline_limit: usize,
+    held: MemoryReservation,
 ) -> DataFusionResult<FileDiff> {
     let existing = match &file.delete_file {
         Some(delete_file) => head.read_delete_file_entries(state, delete_file).await?,
         None => HashMap::new(),
     };
+    charge(&held, entries_bytes(&existing))?;
     let removed = removed_at(head, state, &file, inlined, Some(&existing)).await?;
+    drop(existing);
+    charge(&held, set_bytes(&removed))?;
     let rows = row_count(head, state, &file).await?;
     let live = remaining(rows, &removed);
     if live == 0 {
         return Ok(FileDiff::Changed {
             removed: None,
             restored: None,
+            _held: held,
         });
     }
     let inlines = file.delete_file_id.is_some() && inline_limit > 0 && live <= inline_limit as u64;
     if inlines || inlined.is_some_and(|inlined| !inlined.is_empty()) {
+        charge(&held, live as usize * std::mem::size_of::<i64>())?;
+        let positions: Vec<i64> = (0..rows).filter(|pos| !removed.contains(pos)).collect();
         return Ok(FileDiff::Changed {
-            removed: Some(Box::new(RemovedPositions {
-                file,
-                existing,
-                positions: (0..rows).filter(|pos| !removed.contains(pos)).collect(),
-            })),
+            removed: Some(Box::new((file, positions))),
             restored: None,
+            _held: held,
         });
     }
     Ok(FileDiff::Ended(
@@ -745,6 +1001,8 @@ async fn added_file(
 
 /// A file live at both snapshots: the positions live at the head but not at
 /// the mark are removed, those live at the mark but not at the head restored.
+/// What the comparison holds is taken from the session's pool through `held`.
+#[allow(clippy::too_many_arguments)]
 async fn shared_file(
     head: &DuckLakeTable,
     mark: &DuckLakeTable,
@@ -753,12 +1011,15 @@ async fn shared_file(
     at_mark: DuckLakeTableFile,
     head_inlined: Option<&HashSet<i64>>,
     mark_inlined: Option<&HashSet<i64>>,
+    held: MemoryReservation,
 ) -> DataFusionResult<FileDiff> {
     let existing = match &file.delete_file {
         Some(delete_file) => head.read_delete_file_entries(state, delete_file).await?,
         None => HashMap::new(),
     };
+    charge(&held, entries_bytes(&existing))?;
     let removed_at_head = removed_at(head, state, &file, head_inlined, Some(&existing)).await?;
+    charge(&held, set_bytes(&removed_at_head))?;
     // The same delete file at both snapshots dates each position it records,
     // so the mark's set needs no second read.
     let same_delete_file =
@@ -771,6 +1032,8 @@ async fn shared_file(
         same_delete_file.then_some(&existing),
     )
     .await?;
+    drop(existing);
+    charge(&held, set_bytes(&removed_at_mark))?;
     let rows = row_count(head, state, &file).await?;
     let mut removed: Vec<i64> = removed_at_mark
         .difference(&removed_at_head)
@@ -778,26 +1041,22 @@ async fn shared_file(
         .filter(|pos| (0..rows).contains(pos))
         .collect();
     removed.sort_unstable();
-    let restored: HashSet<i64> = removed_at_head
+    let mut restored: Vec<i64> = removed_at_head
         .difference(&removed_at_mark)
         .copied()
         .filter(|pos| (0..rows).contains(pos))
         .collect();
+    restored.sort_unstable();
+    charge(
+        &held,
+        (removed.capacity() + restored.capacity()) * std::mem::size_of::<i64>(),
+    )?;
+    let restored_rows = restored.len() as u64;
     Ok(FileDiff::Changed {
-        removed: (!removed.is_empty()).then(|| {
-            Box::new(RemovedPositions {
-                file,
-                existing,
-                positions: removed,
-            })
-        }),
-        restored: (!restored.is_empty()).then(|| {
-            Box::new(RestoredPositions {
-                file: at_mark,
-                rows: restored.len() as u64,
-                positions: Positions::Only(restored),
-            })
-        }),
+        removed: (!removed.is_empty()).then(|| Box::new((file, removed))),
+        restored: (!restored.is_empty())
+            .then(|| Box::new((at_mark, false, restored, restored_rows))),
+        _held: held,
     })
 }
 
@@ -848,24 +1107,34 @@ async fn row_count(
 /// The rows of `file` at `positions`, read in `table`'s columns as
 /// `[physical columns..., rowid]` with each row's `rowid`, its delete files
 /// not applied: the positions include rows deleted since. `file` need not be
-/// live at `table`'s snapshot.
+/// live at `table`'s snapshot. The positions are held until the stream ends.
+/// With `batch_target_bytes`, the file is read in batches of about that many
+/// bytes ([`file_batch_rows`]); without it, of the session's batch size.
 fn file_rows<'a>(
     table: &'a DuckLakeTable,
     state: &'a dyn Session,
-    file: &'a DuckLakeTableFile,
-    positions: &'a Positions,
+    file: DuckLakeTableFile,
+    positions: Positions,
+    batch_target_bytes: Option<usize>,
 ) -> BoxStream<'a, DataFusionResult<RecordBatch>> {
     let physical_schema = table.physical_schema();
     let out_schema = rewrite_output_schema(&physical_schema);
+    let positions = Arc::new(positions);
     stream::once(async move {
-        let mut unmasked = file.clone();
+        let mut unmasked = file;
         unmasked.delete_file = None;
         unmasked.delete_file_id = None;
         let scan = table
             .build_update_scan_with_snapshot(state, &unmasked, false, None, None)
             .await?;
-        let rows =
-            datafusion::physical_plan::execute_stream(Arc::clone(&scan.scan), state.task_ctx())?;
+        let context = match batch_target_bytes {
+            Some(target) => {
+                let rows = file_batch_rows(table, state, &unmasked, target).await?;
+                with_batch_size(state, rows)
+            },
+            None => state.task_ctx(),
+        };
+        let rows = datafusion::physical_plan::execute_stream(Arc::clone(&scan.scan), context)?;
         Ok::<_, DataFusionError>(
             rows.map(move |batch| {
                 let Some(rewritten) = rewrite_scanned_batch(
@@ -894,6 +1163,37 @@ fn file_rows<'a>(
     })
     .try_flatten()
     .boxed()
+}
+
+/// The rows of `file` that take about `target` bytes, by the widest row its
+/// footer records: at least one, at most the session's batch size.
+async fn file_batch_rows(
+    table: &DuckLakeTable,
+    state: &dyn Session,
+    file: &DuckLakeTableFile,
+    target: usize,
+) -> DataFusionResult<usize> {
+    let session = state.config().batch_size().max(1);
+    let widest = table.data_file_widest_row(state, &file.file).await?;
+    if widest == 0 {
+        return Ok(session);
+    }
+    Ok((target / widest).clamp(1, session))
+}
+
+/// `state`'s task context, reading batches of `rows` rows.
+fn with_batch_size(state: &dyn Session, rows: usize) -> Arc<datafusion::execution::TaskContext> {
+    let task = state.task_ctx();
+    Arc::new(datafusion::execution::TaskContext::new(
+        task.task_id(),
+        task.session_id(),
+        task.session_config().clone().with_batch_size(rows),
+        task.scalar_functions().clone(),
+        task.higher_order_functions().clone(),
+        task.aggregate_functions().clone(),
+        task.window_functions().clone(),
+        task.runtime_env(),
+    ))
 }
 
 /// The trailing `rowid` column of a `[physical columns..., rowid]` batch.
@@ -1124,5 +1424,109 @@ mod tests {
                 "{change}"
             );
         }
+    }
+
+    /// A narrow file and a wide one, read for a restore with a batch target
+    /// of 64 KiB: the narrow file in batches of many rows, the wide one in
+    /// batches of a few, each sized from its own footer; and every row read
+    /// either way. Guards against one batch size, the widest file's, for
+    /// every file.
+    #[cfg(all(feature = "write-sqlite", feature = "metadata-sqlite"))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn each_file_is_read_in_batches_of_its_own_rows() {
+        use crate::MetadataWriter as _;
+        use arrow::array::{Int64Array, StringArray};
+        use arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::catalog::TableProvider as _;
+        use datafusion::execution::memory_pool::MemoryConsumer;
+        let temp = tempfile::TempDir::new().unwrap();
+        let url = format!("sqlite:{}?mode=rwc", temp.path().join("c.db").display());
+        let writer = Arc::new(
+            crate::SqliteMetadataWriter::new_with_init(&url)
+                .await
+                .unwrap(),
+        );
+        writer.set_data_path(temp.path().to_str().unwrap()).unwrap();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("v", DataType::Utf8, false),
+        ]));
+        let rows = |ids: std::ops::Range<i64>, width: usize| {
+            RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int64Array::from_iter_values(ids.clone())) as _,
+                    Arc::new(StringArray::from_iter_values(
+                        ids.map(|id| format!("{id:0>width$}")),
+                    )),
+                ],
+            )
+            .unwrap()
+        };
+        let metadata: Arc<dyn crate::MetadataWriter> = writer.clone();
+        let table_writer = DuckLakeTableWriter::new(
+            metadata,
+            Arc::new(object_store::local::LocalFileSystem::new()),
+        )
+        .unwrap()
+        .with_options(&crate::DuckLakeWriteOptions::default().with_data_inlining_row_limit(0));
+        table_writer
+            .append_table("main", "t", &[rows(0..20_000, 8)])
+            .await
+            .unwrap();
+        table_writer
+            .append_table("main", "t", &[rows(20_000..20_200, 10_000)])
+            .await
+            .unwrap();
+        let provider = Arc::new(crate::SqliteMetadataProvider::new(&url).await.unwrap());
+        let ctx = datafusion::prelude::SessionContext::new();
+        let catalog = crate::DuckLakeCatalog::with_writer(provider, writer).unwrap();
+        crate::DuckLakeCatalog::register(&ctx, "lake", catalog);
+        let provider = ctx
+            .catalog("lake")
+            .unwrap()
+            .schema("main")
+            .unwrap()
+            .table("t")
+            .await
+            .unwrap()
+            .unwrap();
+        let table = (provider.as_ref() as &dyn std::any::Any)
+            .downcast_ref::<DuckLakeTable>()
+            .unwrap()
+            .clone();
+        assert_eq!(table.schema().fields().len(), 2);
+        let state = ctx.state();
+        let pool = Arc::clone(&state.runtime_env().memory_pool);
+        let mut read = Vec::new();
+        for file in table.files().unwrap() {
+            let mut sizes = Vec::new();
+            for target in [None, Some(64 << 10)] {
+                let positions = Positions {
+                    all_but: true,
+                    sorted: Vec::new(),
+                    _reservation: MemoryConsumer::new("test").register(&pool),
+                };
+                let batches: Vec<RecordBatch> =
+                    file_rows(&table, &state, file.clone(), positions, target)
+                        .try_collect()
+                        .await
+                        .unwrap();
+                let rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+                let widest = batches.iter().map(RecordBatch::num_rows).max().unwrap();
+                sizes.push((rows, widest));
+            }
+            read.push(sizes);
+        }
+        read.sort();
+        let session = state.config().batch_size();
+        // The wide file: 200 rows of 10 KB, six rows a batch with the target.
+        assert_eq!(read[0][0], (200, 200));
+        assert_eq!(read[0][1].0, 200);
+        assert!(read[0][1].1 <= 6, "{read:?}");
+        // The narrow file: 20,000 rows of about 20 bytes, thousands a batch.
+        assert_eq!(read[1][0], (20_000, session));
+        assert_eq!(read[1][1].0, 20_000);
+        assert!(read[1][1].1 >= 2_000, "{read:?}");
     }
 }

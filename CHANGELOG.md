@@ -24,6 +24,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   matches at a time (128 MiB) and the buffer of matched positions it keeps before spilling
   (32 MiB); `KeyedMutation::memory_bound` gives their sum. The options do not apply to the methods
   that take batches.
+- `DuckLakeTable::restore_rows_to_with` and `RestoreOptions`: `position_buffer_bytes`, the
+  positions a restore's logs hold before they spill (32 MiB by default), and
+  `batch_target_bytes`, a restore that
+  reads each data file it restores rows from in batches of about that many bytes, sized from that
+  file's footer (at least one row, at most the session's batch size), so a very wide file no longer
+  sets the batch size of every file. The rows restored are unchanged; files rolled at a target
+  size roll at batch boundaries, as under any batch size.
+- `KeyedMutation::delete_rowids_from`: `DuckLakeTable::delete_rowids` of rowids read from an
+  execution plan of one `Int64` column, in bounded memory. The ids are sorted by the same spilling
+  sort, located a chunk at a time (each chunk reading only the files whose rowid range may hold its
+  ids), and the positions found logged and recorded as the keyed `_from` methods record theirs; the
+  outcome and the catalog rows are those of `delete_rowids` over the same ids. A NULL id, or a plan
+  that is not one `Int64` column, is refused with `InvalidConfig` before anything is written.
 
 ### Deprecated
 
@@ -31,6 +44,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `DuckLakeTableWriter::write_delete_file` no longer records them.
 
 ### Changed
+
+- **BREAKING** (behaviour): keyed mutations take what they hold outside their batches from the
+  session's memory pool (the runtime's `memory_pool`) as it grows, and give it back as they let
+  go: every byte their sort reserves (its threshold, `KeyedMutationOptions::sort_memory_bytes`,
+  raised for a wide staged row, is a spill threshold, not memory set aside), the chunk of keys
+  being matched, the buffer and the runs of matched positions, what recording a data file's
+  deletions holds and what the deletions keep until the commit, and the matched inlined rows. A
+  reservation the pool refuses fails the mutation with DataFusion's `ResourcesExhausted`, its
+  chain kept, before anything is committed. `KeyedMutation::delete_by_keys`, `update_by_keys` and
+  `upsert_by_keys`, which take batches, are charged the same way for the positions they hold and
+  record; `DuckLakeTable::delete_rowids`, `delete_positions` and `update_rowids` use none of these
+  structures and are not charged. The position buffer spills when the pool refuses it room, at
+  most 32 runs of positions are read back at once (more are merged first, fewer at a time when the
+  pool refuses room for 32 read buffers, down to two), a data file whose recording the pool
+  refuses while other files are being recorded keeps its positions charged and waits until one of
+  them is recorded, then is tried again (refused with none in flight, it fails the mutation), and
+  a staged batch is cut into the sort's pieces as the sort reads them rather than all at once. `KeyedMutation::memory_bound`
+  is the sum of the configured sizes and no longer presented as a bound.
 
 - **BREAKING** (behaviour): `update_by_keys` writes each new row version as it is matched rather
   than collecting them all first, so the versions are in the order the batches of the files read
@@ -67,6 +98,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   bounded by a `FairSpillPool`: every batch read ahead is charged to one reservation, so the pool
   judges the read-ahead by all it holds rather than by one batch, and refuses it, falling back to
   sequential reads, when it would pass the consumer's share. (#462)
+- `DuckLakeTable::restore_rows_to` no longer holds the positions of every data file it changes,
+  and their delete files' deletions, until it commits: it compares the files `target_partitions`
+  at a time and logs the positions each removes and restores, spilling them to the session's disk
+  manager, then reads them back a file at a time as it writes the restored rows and records the
+  deletions. What it holds is taken from the session's memory pool, and a reservation the pool
+  refuses fails the restore with DataFusion's `ResourcesExhausted` before anything is committed.
+  The rows, files and catalog rows it writes are unchanged. A restore whose positions pass a log's
+  buffer (`RestoreOptions::position_buffer_bytes`, 32 MiB by default, about two million
+  positions) now needs the session's disk manager to spill them; a session with the disk manager
+  disabled fails such a restore, which it used to run.
+- A write with its own encode budget (`DuckLakeWriteOptions::encode_memory`) split into lanes, or
+  writing several partitions at once, gives each lane an equal share of the budget (`1 / n` of
+  its limit) and each open partition an equal share of the budget (or its lane's share) over the
+  partitions open at the time, so one lane or partition no longer spends another's room and
+  then, with none of its own row groups out, goes past the budget. A queue past its share appends
+  its own row groups first. The files written are unchanged.
+- A write with its own encode budget (`DuckLakeWriteOptions::encode_memory`) no longer grows the
+  row group it assembles past the budget while row groups it could append are out: an encoded row
+  group waiting to be appended, or one still encoding, is appended first, waiting for its
+  encoding if need be. Only a queue with none of its row groups out lets a row group grow past
+  the budget. Row groups, encodings and files are unchanged, and nothing changes without a
+  budget.
 
 ## [0.10.0] - 2026-12-03
 

@@ -11,7 +11,9 @@ use arrow::array::{ArrayRef, AsArray, BooleanBuilder, RecordBatch, UInt64Array};
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use arrow::row::{RowConverter, SortField};
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
-use datafusion::execution::memory_pool::{MemoryLimit, MemoryPool, MemoryReservation};
+use datafusion::execution::memory_pool::{
+    MemoryConsumer, MemoryLimit, MemoryPool, MemoryReservation,
+};
 use datafusion::execution::runtime_env::RuntimeEnvBuilder;
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_expr::expressions::Column;
@@ -290,6 +292,18 @@ fn row_bytes(batch: &RecordBatch) -> usize {
 /// the average makes a wide piece): a sort holds its largest piece several
 /// times over, so a piece wider than its share of the limit could not be
 /// sorted in it at all.
+///
+/// The limit is the threshold the sort spills at, not memory set aside:
+/// raising it allocates nothing. Every byte the sort reserves is also taken
+/// from the session's memory pool (`parent`) as the sort reserves it, and
+/// given back as it frees it, through one reservation for the sort's
+/// spillable buffer and one for its merge workspace, which DataFusion keeps
+/// apart (the workspace is not spillable), so that a pool that shares
+/// spillable memory fairly treats them as DataFusion's own sort's. A
+/// reservation the session's pool refuses is refused here too, and the sort
+/// spills or fails as it does at its own threshold; a growth DataFusion
+/// takes without asking (`grow`, for batches already in memory) is taken
+/// there too, past its limit if need be.
 #[derive(Debug)]
 pub(super) struct SortPool {
     /// The limit the pool was made with.
@@ -297,15 +311,47 @@ pub(super) struct SortPool {
     limit: AtomicUsize,
     reserved: AtomicUsize,
     peak: AtomicUsize,
+    /// What the sort's spillable buffer holds, in the session's pool.
+    spillable: Option<MemoryReservation>,
+    /// What the sort's merge workspace and other unspillable reservations
+    /// hold, in the session's pool.
+    unspillable: Option<MemoryReservation>,
+    /// Whether the session's pool has refused a reservation.
+    refused: std::sync::atomic::AtomicBool,
 }
 
 impl SortPool {
+    #[cfg(test)]
     pub(super) fn new(memory: usize) -> Self {
+        Self::charging(memory, None)
+    }
+
+    /// A sort's pool spilling at `memory` bytes whose reservations are also
+    /// taken from `parent`, when given.
+    pub(super) fn charging(memory: usize, parent: Option<&Arc<dyn MemoryPool>>) -> Self {
         Self {
             memory,
             limit: AtomicUsize::new(memory),
             reserved: AtomicUsize::new(0),
             peak: AtomicUsize::new(0),
+            spillable: parent.map(|pool| {
+                MemoryConsumer::new("keyed mutation sort")
+                    .with_can_spill(true)
+                    .register(pool)
+            }),
+            unspillable: parent
+                .map(|pool| MemoryConsumer::new("keyed mutation sort merge").register(pool)),
+            refused: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    /// The reservation in the session's pool that `reservation`'s bytes are
+    /// taken from.
+    fn parent(&self, reservation: &MemoryReservation) -> Option<&MemoryReservation> {
+        if reservation.consumer().can_spill() {
+            self.spillable.as_ref()
+        } else {
+            self.unspillable.as_ref()
         }
     }
 
@@ -337,13 +383,19 @@ impl MemoryPool for SortPool {
         "keyed mutation sort"
     }
 
-    fn grow(&self, _reservation: &MemoryReservation, additional: usize) {
+    fn grow(&self, reservation: &MemoryReservation, additional: usize) {
+        if let Some(parent) = self.parent(reservation) {
+            parent.grow(additional);
+        }
         let reserved = self.reserved.fetch_add(additional, Ordering::SeqCst) + additional;
         self.peak.fetch_max(reserved, Ordering::SeqCst);
     }
 
-    fn shrink(&self, _reservation: &MemoryReservation, shrink: usize) {
+    fn shrink(&self, reservation: &MemoryReservation, shrink: usize) {
         self.reserved.fetch_sub(shrink, Ordering::SeqCst);
+        if let Some(parent) = self.parent(reservation) {
+            parent.shrink(shrink);
+        }
     }
 
     fn try_grow(&self, reservation: &MemoryReservation, additional: usize) -> DataFusionResult<()> {
@@ -361,6 +413,13 @@ impl MemoryPool for SortPool {
                     reservation.consumer().name()
                 ))
             })?;
+        if let Some(parent) = self.parent(reservation)
+            && let Err(error) = parent.try_grow(additional)
+        {
+            self.reserved.fetch_sub(additional, Ordering::SeqCst);
+            self.refused.store(true, Ordering::SeqCst);
+            return Err(error);
+        }
         self.peak
             .fetch_max(self.reserved.load(Ordering::SeqCst), Ordering::SeqCst);
         Ok(())
@@ -471,16 +530,25 @@ async fn sorted(
     rows: BoxStream<'static, DataFusionResult<RecordBatch>>,
     ordering: Vec<PhysicalSortExpr>,
     session: &TaskContext,
-    memory: usize,
+    memory: &SortMemory,
 ) -> crate::Result<SendableRecordBatchStream> {
     sorted_in(
         schema,
         rows,
         ordering,
         session,
-        Arc::new(SortPool::new(memory)),
+        Arc::new(SortPool::charging(memory.bytes, memory.pool.as_ref())),
     )
     .await
+}
+
+/// The memory a keyed mutation sorts in: spilling past `bytes`, and every
+/// reservation also taken from `pool`, the session's memory pool (`None`
+/// only in this module's tests).
+#[derive(Debug, Clone)]
+pub(super) struct SortMemory {
+    pub(super) bytes: usize,
+    pub(super) pool: Option<Arc<dyn MemoryPool>>,
 }
 
 /// [`sorted`] in `pool`.
@@ -519,24 +587,30 @@ async fn sorted_in(
             .map(move |batch| {
                 let batch = batch?;
                 let fit = sort_batch_rows(memory, row_bytes(&batch), usize::MAX);
-                if batch.num_rows() <= fit {
-                    pool.fit(batch.get_array_memory_size());
-                    return Ok(vec![batch]);
-                }
+                let pool = Arc::clone(&pool);
                 // Copies, not slices: a slice would be counted with the whole of
-                // the buffers it shares.
-                (0..batch.num_rows())
-                    .step_by(fit)
-                    .map(|start| {
-                        let end = (start + fit).min(batch.num_rows());
-                        let rows = UInt64Array::from_iter_values(start as u64..end as u64);
-                        let piece = arrow::compute::take_record_batch(&batch, &rows)?;
-                        pool.fit(piece.get_array_memory_size());
-                        Ok(piece)
-                    })
-                    .collect::<DataFusionResult<Vec<_>>>()
+                // the buffers it shares. Each piece is copied as the sort asks
+                // for it, so only the batch and the piece being read are held
+                // outside the sort's reservations.
+                let pieces: BoxStream<'static, DataFusionResult<RecordBatch>> = if batch.num_rows()
+                    <= fit
+                {
+                    pool.fit(batch.get_array_memory_size());
+                    futures::stream::once(async move { Ok(batch) }).boxed()
+                } else {
+                    let rows = batch.num_rows();
+                    futures::stream::iter((0..rows).step_by(fit))
+                        .map(move |start| {
+                            let end = (start + fit).min(rows);
+                            let positions = UInt64Array::from_iter_values(start as u64..end as u64);
+                            let piece = arrow::compute::take_record_batch(&batch, &positions)?;
+                            pool.fit(piece.get_array_memory_size());
+                            Ok(piece)
+                        })
+                        .boxed()
+                };
+                Ok::<_, DataFusionError>(pieces)
             })
-            .map_ok(|batches| futures::stream::iter(batches.into_iter().map(Ok)))
             .try_flatten()
             .boxed()
     };
@@ -570,15 +644,22 @@ async fn sorted_in(
 }
 
 /// `error` of a sort in `pool`, a resources-exhausted error under a message
-/// that names the option the sort's memory comes from; any other as it is.
+/// that says what refused it, the session's pool or the sort's own
+/// threshold; any other as it is.
 fn out_of_sort_memory(error: DataFusionError, pool: &SortPool) -> DataFusionError {
     if !matches!(error.find_root(), DataFusionError::ResourcesExhausted(_)) {
         return error;
     }
+    if pool.refused.load(Ordering::SeqCst) {
+        return error.context(
+            "a keyed mutation could not sort its staged rows: the session's memory pool has no \
+             room for them",
+        );
+    }
     error.context(format!(
-        "a keyed mutation could not sort its staged rows in {} bytes: raise \
-         KeyedMutationOptions::sort_memory_bytes, and check that the session's disk manager can \
-         spill",
+        "a keyed mutation could not sort its staged rows spilling at {} bytes \
+         (KeyedMutationOptions::sort_memory_bytes, raised for its widest rows): the sort could \
+         not spill enough to the session's disk manager to make room",
         pool.limit()
     ))
 }
@@ -671,7 +752,10 @@ pub(super) struct KeySort {
     /// The table's schema, when every staged row is checked against its NOT
     /// NULL columns as it is read.
     pub(super) not_null: Option<SchemaRef>,
-    pub(super) sort_memory_bytes: usize,
+    /// The error a staged row with a NULL key fails the read with, when such
+    /// a row is refused rather than left out as matching nothing.
+    pub(super) null_key: Option<String>,
+    pub(super) sort_memory: SortMemory,
     pub(super) chunk_bytes: usize,
 }
 
@@ -682,8 +766,8 @@ pub(super) struct KeySort {
 /// is encoded with Arrow's row format (floats canonical, as the mutation
 /// compares them) and sorted with the row's ordinal by a spilling sort under
 /// a memory pool of its own. Rows with a NULL key are left out, as they match
-/// nothing. Rows with one key are then adjacent, and the last in the staged
-/// order is kept.
+/// nothing, or fail the read ([`KeySort::null_key`]). Rows with one key are
+/// then adjacent, and the last in the staged order is kept.
 pub(super) struct SortedKeys {
     sorted: SendableRecordBatchStream,
     chunk_bytes: usize,
@@ -696,6 +780,9 @@ pub(super) struct SortedKeys {
     ready: VecDeque<(RecordBatch, usize)>,
     exhausted: bool,
     digest: SharedDigest,
+    /// The estimated bytes of the chunk last returned, in the session's
+    /// pool: the chunk and what the mutation builds of it.
+    chunk: Option<MemoryReservation>,
 }
 
 impl SortedKeys {
@@ -706,7 +793,8 @@ impl SortedKeys {
             key_columns,
             carried,
             not_null,
-            sort_memory_bytes,
+            null_key,
+            sort_memory,
             chunk_bytes,
         } = sort;
         let staged = Arc::clone(source.schema());
@@ -767,6 +855,9 @@ impl SortedKeys {
                     if valid.true_count() == rows {
                         return Ok(keyed);
                     }
+                    if let Some(message) = &null_key {
+                        return Err(to_df(DuckLakeError::InvalidConfig(message.clone())));
+                    }
                     Ok(arrow::compute::filter_record_batch(&keyed, &valid)?)
                 })
                 .try_filter(|batch| futures::future::ready(batch.num_rows() > 0))
@@ -780,7 +871,7 @@ impl SortedKeys {
                 ascending("__ducklake_ordinal", ORDINAL_COLUMN),
             ],
             &session,
-            sort_memory_bytes,
+            &sort_memory,
         )
         .await?;
         Ok(Self {
@@ -791,6 +882,10 @@ impl SortedKeys {
             ready: VecDeque::new(),
             exhausted: false,
             digest,
+            chunk: sort_memory
+                .pool
+                .as_ref()
+                .map(|pool| MemoryConsumer::new("keyed mutation key chunk").register(pool)),
         })
     }
 
@@ -804,15 +899,37 @@ impl SortedKeys {
     /// The next keys in key order, with the columns they carry: as many rows
     /// as are estimated to take `chunk_bytes` with their key set, and at
     /// least one. `None` after the last.
+    ///
+    /// The chunk's estimated bytes are taken from the session's pool in
+    /// place of the last chunk's, and a refusal fails the read.
     pub(super) async fn next_chunk(&mut self) -> crate::Result<Option<Vec<RecordBatch>>> {
+        let (chunk, bytes) = self.next_rows().await?;
+        if let Some(reservation) = &self.chunk {
+            reservation
+                .try_resize(bytes)
+                .map_err(|error| {
+                    error.context(
+                        "a keyed mutation could not hold a chunk of its staged keys: the \
+                         session's memory pool has no room for it",
+                    )
+                })
+                .map_err(DuckLakeError::DataFusion)?;
+        }
+        Ok(chunk)
+    }
+
+    /// [`Self::next_chunk`]'s rows, with their estimated bytes.
+    async fn next_rows(&mut self) -> crate::Result<(Option<Vec<RecordBatch>>, usize)> {
         let mut chunk = Vec::new();
         let mut bytes = 0usize;
         loop {
             let Some((batch, size)) = self.ready.pop_front() else {
                 if self.exhausted {
-                    return Ok((!chunk.is_empty()).then_some(chunk));
+                    return Ok(((!chunk.is_empty()).then_some(chunk), bytes));
                 }
-                match self.sorted.try_next().await? {
+                // A staged row the read refused fails the sort with the
+                // mutation's own error, not DataFusion's wrapping of it.
+                match self.sorted.try_next().await.map_err(super::from_df)? {
                     Some(batch) => self.absorb(&batch)?,
                     None => {
                         self.exhausted = true;
@@ -833,16 +950,17 @@ impl SortedKeys {
             let fit = (room / row_bytes).max(usize::from(chunk.is_empty()));
             if fit >= batch.num_rows() {
                 chunk.push(batch);
-                return Ok(Some(chunk));
+                return Ok((Some(chunk), bytes + size));
             }
             if fit > 0 {
                 chunk.push(batch.slice(0, fit));
             }
+            bytes += fit * row_bytes;
             self.ready.push_front((
                 batch.slice(fit, batch.num_rows() - fit),
                 size.saturating_sub(fit * row_bytes).max(1),
             ));
-            return Ok(Some(chunk));
+            return Ok((Some(chunk), bytes));
         }
     }
 
@@ -912,7 +1030,7 @@ pub(super) fn is_sort_key_failure(error: &DataFusionError) -> bool {
 
 /// `rows` (of `staged`, with their ordinals) sorted by `keys` (bound to
 /// `staged`), rows with equal keys in the staged order, by a spilling sort
-/// in `memory` bytes of its own.
+/// in `memory`.
 ///
 /// The keys are evaluated over the staged rows as they arrive, in the types
 /// they were planned against, and sorted as columns of their own. A key that
@@ -923,7 +1041,7 @@ pub(super) async fn sorted_rows(
     rows: BoxStream<'static, DataFusionResult<StagedBatch>>,
     session: &TaskContext,
     keys: Vec<PhysicalSortExpr>,
-    memory: usize,
+    memory: &SortMemory,
 ) -> crate::Result<BoxStream<'static, DataFusionResult<RecordBatch>>> {
     let width = staged.fields().len();
     let failed =
@@ -1008,7 +1126,11 @@ mod tests {
             key_columns: vec![0],
             carried: vec![0],
             not_null: None,
-            sort_memory_bytes: 1 << 20,
+            null_key: None,
+            sort_memory: SortMemory {
+                bytes: 1 << 20,
+                pool: None,
+            },
             chunk_bytes,
         })
         .await?;

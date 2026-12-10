@@ -106,6 +106,7 @@ mod pushdown_row_preservation_tests;
 mod read_columns_by_rowid_tests;
 mod renamed_columns_tests;
 mod resolve_positions_projection_tests;
+mod restore_bounded_tests;
 mod restore_rows_tests;
 mod retire_appends_inlined_tests;
 mod row_count_tests;

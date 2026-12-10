@@ -3191,3 +3191,1143 @@ async fn zero_sized_options_are_refused() {
         assert_eq!(executions.load(Ordering::SeqCst), 0);
     }
 }
+
+// ---------------------------------------------------------------------------
+// Deletes by rowid
+// ---------------------------------------------------------------------------
+
+/// `ids` as a batch of one nullable `Int64` column, named as no table column
+/// is, since the column is taken by position.
+fn rowid_batch(ids: &[Option<i64>]) -> RecordBatch {
+    RecordBatch::try_new(
+        Arc::new(Schema::new(vec![Field::new("rid", DataType::Int64, true)])),
+        vec![Arc::new(Int64Array::from(ids.to_vec())) as ArrayRef],
+    )
+    .unwrap()
+}
+
+/// `ids` in batches of about a third of them, as a plan of two partitions.
+fn rowid_plan(ids: &[i64]) -> Arc<dyn ExecutionPlan> {
+    let ids: Vec<Option<i64>> = ids.iter().copied().map(Some).collect();
+    let batches: Vec<RecordBatch> = if ids.is_empty() {
+        vec![rowid_batch(&[])]
+    } else {
+        ids.chunks(ids.len().div_ceil(3)).map(rowid_batch).collect()
+    };
+    plan(&batches)
+}
+
+/// Delete the rows of `table` with `ids`: held through `delete_rowids`, or
+/// planned through `delete_rowids_from` under `Run::Planned`'s options.
+async fn delete_by_rowid(
+    lake: &Lake,
+    table: &str,
+    ids: &[i64],
+    run: &Run,
+) -> Result<KeyedMutationResult, DuckLakeError> {
+    let (ctx, table) = lake.table(table).await;
+    let state = ctx.state();
+    match run {
+        Run::Held => table.delete_rowids(&state, ids).await,
+        Run::Planned(options) => {
+            table
+                .keyed_mutation(&[])
+                .with_concurrency(1)
+                .with_options(options.clone())
+                .delete_rowids_from(&state, rowid_plan(ids))
+                .await
+        },
+    }
+}
+
+/// Delete the rows with `ids` from both catalogs, the first held and the
+/// second planned under `options`, and require the same outcome and the same
+/// state afterwards.
+async fn both_by_rowid(
+    lakes: &[Lake; 2],
+    table: &str,
+    ids: &[i64],
+    options: &KeyedMutationOptions,
+    what: &str,
+) -> Result<KeyedMutationResult, String> {
+    let held = delete_by_rowid(&lakes[0], table, ids, &Run::Held)
+        .await
+        .map_err(|error| error.to_string());
+    let planned = delete_by_rowid(&lakes[1], table, ids, &Run::Planned(options.clone()))
+        .await
+        .map_err(|error| error.to_string());
+    assert_eq!(held, planned, "{what}: the outcome");
+    let expected = state_of(&lakes[0], table).await;
+    let found = state_of(&lakes[1], table).await;
+    assert_eq!(
+        expected,
+        found,
+        "{what}: the catalogs differ\n held:\n{}\n planned:\n{}",
+        expected.join("\n"),
+        found.join("\n")
+    );
+    held
+}
+
+/// The rowids of the live rows of `table`, from `rowid,...` lines.
+async fn live_rowids(lake: &Lake, table: &str) -> Vec<i64> {
+    lake.rows(table)
+        .await
+        .iter()
+        .map(|row| row.split(',').next().unwrap().parse().unwrap())
+        .collect()
+}
+
+/// `merge_adjacent_files` on `main.<table>` of `lake`, under the defaults.
+async fn merge(lake: &Lake, table: &str) -> datafusion_ducklake::CompactionResult {
+    let (ctx, table) = lake.table(table).await;
+    table
+        .merge_adjacent_files(&ctx.state(), datafusion_ducklake::MergeOptions::default())
+        .await
+        .unwrap()
+}
+
+/// Flush `lake`'s inlined rows to Parquet.
+async fn flush(lake: &Lake) {
+    let ctx = SessionContext::new();
+    lake.catalog()
+        .flush_inlined_data(&ctx.state(), None, None)
+        .await
+        .unwrap();
+}
+
+/// The live files of `table` whose rows embed their rowids.
+async fn embedded_files(lake: &Lake, table: &str) -> usize {
+    let (ctx, table) = lake.table(table).await;
+    let state = ctx.state();
+    let mut embedded = 0;
+    for file in table.files().unwrap() {
+        if table.file_row_id_layout(&state, &file).await.unwrap()
+            == Some(datafusion_ducklake::RowIdLayout::Embedded)
+        {
+            embedded += 1;
+        }
+    }
+    embedded
+}
+
+/// Generated histories of deletes by rowid over a table of Parquet files and
+/// inlined rows, at inlining limits `0`, `3` and `10`, interleaved with keyed
+/// updates (whose new versions keep their rowids, in files that embed them or
+/// inlined), upserts, flushes and merges, and with ids given more than once
+/// and ids no live row has: the delete read from a plan under one-id chunks
+/// and spilling buffers leaves exactly what `delete_rowids` leaves, after
+/// every step. Guards against recording a file's deletions per chunk (which
+/// would inline, or write a delete file, where the whole delete ends the file
+/// or passes the limit), against a row located twice or not at all across
+/// chunks, and against a duplicate id counted twice.
+#[tokio::test(flavor = "multi_thread")]
+async fn rowid_histories_match_under_tiny_buffers() {
+    let (mut ended, mut delete_files, mut inlined, mut embedded) = (0i64, 0i64, 0i64, 0usize);
+    for (seed, limit) in [(1u64, 0usize), (2, 3), (3, 10), (4, 3)] {
+        let lakes = pair(limit, |lake| async move {
+            create(&lake, "t").await;
+            lake.append_parquet("t", &batch(0..8, "a")).await;
+            lake.append_parquet("t", &batch(8..14, "b")).await;
+            lake.append("t", &batch(14..17, "c")).await;
+            lake.append_parquet("t", &batch(17..40, "d")).await;
+            lake
+        })
+        .await;
+        let mut rng = Rng(0x51ED_270B_2F3A_9C4D ^ seed);
+        let chunk_bytes = [1, 1, 700, 3000][seed as usize - 1];
+        for step in 0..16 {
+            let what = format!("seed {seed}, limit {limit}, step {step}");
+            match rng.below(8) {
+                0 => {
+                    let keys: Vec<i64> = (0..1 + rng.below(10))
+                        .map(|_| rng.below(48) as i64)
+                        .collect();
+                    let rows = vec![batch(keys, &format!("u{step}_"))];
+                    both(
+                        &lakes,
+                        "t",
+                        &["id"],
+                        &Op::Update(rows),
+                        &tiny(chunk_bytes),
+                        &what,
+                    )
+                    .await
+                    .unwrap_or_else(|error| panic!("{what}: {error}"));
+                },
+                1 => {
+                    let start = 40 + rng.below(10) as i64;
+                    let rows = vec![batch(start..start + 1 + rng.below(6) as i64, "n")];
+                    both(
+                        &lakes,
+                        "t",
+                        &["id"],
+                        &Op::Upsert(rows),
+                        &tiny(chunk_bytes),
+                        &what,
+                    )
+                    .await
+                    .unwrap_or_else(|error| panic!("{what}: {error}"));
+                },
+                2 => {
+                    let flush_first = rng.below(2) == 0;
+                    for lake in &lakes {
+                        if flush_first {
+                            flush(lake).await;
+                        }
+                        merge(lake, "t").await;
+                    }
+                    assert_eq!(
+                        state_of(&lakes[0], "t").await,
+                        state_of(&lakes[1], "t").await
+                    );
+                    embedded = embedded.max(embedded_files(&lakes[1], "t").await);
+                },
+                _ => {
+                    let live = live_rowids(&lakes[0], "t").await;
+                    let mut ids: Vec<i64> = (0..1 + rng.below(8))
+                        .filter_map(|_| match rng.below(6) {
+                            // An id no live row has: deleted, or never assigned.
+                            0 => Some(rng.below(120) as i64),
+                            _ if live.is_empty() => None,
+                            _ => Some(live[rng.below(live.len() as u64) as usize]),
+                        })
+                        .collect();
+                    if rng.below(3) == 0 && !live.is_empty() {
+                        // A run of neighbours, which ends a small file or
+                        // passes the limit.
+                        let at = rng.below(live.len() as u64) as usize;
+                        ids.extend(live[at..(at + 9).min(live.len())].iter().copied());
+                    }
+                    if rng.below(2) == 0 && !ids.is_empty() {
+                        let again = ids[rng.below(ids.len() as u64) as usize];
+                        ids.push(again);
+                    }
+                    let ids = shuffled(ids, seed * 100 + step);
+                    both_by_rowid(&lakes, "t", &ids, &tiny(chunk_bytes), &what)
+                        .await
+                        .unwrap_or_else(|error| panic!("{what}: {error}"));
+                },
+            }
+        }
+        let count = async |sql: &str| -> i64 { dump(&lakes[1], sql).await[0].parse().unwrap() };
+        ended +=
+            count("SELECT count(*) FROM ducklake_data_file WHERE end_snapshot IS NOT NULL").await;
+        delete_files += count("SELECT count(*) FROM ducklake_delete_file").await;
+        if limit > 0 {
+            let table_id = lakes[1].table_id("t");
+            inlined += count(&format!(
+                "SELECT count(*) FROM ducklake_inlined_delete_{table_id}"
+            ))
+            .await;
+        }
+    }
+    assert!(
+        ended > 0 && delete_files > 0 && inlined > 0 && embedded > 0,
+        "the histories ended {ended} files, wrote {delete_files} delete files, inlined \
+         {inlined} deletions and left at most {embedded} files that embed their rowids"
+    );
+}
+
+/// Deletes by rowid of the rows of a table that keyed updates and a merge
+/// moved into files that embed their rowids, at inlining limits `0` (the new
+/// versions in Parquet) and `10` (inlined, then flushed): ids in the merged
+/// file, in the updated versions, in untouched files and inlined, given in
+/// one-id chunks, with duplicates and ids of rows already deleted. Each
+/// leaves what `delete_rowids` leaves.
+#[tokio::test(flavor = "multi_thread")]
+async fn rowid_deletes_reach_merged_and_updated_rows() {
+    for limit in [0usize, 10] {
+        let lakes = pair(limit, |lake| async move {
+            create(&lake, "t").await;
+            for file in 0..4i64 {
+                lake.append_parquet("t", &batch(file * 50..(file + 1) * 50, "a"))
+                    .await;
+            }
+            let (ctx, table) = lake.table("t").await;
+            table
+                .keyed_mutation(&["id"])
+                .update_by_keys(&ctx.state(), vec![batch((0..200).step_by(7), "u")])
+                .await
+                .unwrap();
+            let (ctx, table) = lake.table("t").await;
+            table
+                .delete_rowids(&ctx.state(), &[1, 2, 3, 120])
+                .await
+                .unwrap();
+            if limit > 0 {
+                flush(&lake).await;
+            }
+            merge(&lake, "t").await;
+            lake.append("t", &batch(200..205, "i")).await;
+            lake
+        })
+        .await;
+        assert!(
+            embedded_files(&lakes[1], "t").await > 0,
+            "limit {limit}: a file embeds its rowids"
+        );
+        let live = live_rowids(&lakes[0], "t").await;
+        // Every fifth live row, the ids deleted before, the updated rows'
+        // ids, and ids never assigned, each a few times over.
+        let mut ids: Vec<i64> = live.iter().copied().step_by(5).collect();
+        ids.extend([1, 2, 3, 120, 7, 14, 21, 1000, 1001]);
+        ids.extend(live.iter().rev().take(3));
+        ids.extend(ids.clone().iter().take(10));
+        let ids = shuffled(ids, 17);
+        let deleted = both_by_rowid(&lakes, "t", &ids, &tiny(1), &format!("limit {limit}"))
+            .await
+            .unwrap();
+        let expected: std::collections::HashSet<i64> =
+            ids.iter().copied().filter(|id| live.contains(id)).collect();
+        assert_eq!(
+            deleted.rows_deleted as usize,
+            expected.len(),
+            "limit {limit}"
+        );
+        // Nothing left to delete: no snapshot.
+        let again = both_by_rowid(
+            &lakes,
+            "t",
+            &ids,
+            &tiny(1),
+            &format!("limit {limit}, again"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(again, KeyedMutationResult::default());
+    }
+}
+
+/// A delete by rowid over six files of several row groups each, some with
+/// delete files, and inlined rows: a third of the rows and ids no row has,
+/// shuffled, the sort spilling and the chunks a few hundred ids. The files
+/// end, or get delete files, as `delete_rowids`'s do; and the bytes read from
+/// storage are the same in one chunk as in many, the files whose rowid range
+/// holds none of a chunk's ids being skipped without a read. Guards against a
+/// chunk that reads every file of the table.
+#[tokio::test(flavor = "multi_thread")]
+async fn rowid_chunks_read_only_the_files_that_hold_them() {
+    use datafusion_ducklake::DuckLakeWriteOptions;
+    const PER_FILE: i64 = 5_000;
+    let seed = |lake: Lake, deletes: bool| async move {
+        create(&lake, "t").await;
+        let mut options = DuckLakeWriteOptions::default().with_data_inlining_row_limit(0);
+        options.max_row_group_rows = Some(1024);
+        for file in 0..6i64 {
+            lake.table_writer()
+                .with_options(&options)
+                .append_table(
+                    "main",
+                    "t",
+                    &[batch(file * PER_FILE..(file + 1) * PER_FILE, "a")],
+                )
+                .await
+                .unwrap();
+        }
+        lake.append("t", &batch(30_000..30_004, "i")).await;
+        if deletes {
+            let (ctx, table) = lake.table("t").await;
+            let doomed: Vec<i64> = (0..30_000).filter(|id| id % 101 == 0).collect();
+            table.delete_rowids(&ctx.state(), &doomed).await.unwrap();
+        }
+        lake
+    };
+    let lakes = pair(5, |lake| seed(lake, true)).await;
+    assert!(lakes[1].delete_files("t") >= 6);
+    let mut ids: Vec<i64> = (0..30_004).filter(|id| id % 3 == 0).collect();
+    ids.extend(40_000..40_100);
+    ids.extend((0..300).map(|id| id * 7));
+    let ids = shuffled(ids, 23);
+    let options = KeyedMutationOptions::default()
+        .with_sort_memory_bytes(256 * 1024)
+        .with_key_chunk_bytes(48 * 1024)
+        .with_position_buffer_bytes(4096);
+    let deleted = both_by_rowid(&lakes, "t", &ids, &options, "spread")
+        .await
+        .unwrap();
+    // Rowids are the ids here: the rows were appended in id order.
+    let expected = ids
+        .iter()
+        .copied()
+        .collect::<std::collections::BTreeSet<i64>>()
+        .into_iter()
+        .filter(|id| *id < 30_004 && (*id >= 30_000 || id % 101 != 0))
+        .count();
+    assert_eq!(deleted.rows_deleted as usize, expected);
+
+    // A few ids in two files without delete files, deleted in one chunk and
+    // in one-id chunks from catalogs built alike: only the files' footers are
+    // read, once each, either way. (A delete file is read by the pages its
+    // `pos` statistics select for a chunk's positions, which the chunks
+    // change.)
+    let few: Vec<i64> = vec![5, 6, 900, 4_999, 12_000, 12_001, 12_002, 30_001];
+    let mut read = Vec::new();
+    for chunk_bytes in [128 << 20, 1] {
+        let lake = seed(sqlite()(Some(5)).await, false).await;
+        let (ctx, table) = lake.table("t").await;
+        let store = Arc::new(crate::resolve_positions_projection_tests::ByteCountingStore::new());
+        ctx.runtime_env().register_object_store(
+            &url::Url::parse("file:///").unwrap(),
+            Arc::clone(&store) as Arc<dyn object_store::ObjectStore>,
+        );
+        store.take();
+        let deleted = table
+            .keyed_mutation(&[])
+            .with_options(tiny(chunk_bytes))
+            .delete_rowids_from(&ctx.state(), rowid_plan(&few))
+            .await
+            .unwrap();
+        assert_eq!(deleted.rows_deleted, 8, "chunks of {chunk_bytes} bytes");
+        read.push(store.take());
+    }
+    assert!(read[0] > 0, "the files' footers are read");
+    assert_eq!(
+        read[0], read[1],
+        "bytes read in one chunk, then in one-id chunks"
+    );
+}
+
+/// A plan of rowids that is not one `Int64` column, or that holds a NULL, is
+/// refused with `InvalidConfig` before anything is written, the type before
+/// the plan runs. Guards against a NULL id taken for "no row" and the rest
+/// deleted, and against another integer type widened.
+#[tokio::test(flavor = "multi_thread")]
+async fn rowid_plans_are_checked_before_anything_is_written() {
+    let lake = sqlite()(Some(3)).await;
+    create(&lake, "t").await;
+    lake.append_parquet("t", &batch(0..10, "a")).await;
+    lake.append("t", &batch(10..12, "i")).await;
+    let before = state_of(&lake, "t").await;
+    let files_before = walk_files(&lake.data);
+    let (ctx, table) = lake.table("t").await;
+    let state = ctx.state();
+    let refused = |error: DuckLakeError, expected: &str| {
+        assert!(
+            matches!(&error, DuckLakeError::InvalidConfig(message) if message.contains(expected)),
+            "{error}"
+        );
+    };
+    let int32 = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![Field::new(
+            "rowid",
+            DataType::Int32,
+            true,
+        )])),
+        vec![Arc::new(arrow::array::Int32Array::from(vec![1, 2])) as ArrayRef],
+    )
+    .unwrap();
+    let (rows, executions) = scripted(int32.schema(), move |_| (vec![int32.clone()], None));
+    let error = table
+        .keyed_mutation(&[])
+        .delete_rowids_from(&state, rows)
+        .await
+        .unwrap_err();
+    refused(error, "the rowid column must be Int64, got Int32");
+    assert_eq!(executions.load(Ordering::SeqCst), 0);
+    let two = batch(0..2, "a");
+    let (rows, executions) = scripted(two.schema(), move |_| (vec![two.clone()], None));
+    let error = table
+        .keyed_mutation(&[])
+        .delete_rowids_from(&state, rows)
+        .await
+        .unwrap_err();
+    refused(error, "the plan has 2 columns");
+    assert_eq!(executions.load(Ordering::SeqCst), 0);
+    // A NULL after rows that match, read under one-id chunks.
+    let ids =
+        vec![rowid_batch(&[Some(0), Some(1), Some(10)]), rowid_batch(&[Some(2), None, Some(11)])];
+    let error = table
+        .keyed_mutation(&[])
+        .with_options(tiny(1))
+        .delete_rowids_from(&state, plan(&ids))
+        .await
+        .unwrap_err();
+    refused(error, "the rowid column holds a NULL");
+    assert_eq!(state_of(&lake, "t").await, before);
+    assert_eq!(walk_files(&lake.data), files_before);
+    // Without the NULL the same ids delete their rows.
+    let ids = vec![rowid_batch(&[Some(0), Some(1), Some(10)]), rowid_batch(&[Some(2), Some(11)])];
+    let deleted = table
+        .keyed_mutation(&[])
+        .with_options(tiny(1))
+        .delete_rowids_from(&state, plan(&ids))
+        .await
+        .unwrap();
+    assert_eq!(deleted.rows_deleted, 5);
+}
+
+/// Rowids made as they are asked for: `batches` batches of `rows` ids each,
+/// from the largest down.
+#[derive(Debug)]
+struct GeneratedRowids {
+    schema: SchemaRef,
+    batches: usize,
+    rows: usize,
+}
+
+impl datafusion::physical_plan::streaming::PartitionStream for GeneratedRowids {
+    fn schema(&self) -> &SchemaRef {
+        &self.schema
+    }
+
+    fn execute(
+        &self,
+        _ctx: Arc<datafusion::execution::TaskContext>,
+    ) -> datafusion::execution::SendableRecordBatchStream {
+        let (schema, batches, rows) = (Arc::clone(&self.schema), self.batches, self.rows);
+        let total = (batches * rows) as i64;
+        let made = futures::stream::iter(0..batches).map(move |batch| {
+            let first = total - (batch * rows) as i64;
+            let ids: Vec<i64> = (0..rows as i64).map(|row| first - 1 - row).collect();
+            Ok(RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![Arc::new(Int64Array::from(ids))],
+            )?)
+        });
+        Box::pin(
+            datafusion::physical_plan::stream::RecordBatchStreamAdapter::new(
+                Arc::clone(&self.schema),
+                made,
+            ),
+        )
+    }
+}
+
+/// A delete of two million rowids, read from a plan that makes them as they
+/// are asked for, over a table of 5000 rows: it deletes every row, and the
+/// most it allocates at once is under a third of the ids' own bytes.
+/// `delete_rowids` takes the ids as a slice its caller holds. Guards against
+/// a `delete_rowids_from` that collects its plan or locates every id at once.
+#[test]
+fn a_planned_rowid_delete_allocates_a_fraction_of_its_ids() {
+    const BATCHES: usize = 1000;
+    const ROWS: usize = 2048;
+    let ids = BATCHES * ROWS * std::mem::size_of::<i64>();
+    let rt = current_thread();
+    let lake = rt.block_on(async {
+        let lake = sqlite()(Some(10)).await;
+        create(&lake, "t").await;
+        lake.append_parquet("t", &batch(1..=4995, "a")).await;
+        lake.append("t", &batch(4995..5000, "i")).await;
+        lake
+    });
+    let (ctx, table) = rt.block_on(lake.table("t"));
+    let state = ctx.state();
+    let rows = streamed(Arc::new(GeneratedRowids {
+        schema: Arc::new(Schema::new(vec![Field::new(
+            "rowid",
+            DataType::Int64,
+            false,
+        )])),
+        batches: BATCHES,
+        rows: ROWS,
+    }));
+    let mutation = table.keyed_mutation(&[]).with_options(small());
+    let (result, peak) = measured(&rt, mutation.delete_rowids_from(&state, rows));
+    let result = result.unwrap();
+    assert_eq!(result.rows_deleted, 5000, "every row is deleted");
+    assert!(
+        peak < ids / 3,
+        "{ids} bytes of rowids, {peak} allocated at once"
+    );
+    assert!(rt.block_on(lake.rows("t")).is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// The session's memory pool
+// ---------------------------------------------------------------------------
+
+/// The session's memory pool, a `FairSpillPool` of `limit` bytes, recording
+/// the most it held at once.
+#[derive(Debug)]
+pub(crate) struct TrackingPool {
+    inner: datafusion::execution::memory_pool::FairSpillPool,
+    peak: AtomicUsize,
+    /// Each reservation refused: its consumer's name and the bytes asked.
+    refusals: std::sync::Mutex<Vec<(String, usize)>>,
+    /// The consumers (by id) refused since their last growth, and the times
+    /// one of them gave bytes back before it next grew.
+    refused_since: std::sync::Mutex<std::collections::HashSet<usize>>,
+    shrunk_while_refused: AtomicUsize,
+}
+
+impl TrackingPool {
+    pub(crate) fn new(limit: usize) -> Arc<Self> {
+        Arc::new(Self {
+            inner: datafusion::execution::memory_pool::FairSpillPool::new(limit),
+            peak: AtomicUsize::new(0),
+            refusals: std::sync::Mutex::new(Vec::new()),
+            refused_since: std::sync::Mutex::new(std::collections::HashSet::new()),
+            shrunk_while_refused: AtomicUsize::new(0),
+        })
+    }
+
+    pub(crate) fn peak(&self) -> usize {
+        self.peak.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn reserved(&self) -> usize {
+        datafusion::execution::memory_pool::MemoryPool::reserved(&self.inner)
+    }
+
+    fn note(&self) {
+        self.peak.fetch_max(self.reserved(), Ordering::SeqCst);
+    }
+
+    /// A session whose memory pool this is.
+    pub(crate) fn session(self: &Arc<Self>) -> SessionContext {
+        let runtime = datafusion::execution::runtime_env::RuntimeEnvBuilder::new()
+            .with_memory_pool(Arc::clone(self) as _)
+            .build_arc()
+            .unwrap();
+        SessionContext::new_with_config_rt(datafusion::prelude::SessionConfig::new(), runtime)
+    }
+}
+
+impl std::fmt::Display for TrackingPool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "tracking {}", self.inner)
+    }
+}
+
+impl datafusion::execution::memory_pool::MemoryPool for TrackingPool {
+    fn name(&self) -> &str {
+        "tracking pool"
+    }
+
+    fn register(&self, consumer: &datafusion::execution::memory_pool::MemoryConsumer) {
+        self.inner.register(consumer);
+    }
+
+    fn unregister(&self, consumer: &datafusion::execution::memory_pool::MemoryConsumer) {
+        self.inner.unregister(consumer);
+    }
+
+    fn grow(
+        &self,
+        reservation: &datafusion::execution::memory_pool::MemoryReservation,
+        additional: usize,
+    ) {
+        self.inner.grow(reservation, additional);
+        self.note();
+    }
+
+    fn shrink(
+        &self,
+        reservation: &datafusion::execution::memory_pool::MemoryReservation,
+        shrink: usize,
+    ) {
+        if shrink > 0
+            && self
+                .refused_since
+                .lock()
+                .unwrap()
+                .contains(&reservation.consumer().id())
+        {
+            self.shrunk_while_refused.fetch_add(1, Ordering::SeqCst);
+        }
+        self.inner.shrink(reservation, shrink);
+    }
+
+    fn try_grow(
+        &self,
+        reservation: &datafusion::execution::memory_pool::MemoryReservation,
+        additional: usize,
+    ) -> datafusion::error::Result<()> {
+        if let Err(error) = self.inner.try_grow(reservation, additional) {
+            self.refusals
+                .lock()
+                .unwrap()
+                .push((reservation.consumer().name().to_string(), additional));
+            self.refused_since
+                .lock()
+                .unwrap()
+                .insert(reservation.consumer().id());
+            return Err(error);
+        }
+        if additional > 0 {
+            self.refused_since
+                .lock()
+                .unwrap()
+                .remove(&reservation.consumer().id());
+        }
+        self.note();
+        Ok(())
+    }
+
+    fn reserved(&self) -> usize {
+        self.reserved()
+    }
+
+    fn memory_limit(&self) -> datafusion::execution::memory_pool::MemoryLimit {
+        self.inner.memory_limit()
+    }
+}
+
+/// `main.<table>` of `lake`, writable, in `ctx`.
+pub(crate) async fn table_in(
+    lake: &Lake,
+    ctx: &SessionContext,
+    table: &str,
+) -> datafusion_ducklake::DuckLakeTable {
+    datafusion_ducklake::DuckLakeCatalog::register(ctx, "lake", lake.catalog());
+    let provider = ctx
+        .catalog("lake")
+        .unwrap()
+        .schema("main")
+        .unwrap()
+        .table(table)
+        .await
+        .unwrap()
+        .unwrap();
+    (provider.as_ref() as &dyn std::any::Any)
+        .downcast_ref::<datafusion_ducklake::DuckLakeTable>()
+        .unwrap()
+        .clone()
+}
+
+/// Whether `error` is the session's pool refusing the mutation memory:
+/// DataFusion's resources-exhausted error, its chain kept, under a message
+/// saying what the memory was for.
+pub(crate) fn refused_by_pool(error: &DuckLakeError) -> bool {
+    matches!(
+        error,
+        DuckLakeError::DataFusion(inner)
+            if matches!(
+                inner.find_root(),
+                datafusion::error::DataFusionError::ResourcesExhausted(_)
+            )
+    ) && error
+        .to_string()
+        .contains("the session's memory pool has no room")
+}
+
+/// Run planned mutation `kind` of `rows` (rowids for `delete_rowids`) on
+/// `table` in `state` under `options`.
+async fn run_planned(
+    table: &datafusion_ducklake::DuckLakeTable,
+    state: &dyn datafusion::catalog::Session,
+    kind: &str,
+    rows: Arc<dyn ExecutionPlan>,
+    options: KeyedMutationOptions,
+) -> Result<KeyedMutationResult, DuckLakeError> {
+    let mutation = if kind == "delete_rowids" {
+        table.keyed_mutation(&[])
+    } else {
+        table.keyed_mutation(&["id"])
+    }
+    .with_options(options);
+    match kind {
+        "delete" => mutation.delete_by_keys_from(state, rows).await,
+        "update" => mutation.update_by_keys_from(state, rows).await,
+        "upsert" => mutation.upsert_by_keys_from(state, rows).await,
+        _ => mutation.delete_rowids_from(state, rows).await,
+    }
+}
+
+/// Each planned mutation, a delete by rowid among them, on a session whose
+/// pool is large enough, with a position buffer of 1 MiB and of 1 KiB (5000
+/// positions in more runs than are read back at once, merged in two
+/// passes): the most the session's pool saw at once covers what the
+/// mutation allocated at once (measured by the counting allocator), but for
+/// what the pool is documented not to see, and the pool is empty once the
+/// mutation returns. Guards against memory of the mutation's that grows with
+/// the staged rows or matched positions uncharged.
+#[test]
+fn the_session_pool_sees_what_a_planned_mutation_holds() {
+    const BATCHES: usize = 345;
+    const ROWS: usize = 2048;
+    // What the pool does not see: the catalog's reads, the file being read
+    // and the staged batch; for an upsert, the Parquet writer's row group of
+    // appended rows too.
+    let uncharged = |kind: &str| {
+        if kind == "upsert" {
+            5 << 20
+        } else {
+            2 << 20
+        }
+    };
+    let rt = current_thread();
+    for buffer in [1 << 20, 1 << 10] {
+        for kind in ["delete", "update", "upsert", "delete_rowids"] {
+            let what = format!("{kind}, position buffer of {buffer} bytes");
+            let lake = rt.block_on(async {
+                let lake = sqlite()(Some(10)).await;
+                create(&lake, "t").await;
+                lake.append_parquet("t", &batch(1..=5000, "a")).await;
+                lake
+            });
+            let pool = TrackingPool::new(1 << 30);
+            let ctx = pool.session();
+            let table = rt.block_on(table_in(&lake, &ctx, "t"));
+            let state = ctx.state();
+            let rows = if kind == "delete_rowids" {
+                streamed(Arc::new(GeneratedRowids {
+                    schema: Arc::new(Schema::new(vec![Field::new(
+                        "rowid",
+                        DataType::Int64,
+                        false,
+                    )])),
+                    batches: BATCHES,
+                    rows: ROWS,
+                }))
+            } else {
+                streamed(Arc::new(Generated {
+                    schema: id_v(),
+                    batches: BATCHES,
+                    rows: ROWS,
+                    executions: Arc::new(AtomicUsize::new(0)),
+                }))
+            };
+            let options = small().with_position_buffer_bytes(buffer);
+            let (result, peak) = measured(&rt, run_planned(&table, &state, kind, rows, options));
+            let result = result.unwrap_or_else(|error| panic!("{what}: {error}"));
+            assert_eq!(result.rows_deleted + result.rows_updated, 5000, "{what}");
+            assert!(
+                peak <= pool.peak() + uncharged(kind),
+                "{what}: {peak} bytes allocated at once, the pool saw at most {}",
+                pool.peak()
+            );
+            assert_eq!(pool.reserved(), 0, "{what}: left reserved");
+        }
+    }
+}
+
+/// An update of rows of 6 MiB each, read from a plan, spilling at 96 KiB:
+/// the sort raises its threshold to hold the wide rows, and the session's
+/// pool sees the bytes the sort then holds, far past the configured sizes.
+/// Guards against the raise for a wide piece of staged rows going
+/// uncharged.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wide_staged_row_is_charged_to_the_session_pool() {
+    const BYTES: usize = 6 << 20;
+    let lake = sqlite()(Some(10)).await;
+    create(&lake, "t").await;
+    lake.append_parquet("t", &batch(0..200, "a")).await;
+    let wide = RecordBatch::try_new(
+        id_v(),
+        vec![
+            Arc::new(Int64Array::from_iter_values(0..3)) as ArrayRef,
+            Arc::new(StringArray::from_iter_values(
+                (0..3).map(|_| "w".repeat(BYTES)),
+            )),
+        ],
+    )
+    .unwrap();
+    let pool = TrackingPool::new(1 << 30);
+    let ctx = pool.session();
+    let table = table_in(&lake, &ctx, "t").await;
+    let options = tiny(1);
+    let configured =
+        options.sort_memory_bytes + options.key_chunk_bytes + options.position_buffer_bytes;
+    let updated = table
+        .keyed_mutation(&["id"])
+        .with_options(options)
+        .update_by_keys_from(&ctx.state(), plan(&[wide]))
+        .await
+        .unwrap();
+    assert_eq!(updated.rows_updated, 3);
+    assert!(
+        pool.peak() >= BYTES && pool.peak() > configured,
+        "the pool saw at most {} bytes for rows of {BYTES}, {configured} configured",
+        pool.peak()
+    );
+    assert_eq!(pool.reserved(), 0);
+}
+
+/// Each planned mutation on a session whose pool is too small for it, at
+/// sizes from 4 KiB up, fails with the pool's resources-exhausted error, its
+/// chain kept, and commits and leaves nothing; or, given enough, succeeds and
+/// gives back all it took. The sizes reach each place the mutation takes
+/// memory from the pool. Guards against a refusal taken for "no room, carry
+/// on", and against delete files left behind.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_pool_too_small_refuses_and_commits_nothing() {
+    let seed = |lake: Lake| async move {
+        create(&lake, "t").await;
+        for file in 0..3i64 {
+            lake.append_parquet("t", &batch(file * 4000..(file + 1) * 4000, "a"))
+                .await;
+        }
+        lake.append("t", &batch(12_000..12_003, "i")).await;
+        lake
+    };
+    let ids: Vec<i64> = (0..12_003).filter(|id| id % 2 == 0).collect();
+    let keys = |prefix: &str| -> Vec<RecordBatch> {
+        ids.chunks(1500)
+            .map(|ids| batch(ids.iter().copied(), prefix))
+            .collect()
+    };
+    let mut refused_at = std::collections::BTreeSet::new();
+    for kind in ["delete", "update", "upsert", "delete_rowids"] {
+        let mut limit = 4 << 10;
+        loop {
+            let what = format!("{kind} under {limit} bytes");
+            let lake = seed(sqlite()(Some(3)).await).await;
+            let before = state_of(&lake, "t").await;
+            let files_before = walk_files(&lake.data);
+            let pool = TrackingPool::new(limit);
+            let ctx = pool.session();
+            let table = table_in(&lake, &ctx, "t").await;
+            let options = KeyedMutationOptions::default()
+                .with_sort_memory_bytes(64 << 10)
+                .with_key_chunk_bytes(48 << 10)
+                .with_position_buffer_bytes(32 << 10);
+            let rows = match kind {
+                "delete" => plan(&keys("")),
+                "update" => plan(&keys("u")),
+                "upsert" => plan(&keys("n")),
+                _ => rowid_plan(&ids),
+            };
+            let outcome = run_planned(&table, &ctx.state(), kind, rows, options).await;
+            assert_eq!(pool.reserved(), 0, "{what}: left reserved");
+            match outcome {
+                Err(error) => {
+                    assert!(refused_by_pool(&error), "{what}: {error}");
+                    assert_eq!(state_of(&lake, "t").await, before, "{what}");
+                    assert_eq!(walk_files(&lake.data), files_before, "{what}");
+                    let message = error.to_string();
+                    let stage = message
+                        .split("a keyed mutation could not ")
+                        .nth(1)
+                        .and_then(|rest| rest.split(':').next())
+                        .unwrap_or("?")
+                        .to_string();
+                    refused_at.insert(stage);
+                },
+                Ok(result) => {
+                    assert!(
+                        result.rows_deleted + result.rows_updated > 0,
+                        "{what}: {result:?}"
+                    );
+                    break;
+                },
+            }
+            limit = limit * 5 / 4;
+        }
+    }
+    for stage in [
+        "sort its staged rows",
+        "hold a chunk of its staged keys",
+        "hold its buffer of matched positions",
+        "hold the runs of matched positions it reads back",
+        "hold a data file's deletions as it records them",
+    ] {
+        assert!(
+            refused_at.contains(stage),
+            "never refused to {stage}: {refused_at:?}"
+        );
+    }
+}
+
+/// The same mutations, held on a session with the default pool and read
+/// from a plan under one-key chunks and spilling buffers on a session whose
+/// fair pool is large enough, leave the same rows and catalog rows, and the
+/// pool is empty after each. Guards against the accounting changing what a
+/// mutation does.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_large_enough_session_pool_changes_nothing() {
+    let lakes = pair(3, |lake| async move {
+        create(&lake, "t").await;
+        lake.append_parquet("t", &batch(0..30, "a")).await;
+        lake.append("t", &batch(30..33, "i")).await;
+        lake.append_parquet("t", &batch(33..60, "b")).await;
+        lake
+    })
+    .await;
+    let pool = TrackingPool::new(64 << 20);
+    let ctx = pool.session();
+    let ops = [
+        ("update", plan(&[batch((0..60).step_by(4), "u")])),
+        ("delete", plan(&[batch((1..60).step_by(5), "")])),
+        ("upsert", plan(&[batch(55..70, "n")])),
+    ];
+    for (kind, rows) in ops {
+        let (hctx, held) = lakes[0].table("t").await;
+        let batches = datafusion::physical_plan::collect(Arc::clone(&rows), hctx.task_ctx())
+            .await
+            .unwrap();
+        let mutation = held.keyed_mutation(&["id"]);
+        let expected = match kind {
+            "update" => mutation.update_by_keys(&hctx.state(), batches).await,
+            "delete" => mutation.delete_by_keys(&hctx.state(), batches).await,
+            _ => mutation.upsert_by_keys(&hctx.state(), batches).await,
+        }
+        .unwrap();
+        let table = table_in(&lakes[1], &ctx, "t").await;
+        let found = run_planned(&table, &ctx.state(), kind, rows, tiny(1))
+            .await
+            .unwrap();
+        assert_eq!(expected, found, "{kind}");
+        assert_eq!(
+            state_of(&lakes[0], "t").await,
+            state_of(&lakes[1], "t").await,
+            "{kind}"
+        );
+        assert_eq!(pool.reserved(), 0, "{kind}");
+    }
+    let live = live_rowids(&lakes[0], "t").await;
+    let ids: Vec<i64> = live.iter().copied().step_by(3).chain([500, 501]).collect();
+    let (hctx, held) = lakes[0].table("t").await;
+    let expected = held.delete_rowids(&hctx.state(), &ids).await.unwrap();
+    let table = table_in(&lakes[1], &ctx, "t").await;
+    let found = run_planned(
+        &table,
+        &ctx.state(),
+        "delete_rowids",
+        rowid_plan(&ids),
+        tiny(1),
+    )
+    .await
+    .unwrap();
+    assert_eq!(expected, found, "delete_rowids");
+    assert_eq!(
+        state_of(&lakes[0], "t").await,
+        state_of(&lakes[1], "t").await
+    );
+    assert!(pool.peak() > 0);
+    assert_eq!(pool.reserved(), 0);
+}
+
+/// What one delete of [`sweep_recording`] did under one pool size.
+#[derive(Debug)]
+struct Swept {
+    limit: usize,
+    outcome: Result<KeyedMutationResult, String>,
+    /// Whether the pool refused the first file's copy of its positions.
+    first_refused: bool,
+    /// The times a file's reservation the pool refused gave bytes back
+    /// before it next grew.
+    shrunk_while_refused: usize,
+}
+
+/// Two Parquet files of 20,000 rows and a delete of 12,000 rows of the first
+/// and 3,000 of the second, its positions recorded two files at once
+/// (`concurrency` 2) or one (`concurrency` 1) on a session whose pool is
+/// swept upward from `from` bytes, a little below where the recording
+/// becomes what refuses: at each size the delete either commits what
+/// `delete_by_keys` commits, or is refused committing nothing, and the pool
+/// is empty after it. Recording the first file copies its 12,000 positions
+/// (16 bytes each), the most the delete holds at once; the second's copy is
+/// a quarter of it.
+async fn sweep_recording(concurrency: usize, from: usize) -> Vec<Swept> {
+    const FIRST_COPY: usize = 12_000 * 16;
+    let seed = |lake: Lake| async move {
+        create(&lake, "t").await;
+        lake.append_parquet("t", &batch(0..20_000, "a")).await;
+        lake.append_parquet("t", &batch(20_000..40_000, "b")).await;
+        lake
+    };
+    let keys: Vec<i64> = (0..12_000).chain(20_000..23_000).collect();
+    let expected = {
+        let lake = seed(sqlite()(Some(3)).await).await;
+        let (ctx, table) = lake.table("t").await;
+        table
+            .keyed_mutation(&["id"])
+            .delete_by_keys(&ctx.state(), vec![batch(keys.iter().copied(), "")])
+            .await
+            .unwrap();
+        state_of(&lake, "t").await
+    };
+    let mut swept = Vec::new();
+    let mut limit = from;
+    while limit < 4 << 20 {
+        let lake = seed(sqlite()(Some(3)).await).await;
+        let before = state_of(&lake, "t").await;
+        let files_before = walk_files(&lake.data);
+        let pool = TrackingPool::new(limit);
+        let ctx = pool.session();
+        let table = table_in(&lake, &ctx, "t").await;
+        let outcome = table
+            .keyed_mutation(&["id"])
+            .with_concurrency(concurrency)
+            .with_options(
+                KeyedMutationOptions::default()
+                    .with_sort_memory_bytes(64 << 10)
+                    .with_key_chunk_bytes(64 << 10)
+                    .with_position_buffer_bytes(1 << 20),
+            )
+            .delete_by_keys_from(&ctx.state(), plan(&[batch(keys.iter().copied(), "")]))
+            .await;
+        assert_eq!(pool.reserved(), 0, "under {limit} bytes: left reserved");
+        let first_refused = pool
+            .refusals
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(consumer, bytes)| {
+                consumer == "keyed mutation file positions" && *bytes == FIRST_COPY
+            });
+        match &outcome {
+            Ok(_) => assert_eq!(state_of(&lake, "t").await, expected, "under {limit} bytes"),
+            Err(error) => {
+                assert!(refused_by_pool(error), "under {limit} bytes: {error}");
+                assert_eq!(state_of(&lake, "t").await, before, "under {limit} bytes");
+                assert_eq!(walk_files(&lake.data), files_before, "under {limit} bytes");
+            },
+        }
+        let done = outcome.is_ok() && !first_refused;
+        swept.push(Swept {
+            limit,
+            outcome: outcome.map_err(|error| error.to_string()),
+            first_refused,
+            shrunk_while_refused: pool.shrunk_while_refused.load(Ordering::SeqCst),
+        });
+        if done {
+            break;
+        }
+        limit += 16 << 10;
+    }
+    swept
+}
+
+/// Recording two files at once under a pool with room for the second
+/// file's copy of its positions but not, beside it, the first's: the first
+/// file, the one recorded first, is refused while the second is in flight,
+/// waits with its positions still charged (its reservation gives nothing
+/// back until it next grows) until the second is recorded, then is recorded
+/// itself, and the delete commits what the held delete commits. Guards
+/// against a refused file failing the mutation while another is in flight
+/// (the first file taken for alone), and against a waiting file's positions
+/// going uncharged.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_refused_while_another_records_waits_and_is_retried() {
+    let swept = sweep_recording(2, 512 << 10).await;
+    for swept in swept.iter().filter(|swept| swept.outcome.is_ok()) {
+        assert_eq!(
+            swept.shrunk_while_refused, 0,
+            "under {} bytes a waiting file's positions went uncharged: {swept:#?}",
+            swept.limit
+        );
+    }
+    assert!(
+        swept
+            .iter()
+            .any(|swept| swept.outcome.is_ok() && swept.first_refused),
+        "no size let the refused first file be recorded on retry: {swept:#?}"
+    );
+}
+
+/// Recording one file at a time, a file whose copy the pool refuses has no
+/// other file in flight to wait for, and fails the delete with the pool's
+/// refusal, committing nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_refused_alone_fails_the_mutation() {
+    let swept = sweep_recording(1, 384 << 10).await;
+    assert!(
+        swept.iter().any(|swept| {
+            swept.first_refused
+                && swept.outcome.as_ref().is_err_and(|error| {
+                    error.contains("could not hold a data file's deletions as it records them")
+                })
+        }),
+        "no size refused a lone file's recording: {swept:#?}"
+    );
+    assert!(
+        !swept
+            .iter()
+            .any(|swept| swept.outcome.is_ok() && swept.first_refused),
+        "a lone file's refused recording was retried: {swept:#?}"
+    );
+}

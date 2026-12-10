@@ -477,7 +477,8 @@ async fn run_crate_sql(side: &CrateSide, statement: &str) {
 /// the SQL official runs. `<query>`, run by this crate against `lake`, gives the
 /// staged rows (or, for `delete_rowids`, the row ids); `<op>` is `delete`,
 /// `update` or `upsert` (keyed on `id`), `stream` (a streaming write session),
-/// `delete_rowids`, or `update_rowids` (every column, then `rowid`).
+/// `delete_rowids`, `delete_rowids_from` (the row ids as a plan), or
+/// `update_rowids` (every column, then `rowid`).
 async fn run_crate_api(side: &CrateSide, directive: &str) {
     let (op, query) = directive.split_once(' ').unwrap();
     let ctx = SessionContext::new();
@@ -537,6 +538,25 @@ async fn run_crate_api(side: &CrateSide, directive: &str) {
         },
         "update_rowids" => {
             table.update_rowids(&state, staged).await.unwrap();
+        },
+        "delete_rowids_from" => {
+            let plan = datafusion::datasource::memory::MemorySourceConfig::try_new_exec(
+                std::slice::from_ref(&staged),
+                staged[0].schema(),
+                None,
+            )
+            .unwrap();
+            // One-id chunks and a spilling position log, so each id is
+            // located on its own.
+            let options = datafusion_ducklake::KeyedMutationOptions::default()
+                .with_key_chunk_bytes(1)
+                .with_position_buffer_bytes(1);
+            table
+                .keyed_mutation(&[])
+                .with_options(options)
+                .delete_rowids_from(&state, plan)
+                .await
+                .unwrap();
         },
         "stream" => {
             let schema = datafusion::catalog::TableProvider::schema(&table);
@@ -1357,8 +1377,15 @@ pub(crate) fn scenario_update_rowids() -> Scenario {
             "CALL ducklake_flush_inlined_data('lake')".to_string(),
             update("'flushed'", "0, 3, 20"),
             update("'after flush'", "1, 2, 4, 5, 12, 15, 21, 22"),
-            // Last: the rows come from inlined rows and several files.
             update("'mixed'", "0, 3, 20, 16, 17, 18"),
+            // Last: a delete by rowid of every row the last update wrote,
+            // so the positions it deletes do not depend on the order that
+            // update wrote its rows in, given twice and with ids no row has
+            // (7 is deleted, 99 never assigned).
+            "/* api delete_rowids_from SELECT CAST(column1 AS BIGINT) AS rid FROM (VALUES (0), \
+             (3), (16), (17), (18), (20), (20), (7), (99)) */ \
+             DELETE FROM lake.main.t WHERE rowid IN (0, 3, 16, 17, 18, 20, 7, 99)"
+                .to_string(),
         ],
         limit: LIMIT,
         known_differences: vec![],
