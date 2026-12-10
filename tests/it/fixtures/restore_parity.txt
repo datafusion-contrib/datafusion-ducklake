@@ -1,0 +1,303 @@
+== mixes, limit 0
+-- snapshots
+1|1|3|0|created_schema:"main",created_table:"main"."t",inserted_into_table:1
+2|1|3|2|inserted_into_table:1
+3|1|3|3|inserted_into_table:1
+4|1|3|5|deleted_from_table:1
+5|1|3|6|deleted_from_table:1
+6|1|3|9|inserted_into_table:1,deleted_from_table:1
+7|1|3|10|inserted_into_table:1
+8|1|3|11|deleted_from_table:1
+9|1|3|12|inserted_into_table:1
+10|1|3|15|deleted_from_table:1
+11|1|3|16|inserted_into_table:1
+12|1|3|17|deleted_from_table:1
+13|1|3|18|inserted_into_table:1,deleted_from_table:1
+14|1|3|19|inserted_into_table:1,deleted_from_table:1
+-- data files
+1|2|NULL|40|0|NULL
+2|3|NULL|3|40|NULL
+6|6|14|3|43|NULL
+9|7|14|21|46|NULL
+11|9|14|2|67|NULL
+15|11|13|31|69|NULL
+17|13|14|4|100|NULL
+18|14|NULL|23|104|NULL
+-- delete files
+8|2|4|NULL|2|6
+12|11|10|NULL|1|NULL
+13|1|4|NULL|27|10
+14|9|8|NULL|4|10
+16|15|12|NULL|26|NULL
+-- table stats
+66|127
+-- files
+1 rows, digest 3e03e22dd2ca26b6
+1 rows, digest 3e07442dd2cd0313
+2 rows, digest 3bb4656fda0d1eb0
+2 rows, digest 9e34686d17cfd313
+21 rows, digest f123f6509e2a4fe1
+23 rows, digest 07fe61c994525aba
+23 rows, digest 8b384511f5577876
+25 rows, digest dd0db1fb984810d5
+26 rows, digest 950dbe374dc9b096
+27 rows, digest 4b1edd735279c974
+3 rows, digest 7a76d239f7868de9
+3 rows, digest a3d575eed30aa52a
+3 rows, digest c9e825152541a517
+31 rows, digest c650e3a1afef7d30
+4 rows, digest 2cbedd97c08ef5ac
+4 rows, digest 68a90ec9cde1724e
+40 rows, digest 508b84b70c3ec33d
+5 rows, digest 0a6cdcfab34c956a
+-- rows
+37 rows, digest 3c73d536c4120454
+== flush and compaction, limit 0
+-- snapshots
+1|1|3|0|created_schema:"main",created_table:"main"."t",inserted_into_table:1
+2|1|3|2|inserted_into_table:1
+3|1|3|3|inserted_into_table:1
+4|1|3|4|inserted_into_table:1
+5|1|3|5|inserted_into_table:1
+6|1|3|6|inserted_into_table:1
+7|1|3|7|inserted_into_table:1
+8|1|3|8|merge_adjacent:1
+9|1|3|9|deleted_from_table:1
+10|1|3|10|inserted_into_table:1
+11|1|3|11|deleted_from_table:1
+12|1|3|12|rewrite_delete:1
+13|1|3|14|inserted_into_table:1,deleted_from_table:1
+14|1|3|15|inserted_into_table:1,deleted_from_table:1
+15|1|3|16|inserted_into_table:1,deleted_from_table:1
+-- data files
+7|2|12|32|0|NULL
+9|10|15|3|32|NULL
+11|12|14|23|NULL|NULL
+12|13|14|1|35|NULL
+14|14|15|31|36|NULL
+15|15|NULL|32|67|NULL
+-- delete files
+10|7|9|12|9|11
+13|9|13|NULL|1|NULL
+-- table stats
+41|99
+-- files
+1 rows, digest 3e03e22dd2ca26b6
+1 rows, digest 46bfeec2a4393862
+10 rows, digest 3512fbff15cd4649
+10 rows, digest 81378a8390878379
+2 rows, digest f46194e22a059698
+23 rows, digest e3533f4e0fc8d4f8
+3 rows, digest 284f9ef41ea2ea90
+3 rows, digest 3143fd8d027fcf9a
+3 rows, digest 6725ad7a5f718dd8
+3 rows, digest 6c69e14f2688a1d6
+3 rows, digest 76a6aa24b6a1a79b
+31 rows, digest d758ab8993662932
+32 rows, digest 2ea9219c39aef3d7
+32 rows, digest 756970fd390e3749
+9 rows, digest df6a9c8bbf4e5ada
+-- rows
+32 rows, digest 053cd75694ce4063
+== several files, limit 0
+-- snapshots
+1|1|3|0|created_schema:"main",created_table:"main"."t",inserted_into_table:1
+2|1|3|2|inserted_into_table:1
+3|1|3|3|inserted_into_table:1
+4|1|3|5|deleted_from_table:1
+5|1|3|7|deleted_from_table:1
+6|1|3|9|inserted_into_table:1,deleted_from_table:1
+7|1|3|10|inserted_into_table:1
+8|1|3|11|deleted_from_table:1
+9|1|3|13|inserted_into_table:1,deleted_from_table:1
+-- data files
+1|2|NULL|3000|0|NULL
+2|3|NULL|3000|3000|NULL
+7|6|9|333|6000|NULL
+9|7|9|401|6333|NULL
+11|9|NULL|1000|6734|NULL
+12|9|NULL|1333|7734|NULL
+-- delete files
+5|1|4|NULL|2000|5
+8|2|4|NULL|2333|6
+10|9|8|NULL|396|NULL
+-- table stats
+8333|9067
+-- files
+1000 rows, digest 166c04cbd1c18898
+1000 rows, digest 218a6239ccf7b2da
+1000 rows, digest 218a6239ccf7b2da
+1333 rows, digest b16565841af9a43d
+2000 rows, digest 6ada0064004b4cb3
+2000 rows, digest 6ada0064004b4cb3
+2333 rows, digest c15ed4ae351edf12
+3000 rows, digest 36f87dc048e5322b
+3000 rows, digest 53eef783204962a5
+333 rows, digest c5f1c6c809954aa5
+396 rows, digest 7e32f70a3e4443b9
+401 rows, digest d732b3f981c91825
+-- rows
+4000 rows, digest 5de131ec06817331
+== mixes, limit 5
+-- snapshots
+1|1|3|0|created_schema:"main",created_table:"main"."t",inserted_into_table:1
+2|1|3|2|inserted_into_table:1
+3|1|3|3|inlined_insert:1
+4|1|3|3|inlined_delete:1
+5|1|3|4|deleted_from_table:1
+6|1|3|5|inlined_insert:1,inlined_delete:1
+7|1|3|6|inserted_into_table:1
+8|1|3|6|inlined_delete:1
+9|1|3|7|inlined_insert:1
+10|1|3|7|inlined_delete:1
+11|1|3|8|inserted_into_table:1
+12|1|3|9|deleted_from_table:1
+13|1|3|10|inlined_insert:1,inlined_delete:1
+14|1|3|12|inserted_into_table:1,deleted_from_table:1,inlined_delete:1
+-- data files
+1|2|NULL|40|0|NULL
+5|7|NULL|21|43|NULL
+7|11|NULL|31|66|NULL
+10|14|NULL|23|97|NULL
+-- delete files
+3|1|5|NULL|18|NULL
+8|7|12|NULL|26|NULL
+11|5|14|NULL|17|NULL
+-- table stats
+127|120
+-- ducklake_inlined_data_1_1
+0|13|14|1|a1
+1|6|14|2|u
+2|6|14|3|u
+3|13|14|4|a4
+40|3|6|41|i41
+40|6|14|41|u
+41|3|4|42|i42
+42|3|NULL|43|i43
+53|13|14|110|b110
+64|9|10|200|j200
+64|13|14|200|j200
+65|9|14|201|j201
+-- ducklake_inlined_delete_1
+1|0|10
+1|1|6
+1|2|6
+1|3|10
+1|6|4
+1|13|4
+1|20|4
+1|27|4
+1|34|4
+5|1|8
+5|2|8
+5|10|10
+5|19|8
+7|26|13
+7|27|13
+7|28|13
+7|29|13
+7|30|13
+-- files
+17 rows, digest 1c59d0cade4e23d6
+18 rows, digest e4ef4ef8f9fe5747
+21 rows, digest f123f6509e2a4fe1
+23 rows, digest 07fe61c994525aba
+26 rows, digest 950dbe374dc9b096
+31 rows, digest c650e3a1afef7d30
+40 rows, digest 508b84b70c3ec33d
+-- rows
+37 rows, digest 3c73d536c4120454
+== flush and compaction, limit 5
+-- snapshots
+1|1|3|0|created_schema:"main",created_table:"main"."t",inserted_into_table:1
+2|1|3|2|inlined_insert:1
+3|1|3|3|inlined_insert:1
+4|1|3|4|inlined_insert:1
+5|1|3|5|inlined_insert:1
+6|1|3|6|inserted_into_table:1
+7|1|3|7|inserted_into_table:1
+8|1|3|8|inline_flush:1
+9|1|3|9|merge_adjacent:1
+10|1|3|9|inlined_delete:1
+11|1|3|10|inlined_insert:1
+12|1|3|12|deleted_from_table:1,inline_flush:1
+13|1|3|13|deleted_from_table:1
+14|1|3|14|rewrite_delete:1
+15|1|3|15|inlined_insert:1,inlined_delete:1
+16|1|3|16|inserted_into_table:1,deleted_from_table:1,inlined_delete:1
+17|1|3|17|inserted_into_table:1,deleted_from_table:1,inlined_delete:1
+-- data files
+8|2|14|32|0|NULL
+10|11|NULL|3|32|NULL
+13|14|16|23|NULL|NULL
+15|16|17|31|35|NULL
+16|17|NULL|32|66|NULL
+-- delete files
+12|8|10|14|9|13
+-- table stats
+45|98
+-- ducklake_inlined_data_1_1
+32|15|16|80|late
+-- ducklake_inlined_delete_1
+10|0|15
+10|1|17
+10|2|17
+-- files
+10 rows, digest 3512fbff15cd4649
+10 rows, digest 81378a8390878379
+12 rows, digest 9b5ea1267aabde39
+2 rows, digest e15365d6ff479d18
+23 rows, digest e3533f4e0fc8d4f8
+3 rows, digest 9ce6b722c36d4b85
+31 rows, digest d758ab8993662932
+32 rows, digest 2ea9219c39aef3d7
+32 rows, digest 756970fd390e3749
+9 rows, digest be34c7bca76bbd28
+-- rows
+32 rows, digest 053cd75694ce4063
+== several files, limit 5
+-- snapshots
+1|1|3|0|created_schema:"main",created_table:"main"."t",inserted_into_table:1
+2|1|3|2|inserted_into_table:1
+3|1|3|3|inserted_into_table:1
+4|1|3|5|deleted_from_table:1
+5|1|3|7|deleted_from_table:1
+6|1|3|9|inserted_into_table:1,deleted_from_table:1
+7|1|3|10|inserted_into_table:1
+8|1|3|11|deleted_from_table:1
+9|1|3|13|inserted_into_table:1,deleted_from_table:1,inlined_delete:1
+-- data files
+1|2|NULL|3000|0|NULL
+2|3|NULL|3000|3000|NULL
+7|6|9|333|6000|NULL
+9|7|NULL|401|6333|NULL
+11|9|NULL|1000|6734|NULL
+12|9|NULL|1333|7734|NULL
+-- delete files
+5|1|4|NULL|2000|5
+8|2|4|NULL|2333|6
+10|9|8|NULL|396|NULL
+-- table stats
+8734|9067
+-- ducklake_inlined_data_1_1
+-- ducklake_inlined_delete_1
+9|396|9
+9|397|9
+9|398|9
+9|399|9
+9|400|9
+-- files
+1000 rows, digest 166c04cbd1c18898
+1000 rows, digest 218a6239ccf7b2da
+1000 rows, digest 218a6239ccf7b2da
+1333 rows, digest b16565841af9a43d
+2000 rows, digest 6ada0064004b4cb3
+2000 rows, digest 6ada0064004b4cb3
+2333 rows, digest c15ed4ae351edf12
+3000 rows, digest 36f87dc048e5322b
+3000 rows, digest 53eef783204962a5
+333 rows, digest c5f1c6c809954aa5
+396 rows, digest 7e32f70a3e4443b9
+401 rows, digest d732b3f981c91825
+-- rows
+4000 rows, digest 5de131ec06817331

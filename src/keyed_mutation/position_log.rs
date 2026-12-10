@@ -22,7 +22,7 @@ const ENTRY_BYTES: usize = 16;
 
 /// The bytes a run read back holds at once: the read buffer of a spill
 /// file's stream.
-pub(super) const RUN_READ_BYTES: usize = 128 * 1024;
+pub(crate) const RUN_READ_BYTES: usize = 128 * 1024;
 
 /// The fewest positions a buffer grows by.
 const GROWTH_ENTRIES: usize = 1024;
@@ -30,14 +30,14 @@ const GROWTH_ENTRIES: usize = 1024;
 /// The most runs read back at once. Past it, runs are merged into longer
 /// ones first, this many at a time, so that reading them back holds at most
 /// this many read buffers whatever the number of runs.
-pub(super) const MERGE_FAN_IN: usize = 32;
+pub(crate) const MERGE_FAN_IN: usize = 32;
 
 /// The positions a merge of runs writes at a time.
 const WRITE_BLOCK_ENTRIES: usize = 8192;
 
 /// The positions matched so far. At most `capacity` are held in memory; a
 /// full buffer is sorted and written to a temporary file as one run.
-pub(super) struct PositionLog {
+pub(crate) struct PositionLog {
     /// Where a full buffer is written; `None` for a log that holds every
     /// position.
     disk: Option<Arc<DiskManager>>,
@@ -57,7 +57,7 @@ impl PositionLog {
     /// before it spills to `disk`. The buffer's bytes are taken from `pool`
     /// before the buffer grows, and a growth it refuses spills the buffer
     /// instead.
-    pub(super) fn new(
+    pub(crate) fn new(
         disk: Arc<DiskManager>,
         buffer_bytes: usize,
         pool: Arc<dyn MemoryPool>,
@@ -77,7 +77,7 @@ impl PositionLog {
     /// A log that holds every position in memory and needs no disk. The
     /// positions are taken from `pool` before the buffer grows, and a growth
     /// it refuses fails the append.
-    pub(super) fn held(pool: Arc<dyn MemoryPool>) -> Self {
+    pub(crate) fn held(pool: Arc<dyn MemoryPool>) -> Self {
         let buffer_reservation = MemoryConsumer::new("keyed mutation positions").register(&pool);
         Self {
             disk: None,
@@ -90,7 +90,7 @@ impl PositionLog {
     }
 
     /// Log `positions` of data file `data_file_id`.
-    pub(super) async fn append(
+    pub(crate) async fn append(
         &mut self,
         data_file_id: i64,
         positions: impl IntoIterator<Item = i64>,
@@ -129,7 +129,7 @@ impl PositionLog {
 
     /// The runs written so far.
     #[cfg(test)]
-    pub(super) fn runs(&self) -> usize {
+    pub(crate) fn runs(&self) -> usize {
         self.runs.len()
     }
 
@@ -181,7 +181,7 @@ impl PositionLog {
     /// two, so reading back needs room for two runs' buffers and a block of
     /// positions however many runs there are. The buffer keeps its bytes in
     /// the pool until the merge is dropped.
-    pub(super) async fn into_merged(mut self) -> DataFusionResult<MergedPositions> {
+    pub(crate) async fn into_merged(mut self) -> DataFusionResult<MergedPositions> {
         let mut fan_in = MERGE_FAN_IN;
         let runs_reservation = loop {
             if self.runs.len() <= fan_in {
@@ -367,7 +367,7 @@ impl Run {
 }
 
 /// A [`PositionLog`] read back in `(data_file_id, position)` order.
-pub(super) struct MergedPositions {
+pub(crate) struct MergedPositions {
     /// The run files, removed when the merge is dropped.
     _runs: Vec<Arc<dyn SpillFile>>,
     sources: Vec<Source>,
@@ -381,7 +381,7 @@ pub(super) struct MergedPositions {
 }
 
 /// What [`MergedPositions::next_file`] read.
-pub(super) enum NextFile {
+pub(crate) enum NextFile {
     /// A data file's positions, all of them.
     File(FilePositions),
     /// A data file's positions read so far, which the session's pool had no
@@ -392,18 +392,18 @@ pub(super) enum NextFile {
 }
 
 /// One data file's logged positions, read back merged.
-pub(super) struct FilePositions {
-    pub(super) data_file_id: i64,
+pub(crate) struct FilePositions {
+    pub(crate) data_file_id: i64,
     /// Sorted and distinct.
-    pub(super) positions: Vec<i64>,
+    pub(crate) positions: Vec<i64>,
     /// Their bytes in the session's pool, for the caller to grow
     /// by what it builds of them and drop when it is done.
-    pub(super) reservation: MemoryReservation,
+    pub(crate) reservation: MemoryReservation,
 }
 
 /// `error`, a reservation the session's memory pool refused for `what`,
 /// under a message that names what it was for.
-pub(super) fn refused(error: DataFusionError, what: &str) -> DataFusionError {
+pub(crate) fn refused(error: DataFusionError, what: &str) -> DataFusionError {
     error.context(format!(
         "a keyed mutation could not hold {what}: the session's memory pool has no room for it"
     ))
@@ -438,12 +438,18 @@ impl MergedPositions {
         Ok(())
     }
 
+    /// An empty reservation in the session's pool, for positions of a file
+    /// that has none logged.
+    pub(crate) fn empty_reservation(&self) -> MemoryReservation {
+        MemoryConsumer::new("keyed mutation file positions").register(&self.pool)
+    }
+
     /// The next data file with logged positions and its positions, sorted
     /// and distinct. The positions are taken from the session's pool before
     /// they are held; when it refuses, the positions read so far come back
     /// with the refusal ([`NextFile::Refused`]), and passing them as
     /// `partial` reads on from where the refusal stopped.
-    pub(super) async fn next_file(
+    pub(crate) async fn next_file(
         &mut self,
         partial: Option<FilePositions>,
     ) -> DataFusionResult<NextFile> {

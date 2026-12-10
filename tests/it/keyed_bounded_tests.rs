@@ -3741,7 +3741,7 @@ fn a_planned_rowid_delete_allocates_a_fraction_of_its_ids() {
 /// The session's memory pool, a `FairSpillPool` of `limit` bytes, recording
 /// the most it held at once.
 #[derive(Debug)]
-struct TrackingPool {
+pub(crate) struct TrackingPool {
     inner: datafusion::execution::memory_pool::FairSpillPool,
     peak: AtomicUsize,
     /// Each reservation refused: its consumer's name and the bytes asked.
@@ -3749,7 +3749,7 @@ struct TrackingPool {
 }
 
 impl TrackingPool {
-    fn new(limit: usize) -> Arc<Self> {
+    pub(crate) fn new(limit: usize) -> Arc<Self> {
         Arc::new(Self {
             inner: datafusion::execution::memory_pool::FairSpillPool::new(limit),
             peak: AtomicUsize::new(0),
@@ -3757,11 +3757,11 @@ impl TrackingPool {
         })
     }
 
-    fn peak(&self) -> usize {
+    pub(crate) fn peak(&self) -> usize {
         self.peak.load(Ordering::SeqCst)
     }
 
-    fn reserved(&self) -> usize {
+    pub(crate) fn reserved(&self) -> usize {
         datafusion::execution::memory_pool::MemoryPool::reserved(&self.inner)
     }
 
@@ -3770,7 +3770,7 @@ impl TrackingPool {
     }
 
     /// A session whose memory pool this is.
-    fn session(self: &Arc<Self>) -> SessionContext {
+    pub(crate) fn session(self: &Arc<Self>) -> SessionContext {
         let runtime = datafusion::execution::runtime_env::RuntimeEnvBuilder::new()
             .with_memory_pool(Arc::clone(self) as _)
             .build_arc()
@@ -3841,7 +3841,7 @@ impl datafusion::execution::memory_pool::MemoryPool for TrackingPool {
 }
 
 /// `main.<table>` of `lake`, writable, in `ctx`.
-async fn table_in(
+pub(crate) async fn table_in(
     lake: &Lake,
     ctx: &SessionContext,
     table: &str,
@@ -3865,7 +3865,7 @@ async fn table_in(
 /// Whether `error` is the session's pool refusing the mutation memory:
 /// DataFusion's resources-exhausted error, its chain kept, under a message
 /// saying what the memory was for.
-fn refused_by_pool(error: &DuckLakeError) -> bool {
+pub(crate) fn refused_by_pool(error: &DuckLakeError) -> bool {
     matches!(
         error,
         DuckLakeError::DataFusion(inner)

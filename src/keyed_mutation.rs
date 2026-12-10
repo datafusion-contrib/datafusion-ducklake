@@ -187,7 +187,7 @@ use datafusion::physical_plan::ExecutionPlan;
 use futures::future::BoxFuture;
 use futures::{StreamExt, TryStreamExt};
 
-mod position_log;
+pub(crate) mod position_log;
 mod staged;
 
 use crate::rowid_lookup::bounded;
@@ -2281,6 +2281,45 @@ impl Matched {
     }
 }
 
+/// A log of positions that spills past `buffer_bytes` to `state`'s disk
+/// manager, its memory taken from `state`'s memory pool, as a keyed
+/// mutation that reads its staged rows from a plan logs its matches.
+pub(crate) fn spilling_position_log(
+    state: &dyn Session,
+    buffer_bytes: usize,
+) -> position_log::PositionLog {
+    position_log::PositionLog::new(
+        Arc::clone(&state.runtime_env().disk_manager),
+        buffer_bytes,
+        session_pool(state),
+    )
+}
+
+/// Record the deletion of the positions `log` holds, of `table`'s data files
+/// `files` (by id), as a keyed mutation records its matches
+/// ([`KeyedMutation::record_matches`], the positions already live): each
+/// file's at once, `target_partitions` files at a time, what each holds
+/// taken from `state`'s memory pool. The deletions are absorbed in the order
+/// the files finish.
+pub(crate) async fn record_positions(
+    table: &DuckLakeTable,
+    state: &dyn Session,
+    log: position_log::PositionLog,
+    files: &HashMap<i64, DuckLakeTableFile>,
+) -> crate::Result<Recorded> {
+    let mutation = KeyedMutation {
+        table,
+        key_columns: Vec::new(),
+        concurrency: None,
+        by_position: true,
+        options: KeyedMutationOptions::default(),
+    };
+    let context = mutation.context(state)?;
+    mutation
+        .record_matches(&context, state, log, files, false)
+        .await
+}
+
 /// The memory pool of `state`, which a keyed mutation takes what it holds
 /// from.
 fn session_pool(state: &dyn Session) -> Arc<dyn MemoryPool> {
@@ -2306,16 +2345,16 @@ enum FileRecording {
 }
 
 /// The outcome of [`KeyedMutation::record_matches`].
-struct Recorded {
+pub(crate) struct Recorded {
     /// The deletions recorded, of every file that did not fail.
-    deletions: FileDeletions,
+    pub(crate) deletions: FileDeletions,
     /// The rows they delete.
-    rows: u64,
+    pub(crate) rows: u64,
     /// The first failure, after which no further file was recorded.
-    failure: Option<DuckLakeError>,
+    pub(crate) failure: Option<DuckLakeError>,
     /// What the deletions hold until the commit, in the session's memory
     /// pool.
-    held: Vec<MemoryReservation>,
+    pub(crate) held: Vec<MemoryReservation>,
 }
 
 /// The bytes a hash table of `capacity` entries of `entry` bytes takes: the

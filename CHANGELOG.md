@@ -91,6 +91,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   bounded by a `FairSpillPool`: every batch read ahead is charged to one reservation, so the pool
   judges the read-ahead by all it holds rather than by one batch, and refuses it, falling back to
   sequential reads, when it would pass the consumer's share. (#462)
+- `DuckLakeTable::restore_rows_to` no longer holds the positions of every data file it changes,
+  and their delete files' deletions, until it commits: it compares the files `target_partitions`
+  at a time and logs the positions each removes and restores, spilling them to the session's disk
+  manager, then reads them back a file at a time as it writes the restored rows and records the
+  deletions. What it holds is taken from the session's memory pool, and a reservation the pool
+  refuses fails the restore with DataFusion's `ResourcesExhausted` before anything is committed.
+  The rows, files and catalog rows it writes are unchanged.
 - A write with its own encode budget (`DuckLakeWriteOptions::encode_memory`) no longer grows the
   row group it assembles past the budget while row groups it could append are out: an encoded row
   group waiting to be appended, or one still encoding, is appended first, waiting for its
