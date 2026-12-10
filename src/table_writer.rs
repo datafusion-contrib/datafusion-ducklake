@@ -876,6 +876,82 @@ impl TableWriteOptions {
     }
 }
 
+/// The rows of a delete file's `file_path` column built at a time: a
+/// multiple of the Parquet writer's mini-batch of a required column (1024
+/// rows), so the column's pages are those of one array of every row.
+const DELETE_FILE_PATH_ROWS: usize = 64 * 1024;
+
+/// Write the rows of a delete file of `schema` (`file_path`, `pos`, then the
+/// snapshot of each position when `snapshots` is given) with `writer`, and
+/// return what it wrote to.
+///
+/// The file is the one [`ArrowWriter::write`] writes of one batch of every
+/// row: the same row groups, each column handed to its column writer whole,
+/// except that `file_path`, which repeats the data file's path in every row,
+/// is built and handed over `path_rows` rows at a time, so only that many
+/// copies of the path are held rather than one per deleted row. That column
+/// has no NULLs, and its writer cuts pages in mini-batches of the writer's
+/// `write_batch_size`, which `path_rows` keeps whole.
+fn write_delete_rows<W: std::io::Write + Send>(
+    writer: ArrowWriter<W>,
+    schema: &SchemaRef,
+    data_file_path: &str,
+    positions: &[i64],
+    snapshots: Option<&[i64]>,
+    path_rows: usize,
+) -> Result<W> {
+    use arrow::array::{ArrayRef, Int64Array, StringArray};
+    use parquet::arrow::arrow_writer::compute_leaves;
+
+    let (mut file, columns) = writer.into_serialized_writer()?;
+    let group_rows = file
+        .properties()
+        .max_row_group_row_count()
+        .unwrap_or(usize::MAX)
+        .max(1);
+    let path_rows = path_rows.max(1);
+    if let Some(snapshots) = snapshots
+        && snapshots.len() != positions.len()
+    {
+        return Err(crate::DuckLakeError::Internal(format!(
+            "a delete file of {} positions was given {} snapshots",
+            positions.len(),
+            snapshots.len()
+        )));
+    }
+    let write = |writer: &mut parquet::arrow::arrow_writer::ArrowColumnWriter,
+                 field: &Field,
+                 array: ArrayRef|
+     -> Result<()> {
+        for leaf in compute_leaves(field, &array)? {
+            writer.write(&leaf)?;
+        }
+        Ok(())
+    };
+    for (group, start) in (0..positions.len()).step_by(group_rows).enumerate() {
+        let end = start.saturating_add(group_rows).min(positions.len());
+        let mut writers = columns.create_column_writers(group)?;
+        for from in (start..end).step_by(path_rows) {
+            let to = from.saturating_add(path_rows).min(end);
+            let paths =
+                StringArray::from_iter_values(std::iter::repeat_n(data_file_path, to - from));
+            write(&mut writers[0], schema.field(0), Arc::new(paths))?;
+        }
+        let pos = Int64Array::from(positions[start..end].to_vec());
+        write(&mut writers[1], schema.field(1), Arc::new(pos))?;
+        if let Some(snapshots) = snapshots {
+            let snapshots = Int64Array::from(snapshots[start..end].to_vec());
+            write(&mut writers[2], schema.field(2), Arc::new(snapshots))?;
+        }
+        let mut row_group = file.next_row_group()?;
+        for writer in writers {
+            writer.close()?.append_to_row_group(&mut row_group)?;
+        }
+        row_group.close()?;
+    }
+    Ok(file.into_inner()?)
+}
+
 #[derive(Debug)]
 struct PreparedTableWrite {
     write: StagedTableWrite,
@@ -2295,7 +2371,6 @@ impl DuckLakeTableWriter {
         snapshots: Option<(&[i64], &mut Vec<ObjectPath>)>,
     ) -> Result<DeleteFileInfo> {
         self.refuse_encrypted_parquet("write a delete file")?;
-        use arrow::array::{Int64Array, StringArray};
 
         let table_key = self.table_key(schema_name, table_name)?;
         let file_name = format!("{}.parquet", Uuid::new_v4());
@@ -2308,17 +2383,15 @@ impl DuckLakeTableWriter {
             .iter()
             .map(|field| field.as_ref().clone())
             .collect();
-        let mut columns: Vec<arrow::array::ArrayRef> = vec![
-            Arc::new(StringArray::from(vec![data_file_path; positions.len()])),
-            Arc::new(Int64Array::from(positions.to_vec())),
-        ];
-        if let Some((snapshots, written)) = snapshots {
-            fields.push(embedded_snapshot_id_field());
-            columns.push(Arc::new(Int64Array::from(snapshots.to_vec())));
-            written.push(object_path.clone());
-        }
+        let snapshots = match snapshots {
+            Some((snapshots, written)) => {
+                fields.push(embedded_snapshot_id_field());
+                written.push(object_path.clone());
+                Some(snapshots)
+            },
+            None => None,
+        };
         let schema = Arc::new(Schema::new(fields));
-        let batch = RecordBatch::try_new(schema.clone(), columns)?;
 
         // Stream to a local staging file, then multipart-upload it — the same
         // bounded-memory path `finish()` uses for data files.
@@ -2335,9 +2408,15 @@ impl DuckLakeTableWriter {
             .build();
         let temp = NamedTempFile::new()?;
         let staging = std::io::BufWriter::new(temp.reopen()?);
-        let mut writer = ArrowWriter::try_new(staging, schema, Some(props))?;
-        writer.write(&batch)?;
-        let staged = writer.into_inner()?;
+        let writer = ArrowWriter::try_new(staging, Arc::clone(&schema), Some(props))?;
+        let staged = write_delete_rows(
+            writer,
+            &schema,
+            data_file_path,
+            positions,
+            snapshots,
+            DELETE_FILE_PATH_ROWS,
+        )?;
         let mut file = staged
             .into_inner()
             .map_err(|e| crate::error::DuckLakeError::Io(e.into_error()))?;
@@ -2353,8 +2432,7 @@ impl DuckLakeTableWriter {
         // resolves it against the same table data dir.
         Ok(
             DeleteFileInfo::new(file_name, file_size, positions.len() as i64)
-                .with_footer_size(footer_size)
-                .with_deleted_positions(positions),
+                .with_footer_size(footer_size),
         )
     }
 
@@ -4592,6 +4670,28 @@ pub(crate) struct InsertLayout {
     /// ([`DuckLakeTableWriter::inlining_enabled`]); read only when `sort_spec`
     /// is set and `sort_on_insert` off.
     inlining_enabled: bool,
+}
+
+impl InsertLayout {
+    /// The keys an insert sorts the rows it writes to Parquet by
+    /// ([`insert_sorts`], for rows that are not inlined), bound to
+    /// `arrow_schema`; empty when it sorts none, or when DataFusion cannot
+    /// plan a key ([`crate::sort::sort_exprs`]). The sort keys' columns are
+    /// validated whenever official's insert plans the sort, as
+    /// [`DuckLakeTableWriter::stage_inserted_rows`] validates them.
+    pub(crate) fn file_sort_keys(
+        &self,
+        arrow_schema: &Schema,
+    ) -> Result<Vec<datafusion::physical_expr::PhysicalSortExpr>> {
+        let Some(spec) = &self.sort_spec else {
+            return Ok(Vec::new());
+        };
+        if !insert_sorts(self.sort_on_insert, self.inlining_enabled, false) {
+            return Ok(Vec::new());
+        }
+        crate::sort::validate_sort_columns(spec, arrow_schema)?;
+        crate::sort::sort_exprs(spec, arrow_schema)
+    }
 }
 
 /// Whether an insert lays its rows out in the table's `SET SORTED BY` order,
@@ -7053,6 +7153,143 @@ fn calculate_footer_size_from_bytes(buffer: &[u8]) -> Result<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Writing a delete file holds a part of its rows' paths at a time, not
+    /// one per row: 2M deletions of a data file with a 200-byte path peak
+    /// well under the 400 MB a path per row takes. Guards against building
+    /// the `file_path` column of every row at once.
+    #[test]
+    fn a_delete_file_holds_a_part_of_its_paths() {
+        let positions: Vec<i64> = (0..2_000_000).collect();
+        let path = "p".repeat(200);
+        let schema = delete_file_schema();
+        let (written, measured) = crate::test_alloc::measure(|| {
+            let writer = ArrowWriter::try_new(std::io::sink(), Arc::clone(&schema), None).unwrap();
+            write_delete_rows(
+                writer,
+                &schema,
+                &path,
+                &positions,
+                None,
+                DELETE_FILE_PATH_ROWS,
+            )
+        });
+        written.unwrap();
+        assert!(
+            measured.peak < 64 << 20,
+            "writing the delete file held {} bytes",
+            measured.peak
+        );
+    }
+
+    /// A delete file written with its paths built a part at a time is byte
+    /// for byte the file `ArrowWriter` writes of one batch, under the
+    /// properties the writer gives a delete file (its Parquet version and
+    /// compression, no dictionary of positions) at both versions: of no row,
+    /// of a row count off every page and part boundary, and across row
+    /// groups, with and without snapshots. Guards against the parts moving a
+    /// page or row group boundary, or an encoding.
+    #[test]
+    fn a_delete_file_written_in_parts_is_the_one_batch_file() {
+        let path = "main/t/ducklake-0193b7a4-0000-7000-8000-000000000000.parquet";
+        for rows in [0, 70_001, 1_200_000] {
+            let positions: Vec<i64> = (0..rows).map(|row| row * 3 + 1).collect();
+            let snapshots: Vec<i64> = (0..rows).map(|row| 7 + row % 5).collect();
+            for version in [WriterVersion::PARQUET_2_0, WriterVersion::PARQUET_1_0] {
+                for compression in [
+                    Compression::ZSTD(Default::default()),
+                    Compression::SNAPPY,
+                    Compression::UNCOMPRESSED,
+                ] {
+                    for snapshots in [None, Some(snapshots.as_slice())] {
+                        let mut fields: Vec<Field> = delete_file_schema()
+                            .fields()
+                            .iter()
+                            .map(|field| field.as_ref().clone())
+                            .collect();
+                        if snapshots.is_some() {
+                            fields.push(embedded_snapshot_id_field());
+                        }
+                        let schema: SchemaRef = Arc::new(Schema::new(fields));
+                        // As `write_delete_file_inner` builds them.
+                        let props = || {
+                            WriterProperties::builder()
+                                .set_writer_version(version)
+                                .set_compression(compression)
+                                .set_column_dictionary_enabled(
+                                    parquet::schema::types::ColumnPath::from(DELETE_POS_COL),
+                                    false,
+                                )
+                                .build()
+                        };
+                        let one_batch = || {
+                            let mut writer = ArrowWriter::try_new(
+                                Vec::new(),
+                                Arc::clone(&schema),
+                                Some(props()),
+                            )
+                            .unwrap();
+                            let mut columns: Vec<arrow::array::ArrayRef> = vec![
+                                Arc::new(arrow::array::StringArray::from(vec![
+                                    path;
+                                    positions.len()
+                                ])),
+                                Arc::new(arrow::array::Int64Array::from(positions.clone())),
+                            ];
+                            if let Some(snapshots) = snapshots {
+                                columns.push(Arc::new(arrow::array::Int64Array::from(
+                                    snapshots.to_vec(),
+                                )));
+                            }
+                            writer
+                                .write(&RecordBatch::try_new(Arc::clone(&schema), columns).unwrap())
+                                .unwrap();
+                            writer.into_inner().unwrap()
+                        };
+                        let file = |path_rows: usize| {
+                            let writer = ArrowWriter::try_new(
+                                Vec::new(),
+                                Arc::clone(&schema),
+                                Some(props()),
+                            )
+                            .unwrap();
+                            write_delete_rows(
+                                writer, &schema, path, &positions, snapshots, path_rows,
+                            )
+                            .unwrap()
+                        };
+                        let expected = one_batch();
+                        for path_rows in [DELETE_FILE_PATH_ROWS, 1024, usize::MAX] {
+                            assert!(
+                                file(path_rows) == expected,
+                                "{rows} rows, {version:?}, {compression:?}, snapshots {}, paths \
+                                 {path_rows} at a time",
+                                snapshots.is_some()
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Snapshots that do not number the positions are refused, not sliced.
+    #[test]
+    fn a_delete_file_refuses_snapshots_that_do_not_match_its_positions() {
+        let mut fields: Vec<Field> = delete_file_schema()
+            .fields()
+            .iter()
+            .map(|field| field.as_ref().clone())
+            .collect();
+        fields.push(embedded_snapshot_id_field());
+        let schema: SchemaRef = Arc::new(Schema::new(fields));
+        let writer = ArrowWriter::try_new(Vec::new(), Arc::clone(&schema), None).unwrap();
+        let refused = write_delete_rows(writer, &schema, "f.parquet", &[1, 2, 3], Some(&[7]), 1024);
+        assert!(matches!(
+            refused,
+            Err(crate::DuckLakeError::Internal(message)) if message.contains("3 positions")
+        ));
+    }
 
     /// A row group that fails to encode while rows are still being written
     /// fails the write for good: the write that sees it fails, and so do

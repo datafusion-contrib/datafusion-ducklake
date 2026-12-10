@@ -54,15 +54,87 @@
 //!
 //! # Cost
 //!
-//! The staged keys are held in memory. Files are pruned by the catalog
-//! statistics of the key columns (each key column's staged minimum and
-//! maximum, and for a single key column of more than 20 values, up to 64
-//! ranges cut at the widest gaps between them), so a mutation touching a few
-//! keys of a large table reads only the files whose bounds admit them, and
-//! keys in a few far-apart clusters only the files of those clusters; each
-//! remaining file's key columns are read once, `concurrency` files at a time
-//! ([`KeyedMutation::with_concurrency`]), skipping the row groups the same
-//! bounds and ranges rule out.
+//! The methods taking a `Vec<RecordBatch>` hold those batches, as their
+//! caller does, and with them an entry for each distinct staged key and the
+//! positions the keys match (16 bytes each). They sort no keys (an upsert
+//! sorts its rows in memory where an insert does), write no temporary file
+//! and need no disk manager, and [`KeyedMutationOptions`] does not apply to
+//! them.
+//!
+//! The `_from` methods ([`KeyedMutation::delete_by_keys_from`],
+//! [`KeyedMutation::update_by_keys_from`],
+//! [`KeyedMutation::upsert_by_keys_from`]) read the staged rows from an
+//! execution plan as they are needed, and hold a bounded part of them and of
+//! the table at a time, whatever their size ([`KeyedMutationOptions`],
+//! [`KeyedMutation::memory_bound`]); the rest is on local disk, under the
+//! session's disk manager, which they need. The options change neither the
+//! rows a mutation matches, deletes, updates or appends, nor how it records
+//! them; they do change the order an update writes its new versions in.
+//!
+//! - The staged keys are sorted, with a sort that spills past
+//!   [`sort_memory_bytes`](KeyedMutationOptions::sort_memory_bytes), which
+//!   also brings the rows staged with one key together. An update sorts its
+//!   staged rows whole; a delete or an upsert only their keys. The sort's
+//!   memory is a pool of the mutation's own: the session's memory pool sees
+//!   none of it, so a host that admits work by memory counts
+//!   [`KeyedMutation::memory_bound`] for the mutation. A sort holds its
+//!   widest piece several times over, so a piece of staged rows of more
+//!   than an eighth of `sort_memory_bytes` (a single wide row, or a run of
+//!   rows much wider than their batch's average, which a batch is cut by)
+//!   raises the sort's memory to eight times the piece.
+//! - The sorted keys are matched against the table a chunk of at most
+//!   [`key_chunk_bytes`](KeyedMutationOptions::key_chunk_bytes) at a time.
+//!   Files are pruned by the catalog statistics of the key columns (each key
+//!   column's minimum and maximum in the chunk, and for a single key column
+//!   of more than 20 values, up to 64 ranges cut at the widest gaps between
+//!   them), so a mutation touching a few keys of a large table reads only the
+//!   files whose bounds admit them, and keys in a few far-apart clusters only
+//!   the files of those clusters; each remaining file's key columns are read
+//!   once per chunk, `concurrency` files at a time
+//!   ([`KeyedMutation::with_concurrency`]), skipping the row groups the same
+//!   bounds and ranges rule out. An update also reads each such file's
+//!   existing deletions (its delete file, whole) once per chunk. The table's
+//!   inlined rows are read once per chunk too. With staged keys that fit one
+//!   chunk, which the default size makes the common case, every file is read
+//!   once.
+//! - The positions matched are logged, spilling past
+//!   [`position_buffer_bytes`](KeyedMutationOptions::position_buffer_bytes),
+//!   and recorded one data file at a time once every chunk is matched, since
+//!   how a file's deletions are stored depends on how many of its rows the
+//!   whole mutation deletes.
+//! - Beyond those bounds, a mutation holds in proportion to the rows it
+//!   deletes only: while a data file's deletions are recorded, that file's
+//!   matched positions (8 bytes each, and 8 more for each of one row group's
+//!   rows while its delete file is written), `concurrency` files at a time;
+//!   while a file is matched against a chunk, the positions it matches there
+//!   (about 16 bytes each, no more than the rows of the file whose keys are
+//!   in the chunk) and, for an update, the file's existing deletions; until
+//!   the commit, for a file that already has a delete file, every deletion of
+//!   its replacement (24 bytes each, its earlier ones included), so that the
+//!   commit can date them again; and until the commit, each matched inlined
+//!   row's id and the name of its inlined table.
+//! - An update writes each new version as it is matched: chunk after chunk
+//!   in key order, and within a chunk in the order the batches of the files
+//!   read at once arrive. An upsert reads its staged rows a second time to
+//!   append them. Both hold at most the table's `data_inlining_row_limit`
+//!   rows, the most that can be inlined, and stream any more to Parquet.
+//!
+//! # Staged order
+//!
+//! Where the order of the staged rows matters (which of the rows staged with
+//! one key an update takes, and the order an upsert appends its rows in), the
+//! rows of a `Vec<RecordBatch>` are in the order of the batches. The rows of
+//! a plan are in the order of its partitions, and within a partition in the
+//! order the partition returns them, however the partitions are read. A plan
+//! is read one partition after another. A plan that holds a
+//! `RepartitionExec` would buffer the partitions that are not being read,
+//! without bound, so its partitions are read together: the staged order, and
+//! so the row an update takes, is the same, but an upsert that does not sort
+//! its rows and writes them to Parquet appends them as they arrive. Where a
+//! partition's own order is not deterministic (a repartition of several
+//! inputs, whose rows interleave as they arrive), neither is the staged
+//! order, so the row an update takes from a key staged more than once is not
+//! specified.
 //!
 //! # Example
 //!
@@ -97,14 +169,19 @@ use datafusion::error::{DataFusionError, Result as DataFusionResult};
 use datafusion::logical_expr::{ColumnarValue, Operator};
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_expr::expressions::{BinaryExpr, Column, Literal};
+use datafusion::physical_plan::ExecutionPlan;
 use futures::future::BoxFuture;
+use futures::{StreamExt, TryStreamExt};
+
+mod position_log;
+mod staged;
 
 use crate::rowid_lookup::bounded;
 
 use crate::DuckLakeError;
 use crate::delete_exec::{DeletionTarget, FileDeletions};
 use crate::metadata_provider::DuckLakeTableFile;
-use crate::metadata_writer::{InlinedRowRef, StagedTableData};
+use crate::metadata_writer::{InlinedRowRef, StagedTableData, WriteMode};
 use crate::table::{DuckLakeTable, UpdateSourceScan};
 use crate::table_writer::DuckLakeTableWriter;
 
@@ -143,6 +220,97 @@ pub struct KeyedMutation<'a> {
     /// [`DuckLakeTable::delete_rowids`] and [`DuckLakeTable::update_rowids`],
     /// which name rows without keys.
     by_position: bool,
+    options: KeyedMutationOptions,
+}
+
+/// How much memory a keyed mutation that reads its staged rows from a plan
+/// works in ([`KeyedMutation::delete_by_keys_from`],
+/// [`KeyedMutation::update_by_keys_from`],
+/// [`KeyedMutation::upsert_by_keys_from`]). The methods taking a
+/// `Vec<RecordBatch>` hold their rows as their caller does, and take no notice
+/// of these.
+///
+/// The options change neither the rows a mutation matches, deletes, updates or
+/// appends, nor how it records them. One thing written does depend on
+/// [`key_chunk_bytes`](Self::key_chunk_bytes): an update writes its new
+/// versions chunk after chunk, so their order in the files it writes follows
+/// the chunks. Official's `UPDATE` orders the rows it writes by no rule
+/// either.
+///
+/// See [`KeyedMutation::memory_bound`] for what the three sizes add up to and
+/// the [module docs](self#cost) for how they are used. A size of 0 is refused
+/// with [`DuckLakeError::InvalidConfig`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct KeyedMutationOptions {
+    /// The memory the staged keys are sorted in, and the appended rows of an
+    /// upsert whose insert sorts them; more spills to the session's disk
+    /// manager. A [`KeyedMutation::update_by_keys_from`] sorts its staged
+    /// rows whole. A piece of staged rows of more than an eighth of this (a
+    /// single wide row, or a run of rows much wider than their batch's
+    /// average) raises the sort's memory to eight times the piece. A sort
+    /// that still does not fit fails with DataFusion's resources-exhausted
+    /// error, under a message that names this option. 128 MiB by default.
+    pub sort_memory_bytes: usize,
+    /// The estimated bytes of staged keys (for an update, staged rows)
+    /// matched against the table at a time, with their key set: the sorted
+    /// keys are cut into chunks of at most this, and at least one key. Each
+    /// chunk reads the files whose statistics admit its keys, so a smaller
+    /// value reads a file once per chunk whose key range it overlaps.
+    /// 128 MiB by default.
+    pub key_chunk_bytes: usize,
+    /// The bytes of matched positions (16 each) held before they are sorted
+    /// and written to the session's disk manager. 32 MiB by default.
+    pub position_buffer_bytes: usize,
+}
+
+impl Default for KeyedMutationOptions {
+    fn default() -> Self {
+        Self {
+            sort_memory_bytes: 128 << 20,
+            key_chunk_bytes: 128 << 20,
+            position_buffer_bytes: 32 << 20,
+        }
+    }
+}
+
+impl KeyedMutationOptions {
+    /// Set [`sort_memory_bytes`](Self::sort_memory_bytes).
+    #[must_use]
+    pub fn with_sort_memory_bytes(mut self, bytes: usize) -> Self {
+        self.sort_memory_bytes = bytes;
+        self
+    }
+
+    /// Set [`key_chunk_bytes`](Self::key_chunk_bytes).
+    #[must_use]
+    pub fn with_key_chunk_bytes(mut self, bytes: usize) -> Self {
+        self.key_chunk_bytes = bytes;
+        self
+    }
+
+    /// Set [`position_buffer_bytes`](Self::position_buffer_bytes).
+    #[must_use]
+    pub fn with_position_buffer_bytes(mut self, bytes: usize) -> Self {
+        self.position_buffer_bytes = bytes;
+        self
+    }
+
+    /// Refuse a size of 0, under which a mutation could hold nothing.
+    fn validate(&self) -> crate::Result<()> {
+        for (name, bytes) in [
+            ("sort_memory_bytes", self.sort_memory_bytes),
+            ("key_chunk_bytes", self.key_chunk_bytes),
+            ("position_buffer_bytes", self.position_buffer_bytes),
+        ] {
+            if bytes == 0 {
+                return Err(DuckLakeError::InvalidConfig(format!(
+                    "KeyedMutationOptions::{name} must be more than 0"
+                )));
+            }
+        }
+        Ok(())
+    }
 }
 
 impl DuckLakeTable {
@@ -154,6 +322,7 @@ impl DuckLakeTable {
             key_columns: key_columns.iter().map(|name| (*name).to_string()).collect(),
             concurrency: None,
             by_position: false,
+            options: KeyedMutationOptions::default(),
         }
     }
 
@@ -262,6 +431,7 @@ impl DuckLakeTable {
             key_columns: Vec::new(),
             concurrency: None,
             by_position: true,
+            options: KeyedMutationOptions::default(),
         };
         let context = mutation.context(state)?;
         let width = context.physical_schema.fields().len();
@@ -443,6 +613,7 @@ impl DuckLakeTable {
             key_columns: Vec::new(),
             concurrency: None,
             by_position: true,
+            options: KeyedMutationOptions::default(),
         };
         let context = mutation.context(state)?;
         let (files, inlined_deletes) = self.read_consistently(|table| {
@@ -511,7 +682,6 @@ impl DuckLakeTable {
                         positions.dedup();
                         Ok((!positions.is_empty()).then_some(FileMatch {
                             file,
-                            existing,
                             positions,
                         }))
                     });
@@ -532,9 +702,7 @@ impl DuckLakeTable {
         if rows_deleted == 0 {
             return Ok(KeyedMutationResult::default());
         }
-        let snapshot_id = mutation
-            .commit(&context, state, matched, StagedTableData::None)
-            .await?;
+        let snapshot_id = mutation.commit_located(&context, state, matched).await?;
         Ok(KeyedMutationResult {
             snapshot_id,
             rows_deleted,
@@ -552,6 +720,41 @@ impl<'a> KeyedMutation<'a> {
         self
     }
 
+    /// Run the `_from` methods under `options`: the memory the mutation
+    /// sorts, matches and logs positions in. The methods taking a
+    /// `Vec<RecordBatch>` take no notice of them.
+    #[must_use]
+    pub fn with_options(mut self, options: KeyedMutationOptions) -> Self {
+        self.options = options;
+        self
+    }
+
+    /// The bytes the buffers of this mutation's `_from` methods are bounded
+    /// by under its options, whatever the staged rows and the table hold: the
+    /// sum of [`sort_memory_bytes`](KeyedMutationOptions::sort_memory_bytes),
+    /// [`key_chunk_bytes`](KeyedMutationOptions::key_chunk_bytes) and
+    /// [`position_buffer_bytes`](KeyedMutationOptions::position_buffer_bytes).
+    /// The session's memory pool is charged for none of it.
+    ///
+    /// Not counted, as they follow the session and the table rather than the
+    /// staged rows: the batches of the files read at once (the session's
+    /// batch size and file split, times `concurrency`) and the positions
+    /// matched in each of those files, the staged batch being read, 128 KiB
+    /// for each run of matched positions read back (one run per
+    /// `position_buffer_bytes` of them), the Parquet writer's row groups and
+    /// uploads, new rows at most the table's `data_inlining_row_limit` (held
+    /// to be inlined), the catalog rows of the files that match, the existing
+    /// deletions of the files an update reads at once, and the table's
+    /// inlined rows and inlined deletions, which are read whole. A staged row
+    /// of more than an eighth of `sort_memory_bytes` raises the sort's share
+    /// to eight times the row.
+    pub fn memory_bound(&self) -> usize {
+        self.options
+            .sort_memory_bytes
+            .saturating_add(self.options.key_chunk_bytes)
+            .saturating_add(self.options.position_buffer_bytes)
+    }
+
     /// Delete every row whose key equals the key of a row of `keys`, which
     /// needs only the key columns, found by name (other columns are ignored).
     /// Each key column must have its table column's type or a lossless
@@ -563,17 +766,69 @@ impl<'a> KeyedMutation<'a> {
     ) -> crate::Result<KeyedMutationResult> {
         let context = self.context(state)?;
         let keys = context.conform(&keys, &context.key_indices, false)?;
-        let keys = KeySet::build(&context.physical_schema, &context.key_indices, &keys)?;
-        if keys.is_empty() {
-            return Ok(KeyedMutationResult::default());
+        let mut matched = Matched::held();
+        self.match_chunk(&context, state, &keys, &mut matched)
+            .await?;
+        self.delete_matched(&context, state, matched).await
+    }
+
+    /// [`Self::delete_by_keys`] of the rows `keys` returns, read as they are
+    /// needed rather than held: `keys` is executed once, and its key columns
+    /// are found by name in its schema. See the [module docs](self#cost) for
+    /// what the mutation holds in memory, and for the session's disk manager
+    /// it needs.
+    pub async fn delete_by_keys_from(
+        self,
+        state: &dyn Session,
+        keys: Arc<dyn ExecutionPlan>,
+    ) -> crate::Result<KeyedMutationResult> {
+        let context = self.planned_context(state)?;
+        let source = Arc::new(context.source(keys, &context.key_indices, false)?);
+        let columns: Vec<usize> = (0..context.key_indices.len()).collect();
+        let mut keys = self
+            .sorted_keys(state, source, columns.clone(), columns, None)
+            .await?;
+        let mut matched = Matched::spilling(state, &self.options);
+        while let Some(chunk) = keys.next_chunk().await? {
+            self.match_chunk(&context, state, &chunk, &mut matched)
+                .await?;
         }
-        let matched = self.match_rows(&context, state, &keys).await?;
-        let rows_deleted = matched.row_count();
+        drop(keys);
+        self.delete_matched(&context, state, matched).await
+    }
+
+    /// Record and commit the deletion of the rows `matched` logs.
+    async fn delete_matched(
+        &self,
+        context: &MutationContext,
+        state: &dyn Session,
+        matched: Matched,
+    ) -> crate::Result<KeyedMutationResult> {
+        let Matched {
+            log,
+            files,
+            inlined_rows,
+        } = matched;
+        let recorded = self
+            .record_matches(context, state, log, &files, true)
+            .await?;
+        if let Some(error) = recorded.failure {
+            context
+                .remove_unstaged(written_delete_files(&recorded.deletions))
+                .await;
+            return Err(error);
+        }
+        let rows_deleted = recorded.rows + inlined_rows.len() as u64;
         if rows_deleted == 0 {
             return Ok(KeyedMutationResult::default());
         }
         let snapshot_id = self
-            .commit(&context, state, matched, StagedTableData::None)
+            .commit_recorded(
+                context,
+                recorded.deletions,
+                inlined_rows,
+                StagedTableData::None,
+            )
             .await?;
         Ok(KeyedMutationResult {
             snapshot_id,
@@ -601,19 +856,116 @@ impl<'a> KeyedMutation<'a> {
         let context = self.context(state)?;
         let all: Vec<usize> = (0..context.physical_schema.fields().len()).collect();
         let rows = context.conform(&rows, &all, true)?;
-        let keys = KeySet::build(&context.physical_schema, &context.key_indices, &rows)?;
         let rows_inserted: u64 = rows.iter().map(|batch| batch.num_rows() as u64).sum();
         if rows_inserted == 0 {
             return Ok(KeyedMutationResult::default());
         }
-        let matched = if keys.is_empty() {
-            MatchedRows::default()
-        } else {
-            self.match_rows(&context, state, &keys).await?
+        let mut matched = Matched::held();
+        self.match_chunk(&context, state, &rows, &mut matched)
+            .await?;
+        let data = context
+            .table_writer
+            .stage_inserted_rows(
+                &context.schema_name,
+                &context.table_name,
+                &context.physical_schema,
+                context.base_snapshot,
+                &context.insert_layout,
+                rows,
+            )
+            .await?;
+        self.upsert_matched(&context, state, matched, data, rows_inserted)
+            .await
+    }
+
+    /// [`Self::upsert_by_keys`] of the rows `rows` returns, read as they are
+    /// needed rather than held. `rows` is executed twice, once for its keys
+    /// and once for the rows to append, and must return the same rows both
+    /// times: another number of rows, or other keys, fails the mutation
+    /// before anything is committed. (A third time, when a sort key of the
+    /// table's `SET SORTED BY` order fails to evaluate over the rows, which
+    /// are then appended unsorted, as an insert appends them.) Its schema
+    /// must carry exactly the table's columns, found by name. Every row is
+    /// checked against the table's `NOT NULL` columns on the first read. See
+    /// the [module docs](self#cost) for what the mutation holds in memory, and
+    /// for the session's disk manager it needs.
+    pub async fn upsert_by_keys_from(
+        self,
+        state: &dyn Session,
+        rows: Arc<dyn ExecutionPlan>,
+    ) -> crate::Result<KeyedMutationResult> {
+        let context = self.planned_context(state)?;
+        let all: Vec<usize> = (0..context.physical_schema.fields().len()).collect();
+        let source = Arc::new(context.source(rows, &all, true)?);
+        // Every row is appended, so each is checked against the NOT NULL
+        // columns on this first read, before anything is written.
+        let mut keys = self
+            .sorted_keys(
+                state,
+                Arc::clone(&source),
+                context.key_indices.clone(),
+                context.key_indices.clone(),
+                Some(Arc::clone(&context.physical_schema)),
+            )
+            .await?;
+        let mut matched = Matched::spilling(state, &self.options);
+        while let Some(chunk) = keys.next_chunk().await? {
+            self.match_chunk(&context, state, &chunk, &mut matched)
+                .await?;
+        }
+        let staged = keys.digest();
+        drop(keys);
+        if staged.rows == 0 {
+            return Ok(KeyedMutationResult::default());
+        }
+        let data = self
+            .stage_new_rows(&context, state, &source, staged)
+            .await?;
+        self.upsert_matched(&context, state, matched, data, staged.rows)
+            .await
+    }
+
+    /// Record the deletion of the rows `matched` logs and commit it with
+    /// `data`, the `rows_inserted` appended rows.
+    async fn upsert_matched(
+        &self,
+        context: &MutationContext,
+        state: &dyn Session,
+        matched: Matched,
+        data: StagedTableData,
+        rows_inserted: u64,
+    ) -> crate::Result<KeyedMutationResult> {
+        let data_files = |data: &StagedTableData| match data {
+            StagedTableData::Files(files) => files
+                .iter()
+                .map(|file| (file.path.clone(), file.path_is_relative))
+                .collect(),
+            _ => Vec::new(),
         };
-        let rows_deleted = matched.row_count();
-        let data = context.stage_new_rows(rows).await?;
-        let snapshot_id = self.commit(&context, state, matched, data).await?;
+        let Matched {
+            log,
+            files,
+            inlined_rows,
+        } = matched;
+        // Until the transaction takes `data`'s files and the delete files
+        // written here over, a failure removes them.
+        let recorded = match self.record_matches(context, state, log, &files, true).await {
+            Ok(recorded) => recorded,
+            Err(error) => {
+                context.remove_unstaged(data_files(&data)).await;
+                return Err(error);
+            },
+        };
+        if let Some(error) = recorded.failure {
+            let mut written = data_files(&data);
+            written.extend(written_delete_files(&recorded.deletions));
+            context.remove_unstaged(written).await;
+            return Err(error);
+        }
+        let rows_deleted = recorded.rows + inlined_rows.len() as u64;
+        let snapshot_id = self
+            .commit_recorded(context, recorded.deletions, inlined_rows, data)
+            .await?;
         Ok(KeyedMutationResult {
             snapshot_id,
             rows_deleted,
@@ -636,7 +988,8 @@ impl<'a> KeyedMutation<'a> {
     /// [`rows_updated`](KeyedMutationResult::rows_updated), where `MERGE`
     /// counts every source row. The new versions are not sorted by the
     /// table's `SET SORTED BY` order, as official's `UPDATE` and `MERGE` sort
-    /// none.
+    /// none: they are written in the order they are matched, which follows
+    /// the batches of the files read at once.
     pub async fn update_by_keys(
         self,
         state: &dyn Session,
@@ -644,113 +997,134 @@ impl<'a> KeyedMutation<'a> {
     ) -> crate::Result<KeyedMutationResult> {
         let context = self.context(state)?;
         let all: Vec<usize> = (0..context.physical_schema.fields().len()).collect();
-        let staged = context.conform(&rows, &all, true)?;
-        let keys = KeySet::build(&context.physical_schema, &context.key_indices, &staged)?;
-        if keys.is_empty() {
-            return Ok(KeyedMutationResult::default());
-        }
-        let predicate = keys.predicate(&context.physical_schema, &context.key_indices)?;
-        let (inlined_deletes, (inlined, files)) = self.read_rows_and_files(&predicate)?;
-        let task_ctx = state.task_ctx();
-        let concurrency = self.concurrency(state);
-        let table = self.table;
-        let combined = predicate.combined();
-        type Scanned = (UpdateSourceScan, Vec<RecordBatch>, Vec<i64>);
-        let pending: Vec<BoxFuture<'_, DataFusionResult<Scanned>>> = files
-            .into_iter()
-            .map(|file| {
-                let inlined = inlined_deletes.get(&file.data_file_id);
-                let combined = Arc::clone(&combined);
-                let task_ctx = Arc::clone(&task_ctx);
-                let staged = &staged;
-                let keys = &keys;
-                let context = &context;
-                let pending: BoxFuture<'_, DataFusionResult<Scanned>> = Box::pin(async move {
-                    let scan = table
-                        .build_update_scan_filtered(state, &file, inlined, Some(&combined))
-                        .await?;
-                    let mut batches =
-                        datafusion::physical_plan::collect(Arc::clone(&scan.scan), task_ctx)
-                            .await?;
-                    // A merged file read before its `partial_max` holds rows
-                    // of later snapshots, which are not rows of the table here,
-                    // as `match_rows` leaves them out.
-                    let later = table.positions_inserted_later(state, &file).await?;
-                    if !later.is_empty() {
-                        batches = batches
-                            .iter()
-                            .map(|batch| without_positions(batch, scan.pos_index, &later))
-                            .collect::<DataFusionResult<Vec<_>>>()?;
-                    }
-                    let out =
-                        table.apply_update_to_batches(&scan, &batches, Some(&combined), &[])?;
-                    let mut versions = Vec::with_capacity(out.updated_batches.len());
-                    for batch in &out.updated_batches {
-                        versions.push(context.new_versions(batch, staged, keys)?);
-                    }
-                    Ok((scan, versions, out.matched_positions))
-                });
-                pending
-            })
-            .collect();
-        let scans: Vec<Scanned> = bounded(pending, concurrency)
+        let rows = context.conform(&rows, &all, true)?;
+        let mut matched = Matched::held();
+        let mut sink = VersionSink::new(&context);
+        if let Err(error) = self
+            .update_chunk(&context, state, &rows, &mut matched, &mut sink)
             .await
-            .map_err(from_df)?
-            .into_iter()
-            .filter(|(_, _, positions)| !positions.is_empty())
-            .collect();
+        {
+            sink.abort().await;
+            return Err(error);
+        }
+        self.update_matched(&context, state, matched, sink).await
+    }
 
-        let mut updated_batches = Vec::new();
-        let mut superseded_inlined = Vec::new();
-        for rows in inlined {
-            if let Some((batch, superseded)) =
-                self.table
-                    .apply_update_to_inlined(&rows, Some(&combined), &[])?
-            {
-                updated_batches.push(
-                    context
-                        .new_versions(&batch, &staged, &keys)
-                        .map_err(from_df)?,
-                );
-                superseded_inlined.extend(superseded);
+    /// [`Self::update_by_keys`] of the rows `rows` returns, read as they are
+    /// needed rather than held: `rows` is executed once, and its schema must
+    /// carry exactly the table's columns, found by name. The last row with a
+    /// key is the last in the staged order ([module docs](self#staged-order)).
+    /// See the [module docs](self#cost) for what the mutation holds in memory,
+    /// and for the session's disk manager it needs.
+    pub async fn update_by_keys_from(
+        self,
+        state: &dyn Session,
+        rows: Arc<dyn ExecutionPlan>,
+    ) -> crate::Result<KeyedMutationResult> {
+        let context = self.planned_context(state)?;
+        let all: Vec<usize> = (0..context.physical_schema.fields().len()).collect();
+        let source = Arc::new(context.source(rows, &all, true)?);
+        let mut keys = self
+            .sorted_keys(state, source, context.key_indices.clone(), all, None)
+            .await?;
+        let mut matched = Matched::spilling(state, &self.options);
+        let mut sink = VersionSink::new(&context);
+        loop {
+            let updated = match keys.next_chunk().await {
+                Ok(Some(chunk)) => {
+                    self.update_chunk(&context, state, &chunk, &mut matched, &mut sink)
+                        .await
+                },
+                Ok(None) => break,
+                Err(error) => Err(error),
+            };
+            if let Err(error) = updated {
+                sink.abort().await;
+                return Err(error);
             }
         }
-        let mut superseded_positions = Vec::with_capacity(scans.len());
-        for (scan, versions, positions) in &scans {
-            updated_batches.extend(versions.iter().cloned());
-            superseded_positions.push((DeletionTarget::of_scan(scan), positions.clone()));
-        }
-        let rows_updated: u64 = updated_batches
-            .iter()
-            .map(|batch| batch.num_rows() as u64)
-            .sum();
+        drop(keys);
+        self.update_matched(&context, state, matched, sink).await
+    }
+
+    /// Record the deletion of the versions `matched` logs and commit it with
+    /// the new versions written to `sink`.
+    async fn update_matched(
+        &self,
+        context: &MutationContext,
+        state: &dyn Session,
+        matched: Matched,
+        sink: VersionSink<'_>,
+    ) -> crate::Result<KeyedMutationResult> {
+        let rows_updated = sink.rows;
         if rows_updated == 0 {
             return Ok(KeyedMutationResult::default());
         }
-        let snapshot_id = crate::update_exec::commit_row_versions(
-            &crate::update_exec::RowVersionCommit {
-                table: self.table,
-                table_writer: &context.table_writer,
-                context: state.task_ctx(),
-                schema_name: &context.schema_name,
-                table_name: self.table.table_name(),
-                base_snapshot: self.table.snapshot_id(),
-                inline_capable: true,
-                inline_limit: context.inline_limit,
+        let Matched {
+            log,
+            files,
+            inlined_rows,
+        } = matched;
+        // The positions were matched against each file's deletions, so they
+        // are recorded as they are.
+        let recorded = match self
+            .record_matches(context, state, log, &files, false)
+            .await
+        {
+            Ok(recorded) => recorded,
+            Err(error) => {
+                sink.abort().await;
+                return Err(error);
             },
-            updated_batches,
-            None,
-            superseded_positions,
-            Vec::new(),
-            superseded_inlined,
-        )
-        .await
-        .map_err(from_df)?;
+        };
+        if let Some(error) = recorded.failure {
+            context
+                .remove_unstaged(written_delete_files(&recorded.deletions))
+                .await;
+            sink.abort().await;
+            return Err(error);
+        }
+        let snapshot_id = sink
+            .commit(self.table, recorded.deletions, inlined_rows)
+            .await?;
         Ok(KeyedMutationResult {
             snapshot_id,
             rows_updated,
             ..KeyedMutationResult::default()
         })
+    }
+
+    /// The staged keys of `source` in key order ([`staged::SortedKeys`]),
+    /// under this mutation's options.
+    async fn sorted_keys(
+        &self,
+        state: &dyn Session,
+        source: Arc<staged::StagedSource>,
+        key_columns: Vec<usize>,
+        carried: Vec<usize>,
+        not_null: Option<SchemaRef>,
+    ) -> crate::Result<staged::SortedKeys> {
+        staged::SortedKeys::new(staged::KeySort {
+            source,
+            session: state.task_ctx(),
+            key_columns,
+            carried,
+            not_null,
+            sort_memory_bytes: self.options.sort_memory_bytes,
+            chunk_bytes: self.options.key_chunk_bytes,
+        })
+        .await
+    }
+
+    /// [`Self::context`] for a mutation that reads its staged rows from a
+    /// plan, which sorts them and logs positions in bounded memory and
+    /// spills the rest to the session's disk manager: its options are
+    /// checked. An encrypted catalog is treated like any other, as in
+    /// official DuckDB, whose temporary files a DuckLake catalog's
+    /// `encrypted` option does not encrypt either.
+    fn planned_context(&self, state: &dyn Session) -> crate::Result<MutationContext> {
+        self.options.validate()?;
+        self.context(state)
     }
 
     fn concurrency(&self, state: &dyn Session) -> usize {
@@ -817,7 +1191,14 @@ impl<'a> KeyedMutation<'a> {
             &physical_schema,
             table.live_sort_spec()?,
         )?;
+        let mut version_fields: Vec<_> = permissive(&physical_schema)
+            .fields()
+            .iter()
+            .cloned()
+            .collect();
+        version_fields.push(Arc::new(crate::row_id::rowid_field()));
         Ok(MutationContext {
+            version_schema: Arc::new(Schema::new(version_fields)),
             table_writer,
             schema_name,
             physical_schema,
@@ -854,116 +1235,482 @@ impl<'a> KeyedMutation<'a> {
         })
     }
 
-    /// Every live row of the table whose key is in `keys`: per data file the
-    /// positions not deleted already, and the inlined rows.
-    async fn match_rows(
+    /// Log every row of the table whose key is in `chunk` (staged rows with
+    /// their key columns, in the table's types) to `matched`: per data file
+    /// whose statistics admit the chunk's keys, the positions that match,
+    /// deleted or not, and the visible inlined rows that match.
+    async fn match_chunk(
         &self,
         context: &MutationContext,
         state: &dyn Session,
-        keys: &KeySet,
-    ) -> crate::Result<MatchedRows> {
+        chunk: &[RecordBatch],
+        matched: &mut Matched,
+    ) -> crate::Result<()> {
+        let keys = KeySet::build(&context.physical_schema, &context.key_indices, chunk)?;
+        if keys.is_empty() {
+            return Ok(());
+        }
         let predicate = keys.predicate(&context.physical_schema, &context.key_indices)?;
-        let (inlined_deletes, (inlined, files)) = self.read_rows_and_files(&predicate)?;
+        let (_, (inlined, files)) = self.read_rows_and_files(&predicate)?;
         let combined = predicate.combined();
         let table = self.table;
-        let pending: Vec<BoxFuture<'_, DataFusionResult<Option<FileMatch>>>> = files
+        type Found = (DuckLakeTableFile, std::collections::HashSet<i64>);
+        let pending: Vec<BoxFuture<'_, DataFusionResult<Found>>> = files
             .into_iter()
             .map(|file| {
                 let combined = Arc::clone(&combined);
-                let inlined = inlined_deletes.get(&file.data_file_id);
-                let pending: BoxFuture<'_, DataFusionResult<Option<FileMatch>>> =
-                    Box::pin(async move {
-                        let matched = table.resolve_positions(state, &file.file, combined).await?;
-                        if matched.is_empty() {
-                            return Ok(None);
-                        }
-                        // A merged file read before its `partial_max` holds rows
-                        // of later snapshots, which are not rows of the table here,
-                        // as the scan leaves them out.
-                        let later = table.positions_inserted_later(state, &file).await?;
-                        let existing = match &file.delete_file {
-                            Some(delete_file) => {
-                                table.read_delete_file_entries(state, delete_file).await?
-                            },
-                            None => HashMap::new(),
-                        };
-                        let mut positions: Vec<i64> = matched
-                            .into_iter()
-                            .filter(|position| {
-                                !later.contains(position)
-                                    && !existing.contains_key(position)
-                                    && !inlined.is_some_and(|set| set.contains(position))
-                            })
-                            .collect();
-                        if positions.is_empty() {
-                            return Ok(None);
-                        }
-                        positions.sort_unstable();
-                        Ok(Some(FileMatch {
-                            file,
-                            existing,
-                            positions,
-                        }))
-                    });
+                let pending: BoxFuture<'_, DataFusionResult<Found>> = Box::pin(async move {
+                    let positions = table.resolve_positions(state, &file.file, combined).await?;
+                    Ok((file, positions))
+                });
                 pending
             })
             .collect();
-        let files: Vec<FileMatch> = bounded(pending, self.concurrency(state))
-            .await
-            .map_err(from_df)?
-            .into_iter()
-            .flatten()
-            .collect();
+        // A file's positions are logged as its read ends, so only the files
+        // being read hold theirs.
+        let mut reads = futures::stream::iter(pending).buffer_unordered(self.concurrency(state));
+        while let Some(found) = reads.next().await {
+            let (file, positions) = found.map_err(from_df)?;
+            if positions.is_empty() {
+                continue;
+            }
+            matched
+                .log
+                .append(file.data_file_id, positions)
+                .await
+                .map_err(from_df)?;
+            matched.files.entry(file.data_file_id).or_insert(file);
+        }
+        drop(reads);
 
-        let mut inlined_rows = Vec::new();
         for rows in inlined {
             let batch = coerce_to_schema(&rows.batch, &context.physical_schema)?;
             let mask = keys.contains(&batch)?;
             for (row, row_id) in rows.row_ids.iter().enumerate() {
                 if mask.value(row) {
-                    inlined_rows.push(InlinedRowRef {
+                    matched.inlined_rows.push(InlinedRowRef {
                         table_name: rows.table_name.clone(),
                         row_id: *row_id,
                     });
                 }
             }
         }
-        Ok(MatchedRows {
-            files,
-            inlined_rows,
-        })
+        Ok(())
     }
 
-    /// Record `matched` as official records a `DELETE`'s deletions and commit
-    /// them with `data`, the appended rows, in one snapshot.
-    async fn commit(
+    /// Write to `sink` the new version of every live row whose key is in
+    /// `chunk` (staged rows of all the table's columns, in its types), and log
+    /// the rows they supersede to `matched`. Only the key columns, rowid and
+    /// position of a data file's rows are read: every value of a new version
+    /// comes from its staged row.
+    async fn update_chunk(
+        &self,
+        context: &MutationContext,
+        state: &dyn Session,
+        chunk: &[RecordBatch],
+        matched: &mut Matched,
+        sink: &mut VersionSink<'_>,
+    ) -> crate::Result<()> {
+        let keys = KeySet::build(&context.physical_schema, &context.key_indices, chunk)?;
+        if keys.is_empty() {
+            return Ok(());
+        }
+        let predicate = keys.predicate(&context.physical_schema, &context.key_indices)?;
+        let (inlined_deletes, (inlined, files)) = self.read_rows_and_files(&predicate)?;
+        let combined = predicate.combined();
+        let table = self.table;
+        for rows in inlined {
+            if let Some((batch, superseded)) = table
+                .apply_update_to_inlined(&rows, Some(&combined), &[])
+                .map_err(from_df)?
+            {
+                let key_columns: Vec<ArrayRef> = context
+                    .key_indices
+                    .iter()
+                    .map(|index| Arc::clone(batch.column(*index)))
+                    .collect();
+                let row_ids = Arc::clone(batch.column(batch.num_columns() - 1));
+                let versions = context
+                    .new_versions(&key_columns, row_ids, chunk, &keys)
+                    .map_err(from_df)?;
+                sink.write(versions).await?;
+                matched.inlined_rows.extend(superseded);
+            }
+        }
+
+        // The files are read `concurrency` at a time; each batch's new
+        // versions go to the sink as they are built, so none are held per
+        // file.
+        let (versions, mut built) = tokio::sync::mpsc::channel::<RecordBatch>(1);
+        type Scanned = (DuckLakeTableFile, Vec<i64>);
+        let pending: Vec<BoxFuture<'_, DataFusionResult<Scanned>>> = files
+            .into_iter()
+            .map(|file| {
+                let inlined = inlined_deletes.get(&file.data_file_id);
+                let combined = Arc::clone(&combined);
+                let versions = versions.clone();
+                let keys = &keys;
+                let pending: BoxFuture<'_, DataFusionResult<Scanned>> = Box::pin(async move {
+                    let existing = match &file.delete_file {
+                        Some(delete_file) => {
+                            table.read_delete_file_entries(state, delete_file).await?
+                        },
+                        None => HashMap::new(),
+                    };
+                    // A merged file read before its `partial_max` holds rows
+                    // of later snapshots, which are not rows of the table here.
+                    let later = table.positions_inserted_later(state, &file).await?;
+                    let mut rows = table
+                        .match_rows_with_row_ids(state, &file, &combined)
+                        .await?;
+                    let mut positions = Vec::new();
+                    while let Some(found) = rows.next().await {
+                        let found = found?;
+                        let live: BooleanArray = found
+                            .positions
+                            .values()
+                            .iter()
+                            .map(|position| {
+                                Some(
+                                    !existing.contains_key(position)
+                                        && !later.contains(position)
+                                        && !inlined.is_some_and(|set| set.contains(position)),
+                                )
+                            })
+                            .collect();
+                        if live.true_count() == 0 {
+                            continue;
+                        }
+                        let data = arrow::compute::filter_record_batch(&found.data, &live)?;
+                        let row_ids = arrow::compute::filter(&found.row_ids, &live)?;
+                        let key_columns = context
+                            .key_indices
+                            .iter()
+                            .map(|index| {
+                                found
+                                    .columns
+                                    .iter()
+                                    .position(|column| column == index)
+                                    .map(|at| Arc::clone(data.column(at)))
+                                    .ok_or_else(|| {
+                                        DataFusionError::Internal(format!(
+                                            "the keyed match of '{}' did not read key column {index}",
+                                            file.file.path
+                                        ))
+                                    })
+                            })
+                            .collect::<DataFusionResult<Vec<_>>>()?;
+                        let batch = context.new_versions(&key_columns, row_ids, chunk, keys)?;
+                        positions.extend(
+                            found
+                                .positions
+                                .values()
+                                .iter()
+                                .zip(live.iter())
+                                .filter(|(_, live)| *live == Some(true))
+                                .map(|(position, _)| *position),
+                        );
+                        if versions.send(batch).await.is_err() {
+                            return Err(DataFusionError::Execution(
+                                "the keyed update stopped writing new versions".to_string(),
+                            ));
+                        }
+                    }
+                    Ok((file, positions))
+                });
+                pending
+            })
+            .collect();
+        drop(versions);
+        let concurrency = self.concurrency(state);
+        let scan = async {
+            let mut scans = futures::stream::iter(pending).buffer_unordered(concurrency);
+            let mut scanned = Vec::new();
+            while let Some(found) = scans.next().await {
+                scanned.push(found.map_err(from_df)?);
+            }
+            Ok::<_, DuckLakeError>(scanned)
+        };
+        let write = async {
+            while let Some(batch) = built.recv().await {
+                sink.write(batch).await?;
+            }
+            Ok::<_, DuckLakeError>(())
+        };
+        let (scanned, ()) = futures::try_join!(scan, write)?;
+        for (file, mut positions) in scanned {
+            if positions.is_empty() {
+                continue;
+            }
+            positions.sort_unstable();
+            matched
+                .log
+                .append(file.data_file_id, positions)
+                .await
+                .map_err(from_df)?;
+            matched.files.entry(file.data_file_id).or_insert(file);
+        }
+        Ok(())
+    }
+
+    /// Record the deletion of the positions in `log`, each data file's in one
+    /// call with every position the mutation matched in it, as official
+    /// records a `DELETE`'s deletions per file ([`FileDeletions::record`]):
+    /// whether a file is ended, or its deletions inlined or written to a
+    /// delete file, depends on how many of its rows the statement deletes.
+    ///
+    /// With `filter`, a file's positions are first cleared of the rows that
+    /// are not live rows of the table: those its delete file or inlined
+    /// deletions already delete, and those inserted after the table's
+    /// snapshot. `concurrency` files are recorded at once, and only they hold
+    /// their positions and delete maps.
+    ///
+    /// A file that fails to record does not stop the others in flight: the
+    /// result carries the failure with the delete files the others wrote,
+    /// which the caller removes.
+    async fn record_matches(
+        &self,
+        context: &MutationContext,
+        state: &dyn Session,
+        log: position_log::PositionLog,
+        files: &HashMap<i64, DuckLakeTableFile>,
+        filter: bool,
+    ) -> crate::Result<Recorded> {
+        let table = self.table;
+        let mut recorded = Recorded {
+            deletions: FileDeletions::default(),
+            rows: 0,
+            failure: None,
+        };
+        if files.is_empty() {
+            return Ok(recorded);
+        }
+        let commit_snapshot = context.commit_snapshot()?;
+        let inlined_deletes = if filter {
+            table.read_consistently(|table| table.inlined_deletes_by_file().map_err(from_df))?
+        } else {
+            HashMap::new()
+        };
+        let inlined_deletes = &inlined_deletes;
+        let mut merged = log.into_merged().map_err(from_df)?;
+        let concurrency = self.concurrency(state);
+        let mut in_flight: futures::stream::FuturesUnordered<
+            BoxFuture<'_, DataFusionResult<(FileDeletions, u64)>>,
+        > = futures::stream::FuturesUnordered::new();
+        let mut exhausted = false;
+        loop {
+            while !exhausted && recorded.failure.is_none() && in_flight.len() < concurrency {
+                let (data_file_id, mut positions) = match merged.next_file().await {
+                    Ok(Some(next)) => next,
+                    Ok(None) => {
+                        exhausted = true;
+                        break;
+                    },
+                    Err(error) => {
+                        recorded.failure = Some(from_df(error));
+                        break;
+                    },
+                };
+                let Some(file) = files.get(&data_file_id) else {
+                    recorded.failure = Some(DuckLakeError::Internal(format!(
+                        "matched data file {data_file_id} is not a file of the table's read"
+                    )));
+                    break;
+                };
+                in_flight.push(Box::pin(async move {
+                    let existing = if filter
+                        || needs_existing_deletes(file, positions.len(), context.inline_limit)
+                    {
+                        match &file.delete_file {
+                            Some(delete_file) => {
+                                table.read_delete_file_entries(state, delete_file).await?
+                            },
+                            None => HashMap::new(),
+                        }
+                    } else {
+                        HashMap::new()
+                    };
+                    if filter {
+                        // A merged file read before its `partial_max` holds
+                        // rows of later snapshots, which are not rows of the
+                        // table here, as the scan leaves them out.
+                        let later = table.positions_inserted_later(state, file).await?;
+                        let inlined = inlined_deletes.get(&data_file_id);
+                        positions.retain(|position| {
+                            !later.contains(position)
+                                && !existing.contains_key(position)
+                                && !inlined.is_some_and(|set| set.contains(position))
+                        });
+                    }
+                    let rows = positions.len() as u64;
+                    let mut deletions = FileDeletions::dated(commit_snapshot);
+                    deletions
+                        .record(
+                            table,
+                            &context.table_writer,
+                            &context.schema_name,
+                            &context.table_name,
+                            &DeletionTarget::of_file(file, &existing),
+                            positions,
+                            context.inline_limit,
+                            context.base_snapshot,
+                        )
+                        .await?;
+                    Ok((deletions, rows))
+                }));
+            }
+            match in_flight.next().await {
+                Some(Ok((deletions, rows))) => {
+                    recorded.deletions.absorb(deletions);
+                    recorded.rows += rows;
+                },
+                Some(Err(error)) => {
+                    recorded.failure = recorded.failure.or(Some(from_df(error)));
+                },
+                None => break,
+            }
+        }
+        Ok(recorded)
+    }
+
+    /// The staged rows of `source` as one staged write's data, stored as an
+    /// insert stores them ([`DuckLakeTableWriter::stage_inserted_rows`]): at
+    /// most the table's inlining limit are read whole and staged by it; more
+    /// are written to Parquet as they are read, through a spilling sort where
+    /// the insert sorts them. A source that returns other rows than
+    /// `expected`, the rows its keys were read from (another number of them,
+    /// or other keys), fails, and what was written is removed.
+    async fn stage_new_rows(
+        &self,
+        context: &MutationContext,
+        state: &dyn Session,
+        source: &Arc<staged::StagedSource>,
+        expected: staged::KeyDigest,
+    ) -> crate::Result<StagedTableData> {
+        let unchanged = |found: staged::KeyDigest| {
+            if found == expected {
+                return Ok(());
+            }
+            Err(DuckLakeError::InvalidConfig(
+                if found.rows == expected.rows {
+                    format!(
+                        "the staged rows of '{}' changed between reads: {} rows both times, \
+                         with other keys",
+                        context.table_name, expected.rows
+                    )
+                } else {
+                    format!(
+                        "the staged rows of '{}' changed between reads: {} rows, then {}",
+                        context.table_name, expected.rows, found.rows
+                    )
+                },
+            ))
+        };
+        let session = state.task_ctx();
+        let read =
+            || staged::digested_rows(source, Arc::clone(&session), context.key_indices.clone());
+        if expected.rows <= context.inline_limit as u64 {
+            let (rows, digest) = read()?;
+            let mut rows: Vec<staged::StagedBatch> = rows.try_collect().await.map_err(from_df)?;
+            unchanged(digest.get())?;
+            // In the staged order, however the plan's partitions were read.
+            rows.sort_by_key(|(ordinal, _)| *ordinal);
+            return context
+                .table_writer
+                .stage_inserted_rows(
+                    &context.schema_name,
+                    &context.table_name,
+                    &context.physical_schema,
+                    context.base_snapshot,
+                    &context.insert_layout,
+                    rows.into_iter().map(|(_, batch)| batch).collect(),
+                )
+                .await;
+        }
+        let sort_keys = context
+            .insert_layout
+            .file_sort_keys(&context.physical_schema)?;
+        let arrival = |rows: futures::stream::BoxStream<'static, _>| {
+            rows.map_ok(|(_, batch): staged::StagedBatch| batch).boxed()
+        };
+        let (rows, mut digest) = read()?;
+        let mut rows = if sort_keys.is_empty() {
+            arrival(rows)
+        } else {
+            staged::sorted_rows(
+                source.schema(),
+                rows,
+                &session,
+                sort_keys.clone(),
+                self.options.sort_memory_bytes,
+            )
+            .await?
+        };
+        let mut first = rows.next().await;
+        // A sort reads every row before it emits one, so a key that fails to
+        // evaluate over the rows fails it here. The order is a layout
+        // preference: the rows are then written in arrival order, as an insert
+        // writes them. Nothing else is taken for a key's failure: a source
+        // that cannot be read, or a sort its memory or disk cannot hold,
+        // fails the mutation.
+        if matches!(&first, Some(Err(error)) if staged::is_sort_key_failure(error)) {
+            let (unsorted, read_again) = read()?;
+            digest = read_again;
+            rows = arrival(unsorted);
+            first = rows.next().await;
+        }
+        let mut write = context
+            .table_writer
+            .begin_write(
+                &context.schema_name,
+                &context.table_name,
+                &context.physical_schema,
+                WriteMode::Append,
+            )?
+            .with_base_snapshot_id(context.base_snapshot);
+        let written: crate::Result<()> = async {
+            let mut next = first;
+            while let Some(batch) = next {
+                let batch = batch.map_err(from_df)?;
+                crate::table_writer::validate_not_null_batches(
+                    &context.physical_schema,
+                    std::slice::from_ref(&batch),
+                )?;
+                let batch = RecordBatch::try_new(
+                    Arc::clone(&context.physical_schema),
+                    batch.columns().to_vec(),
+                )?;
+                write.write_batch_async(&batch).await?;
+                next = rows.next().await;
+            }
+            unchanged(digest.get())
+        }
+        .await;
+        match written {
+            Ok(()) => Ok(write
+                .finish_staged()
+                .await?
+                .unwrap_or(StagedTableData::None)),
+            Err(failure) => {
+                if let Err(error) = write.abort().await {
+                    tracing::warn!(%error, "failed to remove the files of a failed keyed upsert");
+                }
+                Err(failure)
+            },
+        }
+    }
+
+    /// Record `matched`, rows named by position, as official records a
+    /// `DELETE`'s deletions and commit them in one snapshot.
+    async fn commit_located(
         &self,
         context: &MutationContext,
         state: &dyn Session,
         matched: MatchedRows,
-        data: StagedTableData,
     ) -> crate::Result<Option<i64>> {
         let table = self.table;
         let base_snapshot = context.base_snapshot;
-        // Until the transaction takes `data`'s files and the delete files
-        // written here over, a failure removes them.
-        let data_files = |data: &StagedTableData| match data {
-            StagedTableData::Files(files) => files
-                .iter()
-                .map(|file| (file.path.clone(), file.path_is_relative))
-                .collect(),
-            _ => Vec::new(),
-        };
-        let commit_snapshot = match context.table_writer.next_snapshot_id() {
-            Ok(next) => next.map_or(base_snapshot + 1, |next| next.max(base_snapshot + 1)),
-            Err(error) => {
-                context
-                    .table_writer
-                    .remove_unstaged(&context.schema_name, &context.table_name, data_files(&data))
-                    .await;
-                return Err(error);
-            },
-        };
+        let commit_snapshot = context.commit_snapshot()?;
         // Every file's outcome, so a failure still knows the delete files the
         // others wrote.
         let pending: Vec<BoxFuture<'_, DataFusionResult<DataFusionResult<FileDeletions>>>> =
@@ -973,6 +1720,26 @@ impl<'a> KeyedMutation<'a> {
                 .map(
                     |found| -> BoxFuture<'_, DataFusionResult<DataFusionResult<FileDeletions>>> {
                         Box::pin(async move {
+                            // Read again here rather than kept from the
+                            // match: only the files being recorded at once
+                            // hold their delete maps, not every file matched.
+                            // Deletions that are inlined, or end the file,
+                            // need only the delete file's id.
+                            let existing = match &found.file.delete_file {
+                                Some(delete_file)
+                                    if needs_existing_deletes(
+                                        &found.file,
+                                        found.positions.len(),
+                                        context.inline_limit,
+                                    ) =>
+                                {
+                                    match table.read_delete_file_entries(state, delete_file).await {
+                                        Ok(existing) => existing,
+                                        Err(error) => return Ok(Err(error)),
+                                    }
+                                },
+                                _ => HashMap::new(),
+                            };
                             let mut deletions = FileDeletions::dated(commit_snapshot);
                             let recorded = deletions
                                 .record(
@@ -980,7 +1747,7 @@ impl<'a> KeyedMutation<'a> {
                                     &context.table_writer,
                                     &context.schema_name,
                                     &context.table_name,
-                                    &DeletionTarget::of_file(&found.file, &found.existing),
+                                    &DeletionTarget::of_file(&found.file, &existing),
                                     found.positions.clone(),
                                     context.inline_limit,
                                     base_snapshot,
@@ -1003,26 +1770,30 @@ impl<'a> KeyedMutation<'a> {
             }
         }
         if let Some(error) = failure {
-            let mut written = data_files(&data);
-            written.extend(
-                deletions
-                    .positional
-                    .iter()
-                    .map(|entry| &entry.delete)
-                    .chain(
-                        deletions
-                            .rewritten
-                            .iter()
-                            .map(|rewritten| &rewritten.entry.delete.delete),
-                    )
-                    .map(|delete| (delete.path.clone(), delete.path_is_relative)),
-            );
             context
-                .table_writer
-                .remove_unstaged(&context.schema_name, &context.table_name, written)
+                .remove_unstaged(written_delete_files(&deletions))
                 .await;
             return Err(from_df(error));
         }
+        self.commit_recorded(
+            context,
+            deletions,
+            matched.inlined_rows,
+            StagedTableData::None,
+        )
+        .await
+    }
+
+    /// Commit `deletions`, the end of `inlined_rows` and `data`, the appended
+    /// rows, in one snapshot.
+    async fn commit_recorded(
+        &self,
+        context: &MutationContext,
+        deletions: FileDeletions,
+        inlined_rows: Vec<InlinedRowRef>,
+        data: StagedTableData,
+    ) -> crate::Result<Option<i64>> {
+        let table = self.table;
         let mut transaction = context.table_writer.transaction();
         transaction
             .stage_row_mutation(
@@ -1031,13 +1802,238 @@ impl<'a> KeyedMutation<'a> {
                 table.table_id(),
                 table.column_ids(),
                 context.physical_schema.as_ref(),
-                base_snapshot,
+                context.base_snapshot,
                 data,
                 None,
                 Vec::new(),
                 deletions.positional,
                 deletions.rewritten,
-                matched.inlined_rows,
+                inlined_rows,
+                deletions.inlined,
+                deletions.dropped,
+            )
+            .await?;
+        Ok(transaction
+            .commit()
+            .await?
+            .first()
+            .map(|result| result.snapshot_id))
+    }
+}
+
+/// Whether recording the deletion of `positions` rows of `file` reads the
+/// positions its live delete file deletes ([`FileDeletions::record`]): only
+/// when the file has one and the deletions are not inlined.
+fn needs_existing_deletes(file: &DuckLakeTableFile, positions: usize, inline_limit: usize) -> bool {
+    file.delete_file.is_some() && !(inline_limit > 0 && positions <= inline_limit)
+}
+
+/// The delete files `deletions` wrote, `(path, path_is_relative)`.
+fn written_delete_files(deletions: &FileDeletions) -> Vec<(String, bool)> {
+    deletions
+        .positional
+        .iter()
+        .map(|entry| &entry.delete)
+        .chain(
+            deletions
+                .rewritten
+                .iter()
+                .map(|rewritten| &rewritten.entry.delete.delete),
+        )
+        .map(|delete| (delete.path.clone(), delete.path_is_relative))
+        .collect()
+}
+
+/// What a keyed mutation has matched so far.
+struct Matched {
+    /// The matched positions of data files.
+    log: position_log::PositionLog,
+    /// The data files with logged positions, by id.
+    files: HashMap<i64, DuckLakeTableFile>,
+    /// The matched inlined rows.
+    inlined_rows: Vec<InlinedRowRef>,
+}
+
+impl Matched {
+    /// For a mutation whose caller holds its staged rows: the positions are
+    /// held too.
+    fn held() -> Self {
+        Self {
+            log: position_log::PositionLog::held(),
+            files: HashMap::new(),
+            inlined_rows: Vec::new(),
+        }
+    }
+
+    /// For a mutation that reads its staged rows from a plan: the positions
+    /// spill to `state`'s disk manager past `options`' buffer.
+    fn spilling(state: &dyn Session, options: &KeyedMutationOptions) -> Self {
+        Self {
+            log: position_log::PositionLog::new(
+                Arc::clone(&state.runtime_env().disk_manager),
+                options.position_buffer_bytes,
+            ),
+            files: HashMap::new(),
+            inlined_rows: Vec::new(),
+        }
+    }
+}
+
+/// The outcome of [`KeyedMutation::record_matches`].
+struct Recorded {
+    /// The deletions recorded, of every file that did not fail.
+    deletions: FileDeletions,
+    /// The rows they delete.
+    rows: u64,
+    /// The first failure, after which no further file was recorded.
+    failure: Option<DuckLakeError>,
+}
+
+/// Where a keyed update's new row versions (`[physical columns..., rowid]`)
+/// go as they are built, stored as official's `UPDATE` stores them: held
+/// while they number at most the table's inlining limit, to be inlined if
+/// they still do at the end, and otherwise written to Parquet files that
+/// embed their rowids, in the order they arrive.
+struct VersionSink<'a> {
+    context: &'a MutationContext,
+    held: Vec<RecordBatch>,
+    write: Option<crate::table_writer::TableWriteSession>,
+    rows: u64,
+}
+
+impl<'a> VersionSink<'a> {
+    fn new(context: &'a MutationContext) -> Self {
+        Self {
+            context,
+            held: Vec::new(),
+            write: None,
+            rows: 0,
+        }
+    }
+
+    /// The write session, begun on first use.
+    fn session(&mut self) -> crate::Result<&mut crate::table_writer::TableWriteSession> {
+        if self.write.is_none() {
+            let context = self.context;
+            self.write = Some(
+                context
+                    .table_writer
+                    .begin_write_with_embedded_rowid(
+                        &context.schema_name,
+                        &context.table_name,
+                        context.physical_schema.as_ref(),
+                        WriteMode::Append,
+                    )?
+                    .with_base_snapshot_id(context.base_snapshot),
+            );
+        }
+        Ok(self.write.as_mut().expect("begun above"))
+    }
+
+    async fn write(&mut self, versions: RecordBatch) -> crate::Result<()> {
+        self.rows += versions.num_rows() as u64;
+        if self.write.is_none() && self.rows <= self.context.inline_limit as u64 {
+            self.held.push(versions);
+            return Ok(());
+        }
+        let held = std::mem::take(&mut self.held);
+        let write = self.session()?;
+        for held in &held {
+            write.write_batch_async(held).await?;
+        }
+        write.write_batch_async(&versions).await
+    }
+
+    /// Give the write up and remove the files it uploaded.
+    async fn abort(self) {
+        if let Some(write) = self.write
+            && let Err(error) = write.abort().await
+        {
+            tracing::warn!(%error, "failed to remove the files of a failed keyed update");
+        }
+    }
+
+    /// Commit the new versions with `deletions`, the deletion of the versions
+    /// they supersede in data files, and the end of `superseded_inlined`, in
+    /// one snapshot, as [`crate::update_exec::commit_row_versions`] commits
+    /// an `UPDATE`.
+    async fn commit(
+        mut self,
+        table: &DuckLakeTable,
+        deletions: FileDeletions,
+        superseded_inlined: Vec<InlinedRowRef>,
+    ) -> crate::Result<Option<i64>> {
+        let context = self.context;
+        let physical_schema = &context.physical_schema;
+        // The held versions without their rowid column, in the table's types.
+        let new_versions = self
+            .held
+            .iter()
+            .map(|batch| {
+                let columns = batch.columns()[..batch.num_columns() - 1].to_vec();
+                RecordBatch::try_new(Arc::clone(physical_schema), columns)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let inline = self.write.is_none()
+            && self.rows > 0
+            && self.rows <= context.inline_limit as u64
+            && context.table_writer.should_inline(
+                &context.schema_name,
+                &context.table_name,
+                self.rows as usize,
+                physical_schema.as_ref(),
+                &new_versions,
+            )?;
+        let staged = inline || deletions.needs_staged_commit() || !superseded_inlined.is_empty();
+        if !inline {
+            // Versions held for an inlining that did not happen.
+            let held = std::mem::take(&mut self.held);
+            let write = self.session()?;
+            for held in &held {
+                write.write_batch_async(held).await?;
+            }
+        }
+        if !staged {
+            // The session removes the delete files with its own when the
+            // commit definitely registered nothing.
+            let write = self.write.take().expect("begun above");
+            let committed = write.finish_with_deletes(&deletions.positional).await?;
+            return Ok(Some(committed.snapshot_id));
+        }
+        let (data, row_ids) = if inline {
+            let row_ids: Vec<i64> = self
+                .held
+                .iter()
+                .flat_map(|batch| {
+                    batch
+                        .column(batch.num_columns() - 1)
+                        .as_any()
+                        .downcast_ref::<arrow::array::Int64Array>()
+                        .expect("rowid column is Int64")
+                        .values()
+                        .to_vec()
+                })
+                .collect();
+            (StagedTableData::Inlined(new_versions), Some(row_ids))
+        } else {
+            let write = self.write.take().expect("begun above");
+            (StagedTableData::Files(write.finish_files().await?), None)
+        };
+        let mut transaction = context.table_writer.transaction();
+        transaction
+            .stage_row_mutation(
+                &context.schema_name,
+                &context.table_name,
+                table.table_id(),
+                table.column_ids(),
+                physical_schema.as_ref(),
+                context.base_snapshot,
+                data,
+                row_ids,
+                Vec::new(),
+                deletions.positional,
+                deletions.rewritten,
+                superseded_inlined,
                 deletions.inlined,
                 deletions.dropped,
             )
@@ -1062,9 +2058,50 @@ struct MutationContext {
     /// How an insert lays the table's rows out, at the head.
     insert_layout: crate::table_writer::InsertLayout,
     base_snapshot: i64,
+    /// A new row version: the physical columns, nullable so that a NULL in a
+    /// NOT NULL column reaches the shared validator, then the `rowid`.
+    version_schema: SchemaRef,
 }
 
 impl MutationContext {
+    /// Where staged rows of `schema` carry the table's columns `indices` (of
+    /// its physical schema), found by name. A missing column, or one whose
+    /// type does not widen to the table's without loss, is refused; `exact`
+    /// refuses a schema with columns besides them too.
+    fn staged_columns(
+        &self,
+        schema: &Schema,
+        indices: &[usize],
+        exact: bool,
+    ) -> crate::Result<Vec<usize>> {
+        if exact && schema.fields().len() != indices.len() {
+            return Err(DuckLakeError::InvalidConfig(format!(
+                "staged rows have {} columns, table '{}' has {}",
+                schema.fields().len(),
+                self.table_name,
+                indices.len()
+            )));
+        }
+        indices
+            .iter()
+            .map(|index| {
+                let field = self.physical_schema.field(*index);
+                let position = schema.index_of(field.name()).map_err(|_| {
+                    DuckLakeError::InvalidConfig(format!(
+                        "staged rows have no column '{}'",
+                        field.name()
+                    ))
+                })?;
+                check_staged_type(
+                    field.name(),
+                    schema.field(position).data_type(),
+                    field.data_type(),
+                )?;
+                Ok(position)
+            })
+            .collect()
+    }
+
     /// The non-empty `batches`' columns `indices` (of the table's physical
     /// schema), found by name and conformed to the table's types
     /// ([`conform_column`]), in a schema of those columns made nullable. A
@@ -1077,42 +2114,11 @@ impl MutationContext {
         indices: &[usize],
         exact: bool,
     ) -> crate::Result<Vec<RecordBatch>> {
-        let mut found = Vec::with_capacity(batches.len());
-        for batch in batches {
-            let schema = batch.schema();
-            if exact && schema.fields().len() != indices.len() {
-                return Err(DuckLakeError::InvalidConfig(format!(
-                    "staged rows have {} columns, table '{}' has {}",
-                    schema.fields().len(),
-                    self.table_name,
-                    indices.len()
-                )));
-            }
-            let columns = indices
-                .iter()
-                .map(|index| {
-                    let field = self.physical_schema.field(*index);
-                    let position = schema.index_of(field.name()).map_err(|_| {
-                        DuckLakeError::InvalidConfig(format!(
-                            "staged rows have no column '{}'",
-                            field.name()
-                        ))
-                    })?;
-                    check_staged_type(
-                        field.name(),
-                        schema.field(position).data_type(),
-                        field.data_type(),
-                    )?;
-                    Ok(position)
-                })
-                .collect::<crate::Result<Vec<_>>>()?;
-            found.push(columns);
-        }
-        let fields: Vec<_> = indices
+        let found = batches
             .iter()
-            .map(|index| self.physical_schema.field(*index).clone())
-            .collect();
-        let schema = permissive(&Arc::new(Schema::new(fields)));
+            .map(|batch| self.staged_columns(&batch.schema(), indices, exact))
+            .collect::<crate::Result<Vec<_>>>()?;
+        let schema = self.staged_schema(indices);
         batches
             .iter()
             .zip(found)
@@ -1128,32 +2134,67 @@ impl MutationContext {
             .collect()
     }
 
-    /// The appended rows as staged data, stored as an insert stores them
-    /// ([`DuckLakeTableWriter::stage_inserted_rows`]).
-    async fn stage_new_rows(&self, rows: Vec<RecordBatch>) -> crate::Result<StagedTableData> {
-        self.table_writer
-            .stage_inserted_rows(
-                &self.schema_name,
-                &self.table_name,
-                &self.physical_schema,
-                self.base_snapshot,
-                &self.insert_layout,
-                rows,
-            )
-            .await
+    /// The staged columns `indices` (of the table's physical schema) in a
+    /// schema of their own, every field nullable.
+    fn staged_schema(&self, indices: &[usize]) -> SchemaRef {
+        let fields: Vec<_> = indices
+            .iter()
+            .map(|index| self.physical_schema.field(*index).clone())
+            .collect();
+        permissive(&Arc::new(Schema::new(fields)))
     }
 
-    /// The new versions of the matched rows `matched` (`[physical
-    /// columns..., rowid]`): each takes the values of the staged row (of
-    /// `staged`, from [`Self::conform`]) with its key, and keeps its `rowid`.
+    /// The rows of `plan` as a staged source of the table's columns `indices`
+    /// (of its physical schema), found by name in the plan's schema. A
+    /// missing column, or one whose type does not widen to the table's
+    /// without loss, is refused here, before the plan is run; `exact` refuses
+    /// a plan with columns besides them too. Each batch is conformed as it is
+    /// read ([`conform_column`]).
+    fn source(
+        &self,
+        plan: Arc<dyn ExecutionPlan>,
+        indices: &[usize],
+        exact: bool,
+    ) -> crate::Result<staged::StagedSource> {
+        let positions = self.staged_columns(&plan.schema(), indices, exact)?;
+        Ok(staged::StagedSource::new(
+            plan,
+            positions,
+            self.staged_schema(indices),
+        ))
+    }
+
+    /// The snapshot id the commit is expected to take, which rewritten
+    /// delete files date the mutation's deletions to: the catalog's next, and
+    /// at least the one after the snapshot read.
+    fn commit_snapshot(&self) -> crate::Result<i64> {
+        Ok(self
+            .table_writer
+            .next_snapshot_id()?
+            .map_or(self.base_snapshot + 1, |next| {
+                next.max(self.base_snapshot + 1)
+            }))
+    }
+
+    /// Remove, best effort, `files` (`(path, path_is_relative)`) this
+    /// mutation uploaded and no transaction took over.
+    async fn remove_unstaged(&self, files: Vec<(String, bool)>) {
+        self.table_writer
+            .remove_unstaged(&self.schema_name, &self.table_name, files)
+            .await;
+    }
+
+    /// The new versions (`[physical columns..., rowid]`) of matched rows
+    /// whose key columns (in key order) are `key_columns` and rowids
+    /// `row_ids`: each takes the values of the staged row (of `staged`, every
+    /// column of the table, conformed) with its key, and keeps its `rowid`.
     fn new_versions(
         &self,
-        matched: &RecordBatch,
+        key_columns: &[ArrayRef],
+        row_ids: ArrayRef,
         staged: &[RecordBatch],
         keys: &KeySet,
     ) -> DataFusionResult<RecordBatch> {
-        let width = matched.num_columns();
-        let data = matched.project(&(0..width - 1).collect::<Vec<_>>())?;
         // Each matched row's staged row, as (batch, row in batch).
         let mut starts = Vec::with_capacity(staged.len());
         let mut start = 0usize;
@@ -1162,14 +2203,15 @@ impl MutationContext {
             start += batch.num_rows();
         }
         let mut wanted: Vec<Vec<u64>> = vec![Vec::new(); staged.len()];
-        let mut picks = Vec::with_capacity(data.num_rows());
-        for index in keys.staged_rows(&data)? {
+        let mut picks = Vec::with_capacity(row_ids.len());
+        for index in keys.staged_rows_of(key_columns, row_ids.len())? {
             let batch = starts.partition_point(|start| *start <= index) - 1;
             picks.push((batch, wanted[batch].len()));
             wanted[batch].push((index - starts[batch]) as u64);
         }
-        let mut columns = Vec::with_capacity(width);
-        for column in 0..self.physical_schema.fields().len() {
+        let width = self.physical_schema.fields().len();
+        let mut columns = Vec::with_capacity(width + 1);
+        for column in 0..width {
             let parts = staged
                 .iter()
                 .zip(&wanted)
@@ -1186,8 +2228,11 @@ impl MutationContext {
             &[RecordBatch::try_new(permissive(&self.physical_schema), columns.clone())?],
         )
         .map_err(to_df)?;
-        columns.push(Arc::clone(matched.column(width - 1)));
-        Ok(RecordBatch::try_new(matched.schema(), columns)?)
+        columns.push(row_ids);
+        Ok(RecordBatch::try_new(
+            Arc::clone(&self.version_schema),
+            columns,
+        )?)
     }
 }
 
@@ -1215,17 +2260,17 @@ fn coerce_to_schema(batch: &RecordBatch, schema: &SchemaRef) -> crate::Result<Re
     Ok(RecordBatch::try_new(permissive(schema), columns)?)
 }
 
-/// One data file's matched rows.
+/// One data file's rows named by position. Its live delete file's entries
+/// are read again when its deletions are recorded
+/// ([`KeyedMutation::commit_located`]), so a deletion over many files does
+/// not hold every file's delete map.
 struct FileMatch {
     file: DuckLakeTableFile,
-    /// The positions its live delete file deletes, with their snapshots.
-    existing: HashMap<i64, Option<i64>>,
     /// Matched positions not deleted already, sorted.
     positions: Vec<i64>,
 }
 
-/// The live rows a keyed mutation matched.
-#[derive(Default)]
+/// The live rows a deletion by position or rowid names.
 struct MatchedRows {
     files: Vec<FileMatch>,
     inlined_rows: Vec<InlinedRowRef>,
@@ -1383,11 +2428,31 @@ impl KeySet {
     }
 
     /// For each row of `batch` (carrying a staged key), the staged row with it.
+    #[cfg(test)]
     fn staged_rows(&self, batch: &RecordBatch) -> DataFusionResult<Vec<usize>> {
+        let columns = self
+            .names
+            .iter()
+            .map(|name| {
+                batch.column_by_name(name).cloned().ok_or_else(|| {
+                    DataFusionError::Internal(format!("table rows have no key column '{name}'"))
+                })
+            })
+            .collect::<DataFusionResult<Vec<_>>>()?;
+        self.staged_rows_of(&columns, batch.num_rows())
+    }
+
+    /// For each of `rows` rows of the table whose key columns (in key order)
+    /// are `columns`, each carrying a staged key, the staged row with it.
+    fn staged_rows_of(&self, columns: &[ArrayRef], rows: usize) -> DataFusionResult<Vec<usize>> {
         let keys = &self.keys.0;
-        let columns = table_key_columns(batch, &self.names, &keys.types).map_err(to_df)?;
+        let columns = columns
+            .iter()
+            .zip(&keys.types)
+            .map(|(column, data_type)| table_key_column(column, data_type))
+            .collect::<DataFusionResult<Vec<_>>>()?;
         let encoded = keys.converter.convert_columns(&columns)?;
-        (0..batch.num_rows())
+        (0..rows)
             .map(|row| {
                 keys.rows
                     .get(encoded.row(row).as_ref())
@@ -2178,29 +3243,6 @@ pub(crate) fn from_df(error: DataFusionError) -> DuckLakeError {
 
 fn to_df(error: DuckLakeError) -> DataFusionError {
     DataFusionError::External(Box::new(error))
-}
-
-/// `batch` without the rows whose physical position (column `pos_index`) is
-/// one of `positions`.
-fn without_positions(
-    batch: &RecordBatch,
-    pos_index: usize,
-    positions: &std::collections::HashSet<i64>,
-) -> DataFusionResult<RecordBatch> {
-    let column = batch
-        .column(pos_index)
-        .as_any()
-        .downcast_ref::<arrow::array::Int64Array>()
-        .ok_or_else(|| {
-            datafusion::error::DataFusionError::Internal(
-                "physical-position column is not Int64".to_string(),
-            )
-        })?;
-    let keep: arrow::array::BooleanArray = column
-        .iter()
-        .map(|position| Some(position.is_none_or(|position| !positions.contains(&position))))
-        .collect();
-    Ok(arrow::compute::filter_record_batch(batch, &keep)?)
 }
 
 #[cfg(test)]

@@ -105,14 +105,14 @@ pub const DELETE_POS_COL: &str = "pos";
 /// identifies it.
 pub(crate) const DELETE_SNAPSHOT_COL: &str = "_ducklake_internal_snapshot_id";
 
-/// Parquet field-id DuckLake's own `ducklake` extension assigns to a positional
-/// delete file's `file_path` column (its `FILENAME` virtual column). We stamp it
-/// on the delete files we WRITE so DuckDB can read our deletes back. This is the
-/// DuckDB id (`i32::MAX - 1`), NOT Iceberg's positional-delete id `2147483546`.
+/// Parquet field-id this crate stamps on the `file_path` column of the
+/// positional delete files it WRITES: `i32::MAX - 1`. This is NOT the id
+/// official DuckLake writes there, which is Iceberg's positional-delete id
+/// `2147483546`.
 pub const DELETE_FILE_PATH_FIELD_ID: i32 = 2_147_483_646;
-/// Parquet field-id DuckLake assigns to a positional delete file's `pos` column
-/// (its `FILE_ROW_NUMBER`/ordinal virtual column) — the DuckDB id (`i32::MAX -
-/// 2`), NOT Iceberg's `2147483545`. See [`DELETE_FILE_PATH_FIELD_ID`].
+/// Parquet field-id this crate stamps on a positional delete file's `pos`
+/// column: `i32::MAX - 2`, NOT the id official DuckLake writes there, which
+/// is Iceberg's `2147483545`. See [`DELETE_FILE_PATH_FIELD_ID`].
 pub const DELETE_POS_FIELD_ID: i32 = 2_147_483_645;
 
 /// How many times a scan reads its inlined rows and its files before it gives
@@ -3177,78 +3177,21 @@ impl DuckLakeTable {
         data_file: &DuckLakeFileData,
         predicate: Arc<dyn datafusion::physical_expr::PhysicalExpr>,
     ) -> DataFusionResult<HashSet<i64>> {
-        // Positional scan of the data file: read the data columns `predicate`
-        // needs and the reader-produced physical row position, WITHOUT applying
-        // any delete files. Then evaluate `predicate` per batch and collect the
-        // physical positions of matching rows — exactly the `pos` values a
-        // positional delete file records.
-        //
-        // `predicate` is expressed against the table's logical column order
-        // (column index i = the i-th logical/data field); `Column::evaluate` is
-        // index-based, so it resolves against the read batch regardless of any
-        // physical rename. `ROW_POS_COLUMN_NAME` is appended last and is never
-        // referenced by the predicate.
-        //
-        // The projection is only the data columns the predicate references —
-        // see `positional_read_columns` — then the position column. On a file
-        // that embeds a rowid column that column sits last in `read_schema`,
-        // past every data column, so it is never projected.
-        let file_cfg = self.build_file_read_config(state, data_file).await?;
-
-        let (table_schema, pos_table_idx, _pos_name) = positional_table_schema_reserving(
-            file_cfg.read_schema.clone(),
-            self.physical_schema
-                .fields()
-                .iter()
-                .map(|field| field.name().as_str()),
-        );
-        let (columns, evaluated) = self.positional_read_columns(&predicate, &file_cfg)?;
-        let mut proj = columns.clone();
-        proj.push(pos_table_idx);
-        let pos_idx = proj.len() - 1;
-
-        // Hand the predicate to the reader when it is safe to prune on, so a
-        // DELETE/UPDATE reads only the row groups that can contain matches
-        // instead of every row of the file. Positions stay true under pruning
-        // because the reader derives them from row-group offsets, and a row the
-        // reader drops could not have matched anyway.
-        //
-        // The reader takes the ORIGINAL predicate, not `evaluated`: a pushed
-        // predicate is bound against `table_schema` — every data column in
-        // catalog order, whatever the projection — so its indices are the
-        // catalog's. `evaluated` is bound against the narrower batch this plan
-        // emits.
-        let mut source = self.create_parquet_source(state, table_schema)?;
-        if self.predicate_is_prunable(&predicate, &file_cfg) {
-            source = source.with_predicate(Arc::clone(&predicate));
-        }
-
-        let plan: Arc<dyn ExecutionPlan> = DataSourceExec::from_data_source(
-            self.scan_config_builder(Arc::new(source))
-                .with_file_group(FileGroup::new(vec![self.partitioned_file(data_file)?]))
-                .with_projection_indices(Some(proj))?
-                .build(),
-        );
-        let plan = self.split_across_partitions(plan, state, &file_cfg)?;
-
-        let plan = self.present_file_read_config(plan, &file_cfg, &columns);
-
-        let batches = datafusion::physical_plan::collect(plan, state.task_ctx()).await?;
-
-        // The predicate is evaluated on its data columns alone, never on the
-        // position column. Batch width is semantic here: the predicate was
-        // planned against the N catalog columns, a `LambdaVariable`'s index is
-        // its slot after those N, and a higher-order function takes any index
-        // below the batch width for a captured outer column. A full-width scan
-        // evaluates on exactly N columns; a narrowed one on M <= N, so every
-        // lambda index (>= N >= M) falls past the batch either way. With the
-        // position column appended, the full-width batch would be N + 1 wide and
-        // the first lambda parameter — or a `Column` at index N — would bind to
-        // the positions. `project` preserves the row count, which the
-        // column-free (literal) case relies on.
-        let data_columns: Vec<usize> = (0..pos_idx).collect();
+        let PositionalMatch {
+            mut batches,
+            evaluated,
+            data_columns,
+            pos_idx,
+            ..
+        } = self
+            .positional_match(state, data_file, &predicate, false)
+            .await?;
+        // Batch by batch: only the matching positions are kept, never the
+        // file's key columns, so a file is matched in the memory of its
+        // batches in flight and its matching positions, whatever its size.
         let mut positions = HashSet::new();
-        for batch in &batches {
+        while let Some(batch) = futures::StreamExt::next(&mut batches).await {
+            let batch = batch?;
             let evaluated_batch = batch.project(&data_columns)?;
             let mask = evaluated
                 .evaluate(&evaluated_batch)?
@@ -3276,6 +3219,198 @@ impl DuckLakeTable {
             }
         }
         Ok(positions)
+    }
+
+    /// The positional scan [`Self::resolve_positions`] matches `predicate`
+    /// over: `data_file`'s rows, delete files not applied, as the data columns
+    /// the predicate needs, the embedded rowid when `with_row_ids` and the
+    /// file embeds one, and the physical position.
+    async fn positional_match(
+        &self,
+        state: &dyn Session,
+        data_file: &DuckLakeFileData,
+        predicate: &Arc<dyn datafusion::physical_expr::PhysicalExpr>,
+        with_row_ids: bool,
+    ) -> DataFusionResult<PositionalMatch> {
+        // Positional scan of the data file: read the data columns `predicate`
+        // needs and the reader-produced physical row position, WITHOUT applying
+        // any delete files. The caller evaluates `predicate` per batch and
+        // keeps the physical positions of matching rows — exactly the `pos`
+        // values a positional delete file records.
+        //
+        // `predicate` is expressed against the table's logical column order
+        // (column index i = the i-th logical/data field); `Column::evaluate` is
+        // index-based, so it resolves against the read batch regardless of any
+        // physical rename. `ROW_POS_COLUMN_NAME` is appended last and is never
+        // referenced by the predicate.
+        //
+        // The projection is only the data columns the predicate references —
+        // see `positional_read_columns` — then the position column. On a file
+        // that embeds a rowid column that column sits last in `read_schema`,
+        // past every data column, so it is never projected.
+        let file_cfg = self.build_file_read_config(state, data_file).await?;
+
+        let (table_schema, pos_table_idx, _pos_name) = positional_table_schema_reserving(
+            file_cfg.read_schema.clone(),
+            self.physical_schema
+                .fields()
+                .iter()
+                .map(|field| field.name().as_str()),
+        );
+        let (columns, evaluated) = self.positional_read_columns(predicate, &file_cfg)?;
+        let mut proj = columns.clone();
+        // The embedded rowid sits last in `read_schema`; it is read between
+        // the data columns and the position, where the presenting node passes
+        // it through with the position.
+        let row_id_idx =
+            (with_row_ids && file_cfg.embedded_rowid_parquet_name.is_some()).then(|| {
+                proj.push(file_cfg.read_schema.fields().len() - 1);
+                proj.len() - 1
+            });
+        proj.push(pos_table_idx);
+        let pos_idx = proj.len() - 1;
+
+        // Hand the predicate to the reader when it is safe to prune on, so a
+        // DELETE/UPDATE reads only the row groups that can contain matches
+        // instead of every row of the file. Positions stay true under pruning
+        // because the reader derives them from row-group offsets, and a row the
+        // reader drops could not have matched anyway.
+        //
+        // The reader takes the ORIGINAL predicate, not `evaluated`: a pushed
+        // predicate is bound against `table_schema` — every data column in
+        // catalog order, whatever the projection — so its indices are the
+        // catalog's. `evaluated` is bound against the narrower batch this plan
+        // emits.
+        let mut source = self.create_parquet_source(state, table_schema)?;
+        if self.predicate_is_prunable(predicate, &file_cfg) {
+            source = source.with_predicate(Arc::clone(predicate));
+        }
+
+        let plan: Arc<dyn ExecutionPlan> = DataSourceExec::from_data_source(
+            self.scan_config_builder(Arc::new(source))
+                .with_file_group(FileGroup::new(vec![self.partitioned_file(data_file)?]))
+                .with_projection_indices(Some(proj))?
+                .build(),
+        );
+        let plan = self.split_across_partitions(plan, state, &file_cfg)?;
+
+        let plan = self.present_file_read_config(plan, &file_cfg, &columns);
+
+        let batches = datafusion::physical_plan::execute_stream(plan, state.task_ctx())?;
+
+        // The predicate is evaluated on its data columns alone, never on the
+        // position column. Batch width is semantic here: the predicate was
+        // planned against the N catalog columns, a `LambdaVariable`'s index is
+        // its slot after those N, and a higher-order function takes any index
+        // below the batch width for a captured outer column. A full-width scan
+        // evaluates on exactly N columns; a narrowed one on M <= N, so every
+        // lambda index (>= N >= M) falls past the batch either way. With the
+        // position column appended, the full-width batch would be N + 1 wide and
+        // the first lambda parameter — or a `Column` at index N — would bind to
+        // the positions. `project` preserves the row count, which the
+        // column-free (literal) case relies on.
+        let data_columns: Vec<usize> = (0..columns.len()).collect();
+        Ok(PositionalMatch {
+            batches,
+            evaluated,
+            columns,
+            data_columns,
+            row_id_idx,
+            pos_idx,
+        })
+    }
+
+    /// The rows of `table_file` matching `predicate`, read as
+    /// [`Self::resolve_positions`] reads them (delete files not applied, only
+    /// the columns the predicate needs), each batch's matches with their
+    /// physical positions and rowids: the embedded rowid where the file
+    /// embeds one, else `row_id_start + position`.
+    ///
+    /// Errors, as [`Self::build_update_scan`] does, for a file with neither.
+    #[cfg(feature = "write")]
+    pub(crate) async fn match_rows_with_row_ids(
+        &self,
+        state: &dyn Session,
+        table_file: &DuckLakeTableFile,
+        predicate: &Arc<dyn datafusion::physical_expr::PhysicalExpr>,
+    ) -> DataFusionResult<futures::stream::BoxStream<'static, DataFusionResult<MatchedFileRows>>>
+    {
+        let PositionalMatch {
+            batches,
+            evaluated,
+            columns,
+            data_columns,
+            row_id_idx,
+            pos_idx,
+        } = self
+            .positional_match(state, &table_file.file, predicate, true)
+            .await?;
+        let row_id_start = table_file.row_id_start;
+        if row_id_idx.is_none() && row_id_start.is_none() {
+            return Err(DataFusionError::Execution(format!(
+                "File \"{}\" has no embedded `_ducklake_internal_row_id` column and no \
+                 `row_id_start` in the catalog — cannot preserve row lineage through UPDATE",
+                table_file.file.path
+            )));
+        }
+        let columns: Arc<[usize]> = columns.into();
+        let int64 = |column: &ArrayRef, what: &str| {
+            column
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .cloned()
+                .ok_or_else(|| DataFusionError::Internal(format!("{what} column is not Int64")))
+        };
+        let matched = futures::StreamExt::filter_map(batches, move |batch| {
+            let matched = (|| {
+                let batch = batch?;
+                let data = batch.project(&data_columns)?;
+                let mask = evaluated.evaluate(&data)?.into_array(batch.num_rows())?;
+                let mask = mask
+                    .as_any()
+                    .downcast_ref::<BooleanArray>()
+                    .ok_or_else(|| {
+                        DataFusionError::Execution(
+                            "keyed match: predicate did not evaluate to a boolean".to_string(),
+                        )
+                    })?;
+                // A NULL predicate result is a non-match (SQL semantics).
+                let mask = match mask.null_count() {
+                    0 => mask.clone(),
+                    _ => arrow::compute::prep_null_mask_filter(mask),
+                };
+                if mask.true_count() == 0 {
+                    return Ok(None);
+                }
+                let matched = arrow::compute::filter_record_batch(&batch, &mask)?;
+                let positions = int64(matched.column(pos_idx), "physical-position")?;
+                let row_ids = match (row_id_idx, row_id_start) {
+                    (Some(index), _) => int64(matched.column(index), "embedded rowid")?,
+                    (None, Some(start)) => positions
+                        .values()
+                        .iter()
+                        .map(|position| {
+                            start.checked_add(*position).ok_or_else(|| {
+                                DataFusionError::Execution(format!(
+                                    "row id of position {position} overflows from the file's \
+                                     row_id_start {start}"
+                                ))
+                            })
+                        })
+                        .collect::<DataFusionResult<Vec<i64>>>()?
+                        .into(),
+                    (None, None) => unreachable!("checked before the scan"),
+                };
+                Ok(Some(MatchedFileRows {
+                    columns: Arc::clone(&columns),
+                    data: matched.project(&data_columns)?,
+                    positions,
+                    row_ids,
+                }))
+            })();
+            futures::future::ready(matched.transpose())
+        });
+        Ok(Box::pin(matched))
     }
 
     /// Read a delete file and return EVERY physical row position it marks
@@ -6564,6 +6699,39 @@ pub(crate) fn rewrite_scanned_batch(
         positions: matched_pos.values().to_vec(),
         origin_snapshots,
     }))
+}
+
+/// A positional scan of one data file for a predicate
+/// ([`DuckLakeTable::positional_match`]).
+#[cfg_attr(not(feature = "write"), allow(dead_code))]
+struct PositionalMatch {
+    /// The scan's batches: the data columns, the embedded rowid when read,
+    /// then the physical position.
+    batches: datafusion::physical_plan::SendableRecordBatchStream,
+    /// The predicate bound to the data columns of a batch.
+    evaluated: Arc<dyn PhysicalExpr>,
+    /// The catalog index of each data column.
+    columns: Vec<usize>,
+    /// The data columns of a batch, the leading ones.
+    data_columns: Vec<usize>,
+    /// The embedded rowid's column in a batch, when read.
+    row_id_idx: Option<usize>,
+    /// The physical position's column in a batch.
+    pos_idx: usize,
+}
+
+/// The rows of one batch of a data file that match a predicate
+/// ([`DuckLakeTable::match_rows_with_row_ids`]).
+#[cfg(feature = "write")]
+pub(crate) struct MatchedFileRows {
+    /// The catalog index of each column of `data`.
+    pub(crate) columns: Arc<[usize]>,
+    /// The matched rows' columns the predicate reads, under catalog names.
+    pub(crate) data: RecordBatch,
+    /// The matched rows' physical positions in the file.
+    pub(crate) positions: Int64Array,
+    /// The matched rows' rowids.
+    pub(crate) row_ids: Int64Array,
 }
 
 /// Per-source-file read plan + metadata for an `UPDATE`, produced by

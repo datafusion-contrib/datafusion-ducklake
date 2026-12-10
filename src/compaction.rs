@@ -47,9 +47,9 @@ use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_expr::{EquivalenceProperties, LexOrdering};
-use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::execution_plan::reset_plan_states;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+use datafusion::physical_plan::streaming::{PartitionStream, StreamingTableExec};
 use datafusion::physical_plan::union::UnionExec;
 use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties, PlanProperties,
@@ -86,17 +86,32 @@ pub struct MergeOptions {
     /// Skip files smaller than this many bytes. `0` makes every below-target file
     /// a candidate.
     pub min_file_size: u64,
-    /// How many source partitions a merge of rowid-adjacent files reads ahead
-    /// of the one it is writing. That merge emits its partitions one after
-    /// another to keep source order; reading the next ones meanwhile overlaps
-    /// their object-store requests with the writer's encoding. Each partition
-    /// read ahead holds at most two decoded batches, charged to the memory
-    /// pool; once the pool refuses one the merge reads sequentially. `0`
-    /// reads strictly one partition at a time.
+    /// How many source partitions a merge reads ahead of the one it is
+    /// writing, whether its files are rowid-adjacent or not. A merge emits
+    /// its partitions one after another, in source order; reading the next
+    /// ones meanwhile overlaps their object-store requests with the writer's
+    /// encoding. Each partition read ahead holds at most two decoded batches,
+    /// charged to the memory pool; once the pool refuses one the merge reads
+    /// sequentially. `0` reads strictly one partition at a time. So a merge
+    /// has at most this many partitions and one open at once, however many
+    /// files it merges.
+    ///
+    /// Each source's first read waits for the window, so on a store whose
+    /// requests are slow a larger window saves time: merging 1,000 small
+    /// files with 30 ms added to each read took about 17% longer than
+    /// opening every source at once with the default 2, about 5-7% longer
+    /// with 8, at the same memory, and about 50% longer with `0`; on local
+    /// storage the window cost nothing measurable. The extra time is about
+    /// one read's latency for every `read_ahead_partitions + 1` sources. Each
+    /// partition read ahead holds more of wider rows.
+    ///
+    /// A delete rewrite takes no options: it reads its file's ranges the same
+    /// way, always 2 ahead.
     pub read_ahead_partitions: usize,
 }
 
-/// Default [`MergeOptions::read_ahead_partitions`].
+/// Default [`MergeOptions::read_ahead_partitions`], and what a delete
+/// rewrite, which has no options, always reads ahead.
 const DEFAULT_READ_AHEAD_PARTITIONS: usize = 2;
 
 impl Default for MergeOptions {
@@ -567,7 +582,8 @@ pub(crate) fn sorted_rewrite_batches(
         .ok_or_else(|| DuckLakeError::Internal("cannot sort empty compaction input".to_string()))?
         .schema();
     let input = MemorySourceConfig::try_new_exec(&[batches], schema, None)?;
-    sorted_rewrite_output(context, input, ordering)
+    // One in-memory partition: nothing to read ahead.
+    sorted_rewrite_output(context, input, ordering, 0)
 }
 
 /// Stream compaction output through DataFusion's spilling sort.
@@ -576,24 +592,36 @@ pub(crate) fn sorted_rewrite_batches(
 /// column for a partial merge. `ordering` (from [`compaction_ordering`])
 /// resolves against the leading data columns; `None` leaves the input unsorted.
 ///
-/// `input` has one partition per source file (or byte range), and
-/// `CoalescePartitionsExec` merges them in arrival order, so unsorted output
-/// order is not deterministic. Official DuckLake does not preserve it either,
-/// except for rowid-adjacent merges, which go through [`source_ordered_output`].
-/// That is safe: each row carries its rowid (and origin snapshot) as columns,
+/// `input` has one partition per source file (or byte range). They are read
+/// one after another, `read_ahead` past the one being emitted
+/// ([`source_ordered_output`]), so the readers open at once, and the batches
+/// they hold, are bounded by `read_ahead` rather than by the number of
+/// sources: a merge of hundreds of files does not decode them all at once.
+/// The rows reach the sort, or the output, in source order. Official DuckLake
+/// does not preserve an order for these merges (`DONT_PRESERVE_ORDER`), only
+/// for rowid-adjacent ones, which write in source order too; either order is
+/// safe, since each row carries its rowid (and origin snapshot) as columns,
 /// and delete positions are resolved by rescanning the rewritten file.
-///
-/// Fan-out is bounded by `MergeOptions::max_merged_files` and the bin's byte
-/// budget. The coalesce channel is sized to the partition count, so a fast
-/// producer blocks instead of buffering.
 pub(crate) fn sorted_rewrite_output(
     context: Arc<TaskContext>,
     input: Arc<dyn ExecutionPlan>,
     ordering: Option<&LexOrdering>,
+    read_ahead: usize,
 ) -> Result<SendableRecordBatchStream> {
     let schema = input.schema();
     let input: Arc<dyn ExecutionPlan> = if input.output_partitioning().partition_count() > 1 {
-        Arc::new(CoalescePartitionsExec::new(input))
+        Arc::new(StreamingTableExec::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(InSourceOrder {
+                schema: Arc::clone(&schema),
+                input,
+                read_ahead,
+            })],
+            None,
+            Vec::<LexOrdering>::new(),
+            false,
+            None,
+        )?)
     } else {
         input
     };
@@ -603,6 +631,33 @@ pub(crate) fn sorted_rewrite_output(
     let sorted: Arc<dyn ExecutionPlan> = Arc::new(SortExec::new(ordering.clone(), input));
     let output = Arc::new(ColumnRenameExec::new(sorted, schema, HashMap::new()));
     Ok(output.execute(0, context)?)
+}
+
+/// The partitions of a plan read in order, `read_ahead` past the one being
+/// emitted, as one partition ([`source_ordered_output`]).
+#[derive(Debug)]
+struct InSourceOrder {
+    schema: SchemaRef,
+    input: Arc<dyn ExecutionPlan>,
+    read_ahead: usize,
+}
+
+impl PartitionStream for InSourceOrder {
+    fn schema(&self) -> &SchemaRef {
+        &self.schema
+    }
+
+    fn execute(&self, ctx: Arc<TaskContext>) -> SendableRecordBatchStream {
+        match source_ordered_output(ctx, Arc::clone(&self.input), self.read_ahead) {
+            Ok(stream) => stream,
+            Err(e) => Box::pin(RecordBatchStreamAdapter::new(
+                Arc::clone(&self.schema),
+                futures::stream::once(async move {
+                    Err(datafusion::error::DataFusionError::External(Box::new(e)))
+                }),
+            )),
+        }
+    }
 }
 
 /// The `row_id_start` a merge of `bin` keeps, when its sources are
@@ -1335,7 +1390,12 @@ impl DuckLakeTable {
                     Some(_) => {
                         source_ordered_output(state.task_ctx(), input, opts.read_ahead_partitions)
                     },
-                    None => sorted_rewrite_output(state.task_ctx(), input, None),
+                    None => sorted_rewrite_output(
+                        state.task_ctx(),
+                        input,
+                        None,
+                        opts.read_ahead_partitions,
+                    ),
                 }
             };
             // A bin whose sources hold no rows at all writes no file; its
@@ -1346,7 +1406,12 @@ impl DuckLakeTable {
                     let sorted = UnionExec::try_new(leaves.clone())
                         .map_err(DuckLakeError::from)
                         .and_then(|input| {
-                            sorted_rewrite_output(state.task_ctx(), input, Some(ordering))
+                            sorted_rewrite_output(
+                                state.task_ctx(),
+                                input,
+                                Some(ordering),
+                                opts.read_ahead_partitions,
+                            )
                         });
                     first_nonempty_sorted(sorted, unsorted).await?
                 },
@@ -1725,6 +1790,7 @@ impl DuckLakeTable {
                     state.task_ctx(),
                     reset_plan_states(Arc::clone(&source))?,
                     None,
+                    DEFAULT_READ_AHEAD_PARTITIONS,
                 )
             };
             let sorted = match ordering.as_ref() {
@@ -1734,6 +1800,7 @@ impl DuckLakeTable {
                         state.task_ctx(),
                         Arc::clone(&source),
                         Some(ordering),
+                        DEFAULT_READ_AHEAD_PARTITIONS,
                     );
                     first_nonempty_sorted(sorted, unsorted).await?
                 },
@@ -2170,6 +2237,119 @@ mod tests {
                         .to_vec()
                 })
                 .collect()
+        }
+
+        /// One partition of a source that counts the partitions open at once.
+        #[derive(Debug)]
+        struct Counted {
+            schema: SchemaRef,
+            batches: Vec<RecordBatch>,
+            open: Arc<AtomicUsize>,
+            peak: Arc<AtomicUsize>,
+        }
+
+        struct Close(Arc<AtomicUsize>);
+
+        impl Drop for Close {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+
+        impl PartitionStream for Counted {
+            fn schema(&self) -> &SchemaRef {
+                &self.schema
+            }
+
+            fn execute(&self, _: Arc<TaskContext>) -> SendableRecordBatchStream {
+                let now = self.open.fetch_add(1, Ordering::SeqCst) + 1;
+                self.peak.fetch_max(now, Ordering::SeqCst);
+                let close = Close(Arc::clone(&self.open));
+                let batches = self.batches.clone();
+                // Each batch takes a moment, so a source left open by a
+                // reader that starts every partition stays open beside the
+                // others.
+                let stream = futures::stream::iter(batches).then(move |batch| {
+                    let _open = &close;
+                    async move {
+                        tokio::time::sleep(Duration::from_millis(2)).await;
+                        Ok(batch)
+                    }
+                });
+                Box::pin(RecordBatchStreamAdapter::new(
+                    Arc::clone(&self.schema),
+                    stream,
+                ))
+            }
+        }
+
+        /// `input()`'s partitions, counting how many are open at once.
+        fn counted_input() -> (Arc<dyn ExecutionPlan>, Arc<AtomicUsize>) {
+            let plan = input();
+            let schema = plan.schema();
+            let open = Arc::new(AtomicUsize::new(0));
+            let peak = Arc::new(AtomicUsize::new(0));
+            let partitions: Vec<Arc<dyn PartitionStream>> = (0..PARTITIONS)
+                .map(|p| {
+                    let stream = plan.execute(p, Arc::new(TaskContext::default())).unwrap();
+                    let batches: Vec<RecordBatch> =
+                        futures::executor::block_on(stream.try_collect::<Vec<_>>()).unwrap();
+                    Arc::new(Counted {
+                        schema: Arc::clone(&schema),
+                        batches,
+                        open: Arc::clone(&open),
+                        peak: Arc::clone(&peak),
+                    }) as Arc<dyn PartitionStream>
+                })
+                .collect();
+            let exec = StreamingTableExec::try_new(
+                schema,
+                partitions,
+                None,
+                Vec::<LexOrdering>::new(),
+                false,
+                None,
+            )
+            .unwrap();
+            (Arc::new(exec), peak)
+        }
+
+        /// A merge that is not rowid-adjacent (and a delete rewrite) reads its
+        /// sources through the same window as an adjacent one: at most
+        /// `read_ahead + 1` open at once, sorted or not, rather than every
+        /// source at once; and every row still arrives, in source order when
+        /// the rewrite does not sort.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_rewrite_opens_at_most_its_read_ahead_and_one() {
+            let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(usize::MAX));
+            let every: Vec<i64> = (0..(PARTITIONS * BATCHES * ROWS) as i64).collect();
+            let ordering =
+                LexOrdering::new(vec![datafusion::physical_expr::PhysicalSortExpr::new(
+                    Arc::new(datafusion::physical_expr::expressions::Column::new("n", 0)),
+                    Default::default(),
+                )])
+                .unwrap();
+            for k in [0, 1, 2] {
+                for sorted in [false, true] {
+                    let (plan, peak) = counted_input();
+                    let output = sorted_rewrite_output(
+                        context(Arc::clone(&pool)),
+                        plan,
+                        sorted.then_some(&ordering),
+                        k,
+                    )
+                    .unwrap();
+                    // `every` is the rows in source order, and sorted: unsorted,
+                    // the rows arrive in the order of their sources.
+                    let got = values(output).await;
+                    assert_eq!(got, every, "read ahead {k}, sorted {sorted}: every row");
+                    let peak = peak.load(Ordering::SeqCst);
+                    assert!(
+                        peak <= k + 1,
+                        "read ahead {k}, sorted {sorted}: {peak} sources open at once"
+                    );
+                }
+            }
         }
 
         #[tokio::test(flavor = "multi_thread")]

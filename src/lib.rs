@@ -222,7 +222,7 @@ pub use inlined_flush::FlushedInlinedTable;
 #[cfg(feature = "write")]
 pub use insert_exec::DuckLakeInsertExec;
 #[cfg(feature = "write")]
-pub use keyed_mutation::{KeyedMutation, KeyedMutationResult};
+pub use keyed_mutation::{KeyedMutation, KeyedMutationOptions, KeyedMutationResult};
 #[cfg(feature = "write")]
 pub use metadata_writer::{
     ColumnDef, ColumnStat, CommitIds, CompactionOutputFile, CompactionSourceFile, DataFileInfo,
