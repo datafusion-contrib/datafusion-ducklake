@@ -2175,19 +2175,10 @@ async fn refuse_nested_schemas(tx: &mut sqlx::Transaction<'_, sqlx::MySql>) -> R
     }
 }
 
-/// Insert the next `ducklake_snapshot` row, carrying `schema_version` forward
-/// (the pure-data-write default), and return `(snapshot_id, schema_version)`.
-///
-/// `snapshot_id` is allocated from the `next_snapshot_id` counter. [`reserve_ids`]
-/// takes an exclusive InnoDB lock on that counter row held until this transaction
-/// commits, so this is the "write-lock-first" serialization point of a commit —
-/// every commit transaction contends on the single counter row, so per-catalog
-/// id order equals commit order and the scalar `> base_snapshot` conflict test is
-/// exact. The counter is used (rather than `SELECT MAX(snapshot_id)+1`) because
-/// MySQL rejects `INSERT … SELECT` from the table being inserted into (error
-/// 1093) and has no `RETURNING`; a counter both serializes writers and hands the
-/// id back directly. A DDL commit follows this with [`bump_schema_version`].
-async fn insert_snapshot(tx: &mut sqlx::Transaction<'_, sqlx::MySql>) -> Result<(i64, i64)> {
+/// Advance `next_snapshot_id` past every committed snapshot, acquiring the
+/// exclusive InnoDB row lock that serializes commits before any plain SELECT
+/// establishes this transaction's read view.
+async fn bump_snapshot_counter(tx: &mut sqlx::Transaction<'_, sqlx::MySql>) -> Result<()> {
     // Past every snapshot, as official DuckDB, which takes `MAX(snapshot_id) +
     // 1`, may have committed some after this counter.
     sqlx::query(
@@ -2198,6 +2189,29 @@ async fn insert_snapshot(tx: &mut sqlx::Transaction<'_, sqlx::MySql>) -> Result<
     )
     .execute(&mut **tx)
     .await?;
+    Ok(())
+}
+
+/// Insert the next `ducklake_snapshot` row, carrying `schema_version` forward
+/// (the pure-data-write default), and return `(snapshot_id, schema_version)`.
+///
+/// `snapshot_id` is allocated from the `next_snapshot_id` counter. [`bump_snapshot_counter`]
+/// takes an exclusive InnoDB lock on that counter row held until this transaction
+/// commits, so this is the "write-lock-first" serialization point of a commit —
+/// every commit transaction contends on the single counter row, so per-catalog
+/// id order equals commit order and the scalar `> base_snapshot` conflict test is
+/// exact. The counter is used (rather than `SELECT MAX(snapshot_id)+1`) because
+/// MySQL rejects `INSERT … SELECT` from the table being inserted into (error
+/// 1093) and has no `RETURNING`; a counter both serializes writers and hands the
+/// id back directly. A DDL commit follows this with [`bump_schema_version`].
+async fn insert_snapshot(tx: &mut sqlx::Transaction<'_, sqlx::MySql>) -> Result<(i64, i64)> {
+    bump_snapshot_counter(tx).await?;
+    insert_snapshot_after_counter(tx).await
+}
+
+async fn insert_snapshot_after_counter(
+    tx: &mut sqlx::Transaction<'_, sqlx::MySql>,
+) -> Result<(i64, i64)> {
     let snapshot_id: i64 = sqlx::query_scalar(
         "SELECT CAST(`value` AS SIGNED) FROM ducklake_metadata
          WHERE `key` = 'next_snapshot_id' AND scope IS NULL",
@@ -3245,7 +3259,34 @@ async fn finalize_snapshot(
     base_snapshot: i64,
     reserved_at_setup: bool,
 ) -> Result<i64> {
-    let (snapshot_id, _) = insert_snapshot(tx).await?;
+    bump_snapshot_counter(tx).await?;
+    finalize_snapshot_after_counter(
+        tx,
+        table_id,
+        schema_name,
+        table_name,
+        columns,
+        column_ids,
+        mode,
+        base_snapshot,
+        reserved_at_setup,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn finalize_snapshot_after_counter(
+    tx: &mut sqlx::Transaction<'_, sqlx::MySql>,
+    table_id: i64,
+    schema_name: &str,
+    table_name: &str,
+    columns: &[ColumnDef],
+    column_ids: &[i64],
+    mode: WriteMode,
+    base_snapshot: i64,
+    reserved_at_setup: bool,
+) -> Result<i64> {
+    let (snapshot_id, _) = insert_snapshot_after_counter(tx).await?;
     insert_new_table_rows(
         tx,
         snapshot_id,
@@ -6500,8 +6541,13 @@ impl MetadataWriter for MySqlMetadataWriter {
 
         self.block_on(async {
             let mut tx = self.pool.begin().await?;
+            // Take the snapshot counter lock before any plain SELECT freezes
+            // the InnoDB read view used by the fences, row ids and stats.
+            // Checking the partition fence before inserting snapshot rows or
+            // retiring a prior generation avoids that work on stale writes.
+            bump_snapshot_counter(&mut tx).await?;
             enforce_inline_partition_fence(&mut tx, table_id, base_snapshot).await?;
-            let snapshot_id = finalize_snapshot(
+            let snapshot_id = finalize_snapshot_after_counter(
                 &mut tx,
                 table_id,
                 schema_name,

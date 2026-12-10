@@ -1918,3 +1918,240 @@ async fn mysql_create_inserts_the_table_row_at_its_commit() {
     );
     assert_eq!(table_rows("twice").await, 1);
 }
+
+/// Inline commits must not freeze an InnoDB read view before waiting for the
+/// preceding commit's snapshot counter lock.
+#[rstest::rstest]
+#[case::append("append")]
+#[case::replace("replace")]
+#[case::expected_base("expected_base")]
+#[case::partition("partition")]
+#[case::delete("delete")]
+#[case::schema_version("schema_version")]
+#[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(all(feature = "skip-tests-with-docker", target_os = "macos"), ignore)]
+async fn mysql_inline_commit_reads_after_snapshot_lock(#[case] concurrent: &str) {
+    use sqlx::ConnectOptions;
+    use std::time::Duration;
+
+    let (_container, writer, pool) = start_writer().await;
+    let isolation: String = sqlx::query_scalar("SELECT @@transaction_isolation")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(isolation, "REPEATABLE-READ");
+    let (initial, _) = append_inlined(&writer, &[0]);
+    let physical = inlined_table(&pool, initial.table_id).await;
+    let connection_string = pool.connect_options().to_url_lossy().to_string();
+    let waiting_writer = MySqlMetadataWriter::new(&connection_string).await.unwrap();
+    let columns = int_column();
+    let first_mode = if concurrent == "expected_base" {
+        WriteMode::Replace
+    } else {
+        WriteMode::Append
+    };
+    let waiting_mode = if concurrent == "replace" {
+        WriteMode::Replace
+    } else {
+        WriteMode::Append
+    };
+    let first_table = if concurrent == "schema_version" {
+        "other"
+    } else {
+        "t"
+    };
+    let first = writer
+        .begin_write_transaction("main", first_table, &columns, first_mode)
+        .unwrap();
+    let waiting = waiting_writer
+        .begin_write_transaction("main", "t", &columns, waiting_mode)
+        .unwrap();
+    let expected = (concurrent == "expected_base").then_some(waiting.base_snapshot_id);
+    let concurrent = concurrent.to_string();
+    let mut gate = pool.acquire().await.unwrap();
+    sqlx::query("SELECT GET_LOCK('inline_commit_gate', 30)")
+        .execute(&mut *gate)
+        .await
+        .unwrap();
+    // The first writer holds the snapshot counter while this trigger waits.
+    // On an unpatched writer the second can read the partition fence first,
+    // freezing its view before the first writer commits.
+    sqlx::raw_sql("CREATE TRIGGER inline_commit_gate BEFORE INSERT ON ducklake_snapshot FOR EACH ROW BEGIN SET @gate = GET_LOCK('inline_commit_gate', 30); SET @gate = RELEASE_LOCK('inline_commit_gate'); END")
+        .execute(&pool).await.unwrap();
+    let insert =
+        |writer: MySqlMetadataWriter, setup: WriteSetupResult, value: i32, mode, expected| {
+            tokio::task::spawn_blocking(move || {
+                let columns = int_column();
+                let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+                let batch =
+                    RecordBatch::try_new(schema, vec![Arc::new(Int32Array::from(vec![value]))])
+                        .unwrap();
+                writer.register_inlined_data(
+                    setup.table_id,
+                    "main",
+                    "t",
+                    setup.snapshot_id,
+                    &[batch],
+                    mode,
+                    setup.base_snapshot_id,
+                    &columns,
+                    &setup.column_ids,
+                    &SnapshotCommitMetadata::default(),
+                    expected,
+                )
+            })
+        };
+    let action = concurrent.clone();
+    let first = tokio::task::spawn_blocking(move || match action.as_str() {
+        "partition" => writer
+            .set_partition_spec(
+                first.table_id,
+                &[(
+                    "id".into(),
+                    datafusion_ducklake::PartitionTransform::Identity,
+                )],
+            )
+            .map(|_| ()),
+        "delete" => writer
+            .commit_inlined_deletes(
+                first.table_id,
+                "main",
+                "t",
+                first.base_snapshot_id,
+                &[InlinedRowRef {
+                    table_name: physical,
+                    row_id: 0,
+                }],
+            )
+            .map(|_| ()),
+        "schema_version" => writer
+            .register_data_file(
+                first.table_id,
+                "main",
+                "other",
+                first.snapshot_id,
+                &DataFileInfo::new("other.parquet", 10, 1),
+                first_mode,
+                first.base_snapshot_id,
+                &int_column(),
+                &first.column_ids,
+            )
+            .map(|_| ()),
+        _ => {
+            let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+            let batch =
+                RecordBatch::try_new(schema, vec![Arc::new(Int32Array::from(vec![-10]))]).unwrap();
+            writer
+                .register_inlined_data(
+                    first.table_id,
+                    "main",
+                    "t",
+                    first.snapshot_id,
+                    &[batch],
+                    first_mode,
+                    first.base_snapshot_id,
+                    &int_column(),
+                    &first.column_ids,
+                    &SnapshotCommitMetadata::default(),
+                    None,
+                )
+                .map(|_| ())
+        },
+    });
+    let wait_for = async |sql: &'static str| {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let waiting: i64 = sqlx::query_scalar(sql).fetch_one(&pool).await.unwrap();
+                if waiting > 0 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+    };
+    wait_for("SELECT COUNT(*) FROM information_schema.processlist WHERE DB = DATABASE() AND STATE = 'User lock'").await;
+    let second = insert(waiting_writer, waiting, 20, waiting_mode, expected);
+    wait_for("SELECT COUNT(*) FROM performance_schema.data_lock_waits w JOIN performance_schema.data_locks l ON l.ENGINE_LOCK_ID = w.REQUESTING_ENGINE_LOCK_ID WHERE l.OBJECT_SCHEMA = DATABASE() AND l.OBJECT_NAME = 'ducklake_metadata'").await;
+    sqlx::query("SELECT RELEASE_LOCK('inline_commit_gate')")
+        .execute(&mut *gate)
+        .await
+        .unwrap();
+    first.await.unwrap().unwrap();
+    let second = second.await.unwrap();
+    sqlx::raw_sql("DROP TRIGGER inline_commit_gate")
+        .execute(&pool)
+        .await
+        .unwrap();
+    if matches!(
+        concurrent.as_str(),
+        "replace" | "expected_base" | "partition" | "delete"
+    ) {
+        assert!(
+            matches!(second, Err(datafusion_ducklake::DuckLakeError::Conflict(_))),
+            "waiting inline commit must reject the concurrent change: {second:?}"
+        );
+        return;
+    }
+    let second = second.unwrap();
+    let catalog = DuckLakeCatalog::new(MySqlMetadataProvider::from_pool(pool.clone()))
+        .unwrap()
+        .with_row_lineage(true);
+    let context = SessionContext::new();
+    context.register_catalog("ducklake", Arc::new(catalog));
+    let batches = context
+        .sql("SELECT rowid, id FROM ducklake.main.t ORDER BY rowid, id")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    let mut rows = Vec::new();
+    for batch in batches {
+        let rowids = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        let values = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .unwrap();
+        rows.extend((0..batch.num_rows()).map(|i| (rowids.value(i), values.value(i))));
+    }
+    eprintln!("{concurrent}: visible rows = {rows:?}");
+    if concurrent == "append" {
+        assert_eq!(
+            rows,
+            vec![(0, 0), (1, -10), (2, 20)],
+            "waiting inline commit must see the preceding row-id allocation"
+        );
+        let bounds: (Option<String>, Option<String>) = sqlx::query_as(
+            "SELECT min_value, max_value FROM ducklake_table_column_stats WHERE table_id = ?",
+        )
+        .bind(initial.table_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            bounds,
+            (Some("-10".into()), Some("20".into())),
+            "waiting inline commit must merge the preceding bounds"
+        );
+    } else {
+        assert_eq!(rows, vec![(0, 0), (1, 20)]);
+        let versions: Vec<(i64, Option<i64>, Option<i64>)> = sqlx::query_as("SELECT schema_version, next_catalog_id, next_file_id FROM ducklake_snapshot WHERE snapshot_id BETWEEN ? AND ? ORDER BY snapshot_id")
+            .bind(second.snapshot_id - 1).bind(second.snapshot_id).fetch_all(&pool).await.unwrap();
+        assert_eq!(versions.len(), 2);
+        assert_eq!(
+            versions[0].0, versions[1].0,
+            "waiting inline commit must carry the preceding schema version"
+        );
+        assert!(
+            versions[1].1 >= versions[0].1 && versions[1].2 >= versions[0].2,
+            "waiting inline commit must not regress the preceding watermarks: {versions:?}"
+        );
+    }
+}

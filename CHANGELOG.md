@@ -121,6 +121,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the budget. Row groups, encodings and files are unchanged, and nothing changes without a
   budget.
 
+### Fixed
+
+- Concurrent MySQL inlined writes no longer reuse row IDs or miss intervening catalog changes.
+
 ## [0.10.0] - 2026-12-03
 
 ### Added
