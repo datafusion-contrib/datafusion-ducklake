@@ -450,3 +450,30 @@ mod mysql_backend {
         assert_eq!(state().await, before);
     }
 }
+
+/// A keyed mutation that reads its rows from a plan does on an encrypted
+/// catalog what the same rows passed as batches do: these keys' deletions
+/// are within the inlining limit, so the delete is recorded inlined and
+/// commits, as no Parquet may be written. Nothing refuses the plan for the
+/// catalog's encryption, as official DuckDB does not: a DuckLake catalog's
+/// `encrypted` option does not encrypt its temporary files either.
+#[tokio::test(flavor = "multi_thread")]
+async fn planned_keyed_mutations_act_as_batches_do() {
+    let lake = encrypted_lake(100).await;
+    let (ctx, table) = lake.table().await;
+    let state = ctx.state();
+    let keys = ids(0..5);
+    let plan: Arc<dyn datafusion::physical_plan::ExecutionPlan> =
+        datafusion::datasource::memory::MemorySourceConfig::try_new_exec(
+            &[vec![keys.clone()]],
+            keys.schema(),
+            None,
+        )
+        .unwrap();
+    let deleted = table
+        .keyed_mutation(&["id"])
+        .delete_by_keys_from(&state, plan)
+        .await
+        .unwrap();
+    assert_eq!(deleted.rows_deleted, 5);
+}

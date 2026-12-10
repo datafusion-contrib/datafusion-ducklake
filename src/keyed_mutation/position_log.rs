@@ -1,0 +1,355 @@
+//! The positions a keyed mutation matched, `(data_file_id, position)`: held
+//! whole for a mutation whose caller holds its staged rows, and otherwise
+//! kept in a bounded buffer that spills sorted runs to the session's
+//! [`DiskManager`]. Either way they are read back merged, one data file at a
+//! time.
+
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
+use std::io::Write;
+use std::sync::Arc;
+
+use bytes::Bytes;
+use datafusion::error::{DataFusionError, Result as DataFusionResult};
+use datafusion::execution::disk_manager::DiskManager;
+use datafusion::execution::spill_file::SpillFile;
+use futures::StreamExt;
+use futures::stream::BoxStream;
+
+/// The bytes one logged position takes, in the buffer and in a run.
+const ENTRY_BYTES: usize = 16;
+
+/// The positions matched so far. At most `capacity` are held in memory; a
+/// full buffer is sorted and written to a temporary file as one run.
+pub(super) struct PositionLog {
+    /// Where a full buffer is written; `None` for a log that holds every
+    /// position.
+    disk: Option<Arc<DiskManager>>,
+    buffer: Vec<(i64, i64)>,
+    /// The most positions the buffer holds.
+    capacity: usize,
+    runs: Vec<Arc<dyn SpillFile>>,
+}
+
+impl PositionLog {
+    /// A log that holds `buffer_bytes` of positions (at least one position)
+    /// before it spills to `disk`.
+    pub(super) fn new(disk: Arc<DiskManager>, buffer_bytes: usize) -> Self {
+        Self {
+            disk: Some(disk),
+            buffer: Vec::new(),
+            capacity: (buffer_bytes / ENTRY_BYTES).max(1),
+            runs: Vec::new(),
+        }
+    }
+
+    /// A log that holds every position in memory and needs no disk.
+    pub(super) fn held() -> Self {
+        Self {
+            disk: None,
+            buffer: Vec::new(),
+            capacity: usize::MAX,
+            runs: Vec::new(),
+        }
+    }
+
+    /// Log `positions` of data file `data_file_id`.
+    pub(super) async fn append(
+        &mut self,
+        data_file_id: i64,
+        positions: impl IntoIterator<Item = i64>,
+    ) -> DataFusionResult<()> {
+        for position in positions {
+            if self.buffer.len() >= self.capacity {
+                self.spill().await?;
+            }
+            self.buffer.push((data_file_id, position));
+        }
+        Ok(())
+    }
+
+    /// The runs written so far.
+    #[cfg(test)]
+    pub(super) fn runs(&self) -> usize {
+        self.runs.len()
+    }
+
+    /// Write the buffer, sorted, as one run, and empty it. The sort and the
+    /// file's writes block, so they run on a blocking thread.
+    async fn spill(&mut self) -> DataFusionResult<()> {
+        let Some(disk) = &self.disk else {
+            return Err(DataFusionError::Internal(
+                "a keyed mutation's held position log has no room".to_string(),
+            ));
+        };
+        let file = disk
+            .create_tmp_file("keyed mutation positions")
+            .map_err(|error| {
+                error.context(
+                    "a keyed mutation read from a plan matched more positions than \
+                     KeyedMutationOptions::position_buffer_bytes holds, and needs the session's \
+                     disk manager to spill them",
+                )
+            })?;
+        let mut buffer = std::mem::take(&mut self.buffer);
+        let written = tokio::task::spawn_blocking(move || {
+            buffer.sort_unstable();
+            let mut writer = std::io::BufWriter::new(file.open_writer()?);
+            for (data_file_id, position) in buffer.drain(..) {
+                writer.write_all(&data_file_id.to_le_bytes())?;
+                writer.write_all(&position.to_le_bytes())?;
+            }
+            let mut writer = writer
+                .into_inner()
+                .map_err(|error| DataFusionError::IoError(error.into_error()))?;
+            writer.finish()?;
+            Ok::<_, DataFusionError>((buffer, file))
+        })
+        .await
+        .map_err(|error| DataFusionError::ExecutionJoin(Box::new(error)))?;
+        let (buffer, file) = written?;
+        self.buffer = buffer;
+        self.runs.push(file);
+        Ok(())
+    }
+
+    /// The logged positions, merged: each data file's, in order of file id.
+    pub(super) fn into_merged(mut self) -> DataFusionResult<MergedPositions> {
+        self.buffer.sort_unstable();
+        let mut sources = Vec::with_capacity(self.runs.len() + 1);
+        for run in &self.runs {
+            sources.push(Source::Run(Run {
+                chunks: run.read_stream()?,
+                chunk: Bytes::new(),
+                partial: Vec::new(),
+            }));
+        }
+        sources.push(Source::Memory(std::mem::take(&mut self.buffer).into_iter()));
+        Ok(MergedPositions {
+            _runs: self.runs,
+            sources,
+            heap: BinaryHeap::new(),
+            primed: false,
+        })
+    }
+}
+
+/// One sorted source of a merge.
+enum Source {
+    Run(Run),
+    Memory(std::vec::IntoIter<(i64, i64)>),
+}
+
+impl Source {
+    async fn next(&mut self) -> DataFusionResult<Option<(i64, i64)>> {
+        match self {
+            Self::Run(run) => run.next().await,
+            Self::Memory(entries) => Ok(entries.next()),
+        }
+    }
+}
+
+/// A run being read back, a chunk of its file at a time.
+struct Run {
+    chunks: BoxStream<'static, DataFusionResult<Bytes>>,
+    chunk: Bytes,
+    /// The leading bytes of an entry that a chunk boundary splits.
+    partial: Vec<u8>,
+}
+
+impl Run {
+    async fn next(&mut self) -> DataFusionResult<Option<(i64, i64)>> {
+        let entry = |bytes: &[u8]| {
+            let (file, position) = bytes.split_at(8);
+            (
+                i64::from_le_bytes(file.try_into().expect("8 bytes")),
+                i64::from_le_bytes(position.try_into().expect("8 bytes")),
+            )
+        };
+        loop {
+            if self.partial.is_empty() && self.chunk.len() >= ENTRY_BYTES {
+                return Ok(Some(entry(&self.chunk.split_to(ENTRY_BYTES))));
+            }
+            if !self.chunk.is_empty() {
+                let take = (ENTRY_BYTES - self.partial.len()).min(self.chunk.len());
+                self.partial.extend_from_slice(&self.chunk.split_to(take));
+                if self.partial.len() == ENTRY_BYTES {
+                    let found = entry(&self.partial);
+                    self.partial.clear();
+                    return Ok(Some(found));
+                }
+            }
+            match self.chunks.next().await {
+                Some(chunk) => self.chunk = chunk?,
+                None if self.partial.is_empty() => return Ok(None),
+                None => {
+                    return Err(DataFusionError::Internal(
+                        "a keyed mutation's position run ends inside an entry".to_string(),
+                    ));
+                },
+            }
+        }
+    }
+}
+
+/// A [`PositionLog`] read back in `(data_file_id, position)` order.
+pub(super) struct MergedPositions {
+    /// The run files, removed when the merge is dropped.
+    _runs: Vec<Arc<dyn SpillFile>>,
+    sources: Vec<Source>,
+    /// The next entry of each source that has one.
+    heap: BinaryHeap<Reverse<((i64, i64), usize)>>,
+    primed: bool,
+}
+
+impl MergedPositions {
+    async fn advance(&mut self, source: usize) -> DataFusionResult<()> {
+        if let Some(entry) = self.sources[source].next().await? {
+            self.heap.push(Reverse((entry, source)));
+        }
+        Ok(())
+    }
+
+    /// The next data file with logged positions and its positions, sorted
+    /// and distinct; `None` after the last.
+    pub(super) async fn next_file(&mut self) -> DataFusionResult<Option<(i64, Vec<i64>)>> {
+        if !self.primed {
+            self.primed = true;
+            for source in 0..self.sources.len() {
+                self.advance(source).await?;
+            }
+        }
+        let Some(Reverse(((data_file_id, _), _))) = self.heap.peek().copied() else {
+            return Ok(None);
+        };
+        let mut positions: Vec<i64> = Vec::new();
+        while let Some(Reverse(((file, position), source))) = self.heap.peek().copied() {
+            if file != data_file_id {
+                break;
+            }
+            self.heap.pop();
+            if positions.last() != Some(&position) {
+                positions.push(position);
+            }
+            self.advance(source).await?;
+        }
+        Ok(Some((data_file_id, positions)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use datafusion::execution::runtime_env::RuntimeEnv;
+
+    async fn drain(log: PositionLog) -> Vec<(i64, Vec<i64>)> {
+        let mut merged = log.into_merged().unwrap();
+        let mut out = Vec::new();
+        while let Some(file) = merged.next_file().await.unwrap() {
+            out.push(file);
+        }
+        out
+    }
+
+    /// A log read back gives each file's positions once, sorted, files in id
+    /// order, whether it stayed in memory or spilled a run per position.
+    /// Guards against a merge that drops or repeats an entry at a run or
+    /// chunk boundary.
+    #[tokio::test]
+    async fn merges_spilled_runs_by_file() {
+        let disk = Arc::clone(&RuntimeEnv::default().disk_manager);
+        for buffer_bytes in [0, 3 * ENTRY_BYTES, 1 << 20] {
+            let mut log = PositionLog::new(Arc::clone(&disk), buffer_bytes);
+            log.append(7, [5, 1, 9]).await.unwrap();
+            log.append(2, [4]).await.unwrap();
+            log.append(7, [3, 9]).await.unwrap();
+            log.append(11, (0..1000).rev()).await.unwrap();
+            assert_eq!(log.runs() > 0, buffer_bytes < (1 << 20));
+            assert_eq!(
+                drain(log).await,
+                vec![(2, vec![4]), (7, vec![1, 3, 5, 9]), (11, (0..1000).collect())],
+                "buffer of {buffer_bytes} bytes"
+            );
+        }
+    }
+
+    /// Runs longer than one chunk of a run's file, of lengths that are and
+    /// are not round, read back merged: 1.2M positions over 7 files, logged
+    /// out of order and with repeats, come back once each, in order. Guards
+    /// against an entry lost or split where a chunk of a run ends.
+    #[tokio::test]
+    async fn long_runs_read_back_across_chunks() {
+        let disk = Arc::clone(&RuntimeEnv::default().disk_manager);
+        for buffer_bytes in [1 << 20, 100_000 * ENTRY_BYTES + 5, 333_331 * ENTRY_BYTES] {
+            let mut log = PositionLog::new(Arc::clone(&disk), buffer_bytes);
+            let mut expected: std::collections::BTreeMap<i64, std::collections::BTreeSet<i64>> =
+                Default::default();
+            let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
+            for _ in 0..1200 {
+                x ^= x >> 12;
+                x ^= x << 25;
+                x ^= x >> 27;
+                let file = (x.wrapping_mul(0x2545_F491_4F6C_DD1D) % 7) as i64 * 1_000_000_007;
+                let start = (x % 5_000_000) as i64;
+                let positions: Vec<i64> = (0..1000).map(|i| start + (i * 7919) % 100_003).collect();
+                expected
+                    .entry(file)
+                    .or_default()
+                    .extend(positions.iter().copied());
+                log.append(file, positions).await.unwrap();
+            }
+            assert!(log.runs() > 0);
+            let want: Vec<(i64, Vec<i64>)> = expected
+                .into_iter()
+                .map(|(file, positions)| (file, positions.into_iter().collect()))
+                .collect();
+            assert!(
+                drain(log).await == want,
+                "buffer of {buffer_bytes} bytes: merged positions differ"
+            );
+        }
+    }
+
+    /// A held log keeps every position in memory, whatever their number, and
+    /// reads back as a spilled one does. Guards against the mutations whose
+    /// caller holds the staged rows needing a disk manager.
+    #[tokio::test]
+    async fn a_held_log_never_spills() {
+        let mut log = PositionLog::held();
+        log.append(3, (0..5000).rev()).await.unwrap();
+        log.append(1, [8, 2]).await.unwrap();
+        assert_eq!(log.runs(), 0);
+        assert_eq!(
+            drain(log).await,
+            vec![(1, vec![2, 8]), (3, (0..5000).collect())]
+        );
+    }
+
+    /// A log whose disk manager is disabled fails its first spill with an
+    /// error that names the option and the disk manager it needs.
+    #[tokio::test]
+    async fn a_spill_without_a_disk_manager_names_what_it_needs() {
+        use datafusion::execution::disk_manager::{DiskManagerBuilder, DiskManagerMode};
+        let runtime = datafusion::execution::runtime_env::RuntimeEnvBuilder::new()
+            .with_disk_manager_builder(
+                DiskManagerBuilder::default().with_mode(DiskManagerMode::Disabled),
+            )
+            .build()
+            .unwrap();
+        let mut log = PositionLog::new(Arc::clone(&runtime.disk_manager), ENTRY_BYTES);
+        log.append(1, [1]).await.unwrap();
+        let error = log.append(1, [2]).await.unwrap_err().to_string();
+        assert!(
+            error.contains("KeyedMutationOptions::position_buffer_bytes")
+                && error.contains("disk manager"),
+            "{error}"
+        );
+    }
+
+    /// A log with nothing logged reads back as no file.
+    #[tokio::test]
+    async fn an_empty_log_has_no_file() {
+        let disk = Arc::clone(&RuntimeEnv::default().disk_manager);
+        assert!(drain(PositionLog::new(disk, 1024)).await.is_empty());
+    }
+}

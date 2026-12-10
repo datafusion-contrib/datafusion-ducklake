@@ -14,8 +14,9 @@
 //! resolved/written `pos` values are physical indices rather than rowids.
 //!
 //! How the second assertion is made differs, because a merge of files that are
-//! not rowid-adjacent reads its sources concurrently and does not fix which slot
-//! a row lands in. Where the physical order IS determined — `delete_on_rewritten_file_whose_physical_order_is_reversed`,
+//! not rowid-adjacent writes its sources one after another, in an order of the
+//! sources that these tests do not fix, so they do not fix which slot a row
+//! lands in. Where the physical order IS determined — `delete_on_rewritten_file_whose_physical_order_is_reversed`,
 //! under a sort order that runs position and rowid in opposite directions, and
 //! `keyed_mutation_after_rewrite_with_rowid_holes`, where the rowid run has
 //! gaps — the positions are asserted exactly, and those two are the decisive

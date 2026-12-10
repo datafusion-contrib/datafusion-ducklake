@@ -3372,13 +3372,13 @@ impl DeleteFileInfo {
         }
     }
 
-    /// Record the positions the file holds.
-    /// [`DuckLakeTableWriter::write_delete_file`] records them. A commit does
-    /// not read them: a `DELETE` conflicts with any other transaction's
-    /// deletion from the same data file, whichever rows each deletes, as
-    /// official DuckLake's does.
-    ///
-    /// [`DuckLakeTableWriter::write_delete_file`]: crate::DuckLakeTableWriter::write_delete_file
+    /// Record the positions the file holds. A commit does not read them: a
+    /// `DELETE` conflicts with any other transaction's deletion from the same
+    /// data file, whichever rows each deletes, as official DuckLake's does.
+    #[deprecated(
+        note = "nothing reads the positions, and DuckLakeTableWriter::write_delete_file no longer \
+                records them"
+    )]
     #[must_use]
     pub fn with_deleted_positions(mut self, positions: impl Into<Arc<[i64]>>) -> Self {
         self.deleted_positions = Some(positions.into());

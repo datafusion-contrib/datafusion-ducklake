@@ -14,12 +14,52 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   own DataFusion `MemoryPool` that counts what encoding its row groups holds on an encode pool,
   shared or the write's own, and that must have room for a row group before the pool takes it.
   The files written are the same with or without it.
+- `KeyedMutation::delete_by_keys_from`, `update_by_keys_from` and `upsert_by_keys_from` take the
+  staged rows as an execution plan and read them as they are needed, rather than as batches the
+  caller holds: the staged keys are sorted by a sort that spills to the session's disk manager
+  and matched a chunk at a time, the matched positions are logged and recorded one data file at a
+  time, and an upsert of more rows than the inlining limit streams them to Parquet, through a
+  spilling sort where the insert sorts them. `KeyedMutationOptions` (`KeyedMutation::with_options`)
+  sets the memory such a mutation sorts in (128 MiB by default), the size of the chunks of keys it
+  matches at a time (128 MiB) and the buffer of matched positions it keeps before spilling
+  (32 MiB); `KeyedMutation::memory_bound` gives their sum. The options do not apply to the methods
+  that take batches.
+
+### Deprecated
+
+- `DeleteFileInfo::with_deleted_positions`: nothing reads the positions, and
+  `DuckLakeTableWriter::write_delete_file` no longer records them.
 
 ### Changed
 
+- **BREAKING** (behaviour): `update_by_keys` writes each new row version as it is matched rather
+  than collecting them all first, so the versions are in the order the batches of the files read
+  at once arrive, not file by file. They keep their rowids, and official's `UPDATE` orders the
+  rows it writes by no rule either. It also reads only the key columns of the files it updates.
+- **BREAKING** (behaviour): compaction reads the sources of a merge that is not rowid-adjacent one
+  after another with `MergeOptions::read_ahead_partitions` read ahead, as a rowid-adjacent merge
+  already did, rather than opening every source at once, so such a merge's rows reach its file in
+  source order. A merge of hundreds of small files no longer decodes them all at the same time:
+  merging 1,000 small files on local disk took about 50 MiB of memory instead of about 360 MiB. On
+  a store whose reads are slow it takes longer, since each source's first read waits for the
+  window: with 30 ms added to each read, about 17% longer at the default of 2, 5-7% longer at 8,
+  and about 50% longer at `0`, which now also reads a merge of files that are not rowid-adjacent
+  one source at a time; on local storage no measurable difference. A delete rewrite reads its file's ranges the same way, always
+  2 ahead; it writes the same rows in the same order as before.
+- **BREAKING** (behaviour): the `DeleteFileInfo` that `DuckLakeTableWriter::write_delete_file`
+  returns carries no copy of its positions. A delete file is written with its `file_path` column
+  built 64Ki rows at a time, so a statement deleting many rows of a data file holds 8 bytes a row
+  for it rather than its path for every row. The files are byte for byte the same.
+- `delete_positions` and `delete_rowids` do not read a file's live delete file a second time when
+  the file's new deletions are inlined.
 - A keyed mutation of more than 20 keys on a single key column prunes files and row groups by up
   to 64 ranges around the keys' clusters, as well as by their overall bounds, so keys in a few
   far-apart clusters read only the files and row groups holding them.
+- `delete_by_keys`, `upsert_by_keys` and `DELETE` match a data file's rows batch by batch, keeping
+  only the matching positions, rather than collecting the file's key columns first; and
+  `delete_by_keys` and `upsert_by_keys` read each matched file's existing deletions when they
+  record that file's new ones, rather than holding every matched file's deletions from the match
+  to the commit. What is matched and written is unchanged.
 
 ## [0.10.0] - 2026-12-03
 
