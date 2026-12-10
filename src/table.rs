@@ -3131,17 +3131,21 @@ impl DuckLakeTable {
         plan: Arc<dyn ExecutionPlan>,
         file_cfg: &FileReadConfig,
         columns: &[usize],
-    ) -> Arc<dyn ExecutionPlan> {
+    ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
+        let defaults = self.mapped_nested_defaults(&file_cfg.read_schema, Some(columns))?;
         let mut output_fields: Vec<Arc<Field>> = columns
             .iter()
             .map(|&index| Arc::clone(&self.physical_schema.fields()[index]))
             .collect();
         output_fields.extend(plan.schema().fields().iter().skip(columns.len()).cloned());
-        Arc::new(ColumnRenameExec::new_with_constants(
-            plan,
-            Arc::new(Schema::new(output_fields)),
-            file_cfg.name_mapping.clone(),
-            file_cfg.constants.clone(),
+        Ok(Arc::new(
+            ColumnRenameExec::new_with_constants(
+                plan,
+                Arc::new(Schema::new(output_fields)),
+                file_cfg.name_mapping.clone(),
+                file_cfg.constants.clone(),
+            )
+            .with_defaults(defaults),
         ))
     }
 
@@ -3360,7 +3364,7 @@ impl DuckLakeTable {
         );
         let plan = self.split_across_partitions(plan, state, &file_cfg)?;
 
-        let plan = self.present_file_read_config(plan, &file_cfg, &columns);
+        let plan = self.present_file_read_config(plan, &file_cfg, &columns)?;
 
         let batches = datafusion::physical_plan::execute_stream(plan, state.task_ctx())?;
 
@@ -6464,7 +6468,7 @@ impl DuckLakeTable {
         }
 
         let every_column: Vec<usize> = (0..physical_len).collect();
-        plan = self.present_file_read_config(plan, &file_cfg, &every_column);
+        plan = self.present_file_read_config(plan, &file_cfg, &every_column)?;
 
         Ok(UpdateSourceScan {
             scan: plan,

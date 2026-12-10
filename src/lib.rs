@@ -116,6 +116,8 @@ pub mod compaction;
 #[cfg(feature = "write")]
 pub mod delete_exec;
 #[cfg(feature = "write")]
+mod dml_projection;
+#[cfg(feature = "write")]
 pub(crate) mod duckdb_cast;
 #[cfg(feature = "write-postgres")]
 pub mod fork;

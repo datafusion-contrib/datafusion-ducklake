@@ -43,6 +43,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `DeleteFileInfo::with_deleted_positions`: nothing reads the positions, and
   `DuckLakeTableWriter::write_delete_file` no longer records them.
 
+### Fixed
+
+- Fill nested struct defaults in mutations, compaction and full-row reads by rowid.
+- SQL `DELETE` and `UPDATE` resolve nested field expressions with leaf-expression pushdown enabled.
+
 ### Changed
 
 - **BREAKING** (behaviour): keyed mutations take what they hold outside their batches from the
