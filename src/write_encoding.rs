@@ -18,11 +18,20 @@
 //!   rate. Its dictionary byte limit is sized for the dictionary limit of a
 //!   full row group (a fifth of its rows), so a later row group that outgrows
 //!   it falls back as DuckDB would; pages written before the fallback stay
-//!   dictionary-encoded, and the bloom filter stays on.
+//!   dictionary-encoded, and the bloom filter stays on. The bloom filter is
+//!   sized for that limit too, since a later row group fills it, except where
+//!   the rows chosen from are all the rows the properties write (a file of
+//!   one row group): then it is sized for their distinct values, as DuckDB
+//!   sizes a chunk's filter by its dictionary. arrow-rs allocates a filter at
+//!   its full size when the column writer opens and folds it down only as it
+//!   closes, so a filter sized for a full row group (about 256 KiB at the
+//!   default row cap of 1,048,576 rows) is held while it encodes however few
+//!   rows it has.
 //!
 //! A file encoded on several threads ([`crate::parallel_encode`]) instead
 //! decides each row group from its own rows, as DuckDB decides each chunk,
-//! since its row groups are encoded before their file is known.
+//! since its row groups are encoded before their file is known; each row
+//! group's bloom filters are sized for its own distinct values.
 //!
 //! Only top-level columns are tuned. Nested columns, booleans, intervals,
 //! dictionary-typed arrays, and fixed-length byte arrays under Parquet V1 keep
@@ -211,10 +220,13 @@ fn row_group_rows(base: &WriterProperties) -> usize {
 /// the file's first row group: the first [`row_group_rows`] rows of `buffered`, or
 /// all of them when there are fewer. A column whose bloom filter the caller set
 /// gets its dictionary only. Columns are matched by position; the batches carry
-/// the file's full parquet schema.
+/// the file's full parquet schema. `only` says the rows chosen from are every
+/// row the properties write, so each bloom filter is sized for the distinct
+/// values they hold rather than for a full row group's.
 pub(crate) fn props_for_row_group(
     base: &DataFileProperties,
     buffered: &[RecordBatch],
+    only: bool,
 ) -> Result<WriterProperties> {
     let dictionary_set = &base.dictionary_set;
     let bloom_filter_set = &base.bloom_filter_set;
@@ -266,10 +278,15 @@ pub(crate) fn props_for_row_group(
                     entries.saturating_mul(width.max(1)),
                 );
             if !caller_bloom_filter {
+                let bloom_entries = if only {
+                    distinct
+                } else {
+                    entries
+                };
                 builder = builder
                     .set_column_bloom_filter_enabled(path.clone(), true)
                     .set_column_bloom_filter_fpp(path.clone(), BLOOM_FILTER_FPP)
-                    .set_column_bloom_filter_max_ndv(path, entries as u64);
+                    .set_column_bloom_filter_max_ndv(path, bloom_entries as u64);
             }
         }
     }
@@ -394,15 +411,17 @@ impl<W: Write + Send> RowGroupSampledWriter<W> {
         self.buffered_bytes += sliced_memory_size(batch);
         self.buffered.push(batch.clone());
         if self.buffered_rows >= full_rows || full_bytes.is_some_and(|b| self.buffered_bytes >= b) {
-            self.open()?;
+            self.open(false)?;
         }
         Ok(())
     }
 
     /// Open the file with properties chosen from the buffered rows, and write them.
-    fn open(&mut self) -> Result<()> {
+    /// `only` when the buffered rows are the whole file, which the write ended
+    /// before a full row group.
+    fn open(&mut self, only: bool) -> Result<()> {
         let (sink, schema, base) = self.pending.take().ok_or_else(closed)?;
-        let props = props_for_row_group(&base, &self.buffered)?;
+        let props = props_for_row_group(&base, &self.buffered, only)?;
         let mut writer = ArrowWriter::try_new(sink, schema, Some(props))?;
         for batch in std::mem::take(&mut self.buffered) {
             writer.write(&batch)?;
@@ -426,7 +445,7 @@ impl<W: Write + Send> RowGroupSampledWriter<W> {
     /// Write the footer and return the sink.
     pub(crate) fn into_inner(mut self) -> Result<W> {
         if self.writer.is_none() {
-            self.open()?;
+            self.open(true)?;
         }
         let writer = self.writer.take().expect("writer opened above");
         Ok(writer.into_inner()?)
@@ -624,6 +643,42 @@ mod tests {
         // holds all 2,000 `mid` values, over its limit of 400, although the whole
         // batch (2,000 values against a limit of 4,000) would stay under.
         assert_repeating(&layout(&[batch(0, 20_000)], 2_000), &["status"]);
+    }
+
+    /// The bloom filter of a column that keeps its dictionary is sized for the
+    /// distinct values of rows that are all the properties write, as DuckDB
+    /// sizes a chunk's filter by its dictionary, and for a full row group
+    /// otherwise. arrow-rs allocates a filter at that size as its column writer
+    /// opens, so 20 rows at the default row cap held a 256 KiB filter for
+    /// `status` while they encoded.
+    #[test]
+    fn a_bloom_filter_is_sized_for_the_distinct_values_of_its_only_rows() {
+        let rows = [batch(0, 20)];
+        let base: DataFileProperties = WriterProperties::builder().build().into();
+        let status = ColumnPath::from("status");
+        let held = |only: bool| {
+            let props = props_for_row_group(&base, &rows, only).unwrap();
+            let ndv = props
+                .bloom_filter_properties(&status)
+                .expect("status keeps its dictionary and gets a bloom filter")
+                .ndv();
+            let mut writer = ArrowWriter::try_new(Vec::new(), schema(), Some(props)).unwrap();
+            writer.write(&rows[0]).unwrap();
+            (ndv, writer.memory_size())
+        };
+        let (ndv, only) = held(true);
+        // `status_0` to `status_3`: a NULL takes no dictionary entry.
+        assert_eq!(ndv, 4);
+        let (full_ndv, full) = held(false);
+        assert_eq!(
+            full_ndv,
+            (DEFAULT_MAX_ROW_GROUP_ROW_COUNT / DICTIONARY_ROWS_PER_ENTRY) as u64
+        );
+        assert!(
+            full > 256 * 1024,
+            "sized for a full row group: {full} bytes"
+        );
+        assert!(only < 32 * 1024, "sized for its rows: {only} bytes");
     }
 
     /// Properties with full row groups of `row_group_rows`, and a bloom filter
