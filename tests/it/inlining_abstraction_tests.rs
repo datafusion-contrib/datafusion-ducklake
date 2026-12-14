@@ -1627,6 +1627,61 @@ pub(crate) async fn keyed_upsert_replaces_inlined_rows(make: MakeLake) {
     assert_eq!(rows.len(), 45);
 }
 
+/// A keyed delete-and-append deletes every row with a staged key, Parquet
+/// and inlined, and appends the staged rows whatever their keys, in one
+/// snapshot; either side may be empty.
+pub(crate) async fn keyed_delete_and_append(make: MakeLake) {
+    let lake = keyed_table(&make).await;
+    let head = lake.head();
+    let (ctx, table) = lake.table("t").await;
+    let result = table
+        .keyed_mutation(&["id"])
+        .delete_keys_and_append(
+            &ctx.state(),
+            vec![keys([Some(5), Some(101), Some(102), Some(999), None])],
+            vec![batch([102, 200], "new")],
+        )
+        .await
+        .unwrap();
+    assert_eq!((result.rows_deleted, result.rows_inserted), (3, 2));
+    assert_eq!(lake.head(), head + 1, "one snapshot");
+    let rows = values(&lake.rows("t").await);
+    assert!(!rows.contains_key(&5) && !rows.contains_key(&101));
+    assert_eq!(rows[&102], vec!["new102".to_string()], "replaced");
+    assert_eq!(rows[&200], vec!["new200".to_string()], "appended");
+    assert_eq!(rows.len(), 33);
+
+    let (ctx, table) = lake.table("t").await;
+    let deleted = table
+        .keyed_mutation(&["id"])
+        .delete_keys_and_append(&ctx.state(), vec![keys([Some(6)])], vec![])
+        .await
+        .unwrap();
+    assert_eq!((deleted.rows_deleted, deleted.rows_inserted), (1, 0));
+    let (ctx, table) = lake.table("t").await;
+    let appended = table
+        .keyed_mutation(&["id"])
+        .delete_keys_and_append(&ctx.state(), vec![], vec![batch([300], "x")])
+        .await
+        .unwrap();
+    assert_eq!((appended.rows_deleted, appended.rows_inserted), (0, 1));
+    let rows = values(&lake.rows("t").await);
+    assert!(!rows.contains_key(&6));
+    assert_eq!(rows[&300], vec!["x300".to_string()]);
+    assert_eq!(rows.len(), 33);
+
+    // Nothing to delete and nothing to append commits nothing.
+    let head = lake.head();
+    let (ctx, table) = lake.table("t").await;
+    let result = table
+        .keyed_mutation(&["id"])
+        .delete_keys_and_append(&ctx.state(), vec![keys([Some(999)])], vec![])
+        .await
+        .unwrap();
+    assert_eq!((result.rows_deleted, result.snapshot_id), (0, None));
+    assert_eq!(lake.head(), head);
+}
+
 /// A keyed update gives matched rows, Parquet and inlined, the staged values
 /// and keeps their row ids; a NULL key and an unmatched key change nothing,
 /// and two staged rows with one key are refused.
@@ -3269,6 +3324,7 @@ pub(crate) async fn all_scenarios(make: MakeLake) {
     Box::pin(small_deletes_inline(Arc::clone(&make))).await;
     Box::pin(keyed_delete_reaches_inlined_rows(Arc::clone(&make))).await;
     Box::pin(keyed_upsert_replaces_inlined_rows(Arc::clone(&make))).await;
+    Box::pin(keyed_delete_and_append(Arc::clone(&make))).await;
     Box::pin(keyed_update_keeps_row_ids(Arc::clone(&make))).await;
     Box::pin(update_rowids_keeps_row_ids(Arc::clone(&make))).await;
     Box::pin(update_rowids_conflicts_with_a_later_delete(Arc::clone(
@@ -3324,6 +3380,7 @@ per_backend!(
     small_deletes_inline,
     keyed_delete_reaches_inlined_rows,
     keyed_upsert_replaces_inlined_rows,
+    keyed_delete_and_append,
     keyed_update_keeps_row_ids,
     update_rowids_keeps_row_ids,
     update_rowids_conflicts_with_a_later_delete,
