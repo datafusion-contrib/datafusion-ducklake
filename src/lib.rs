@@ -195,7 +195,7 @@ pub use rowid_lookup::{RowIdLayout, RowIdLocation, RowIdReadOptions, RowLocation
 pub use schema::DuckLakeSchema;
 pub use snapshot_consistency::register_snapshot_consistency;
 pub use sort::{NullOrder, SortDirection, SortField, SortSpec};
-pub use table::DuckLakeTable;
+pub use table::{DuckLakeTable, PlannedDataFile};
 pub use table_functions::register_ducklake_functions;
 #[cfg(feature = "write")]
 pub use table_functions::register_ducklake_maintenance_functions;

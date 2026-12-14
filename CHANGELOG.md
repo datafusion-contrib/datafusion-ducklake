@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- A scan attaches each data file's catalog facts to its `PartitionedFile` as `PlannedDataFile`
+  (rowid start, row count, snapshots), so callers need no second listing. (#468)
 - Column statistics record `UUID` bounds as canonical DuckDB UUID strings. (#435)
 - `DuckLakeWriteOptions::encode_memory` (and `DuckLakeTableWriter::with_encode_memory`): a write's
   own DataFusion `MemoryPool` that counts what encoding its row groups holds on an encode pool,

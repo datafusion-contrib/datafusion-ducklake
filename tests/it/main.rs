@@ -95,6 +95,7 @@ mod partition_live_counts_tests;
 mod partition_tests;
 mod partition_write_duckdb_tests;
 mod partition_write_tests;
+mod planned_data_file_tests;
 mod positional_delete_oracle_postgres_tests;
 mod positional_delete_oracle_tests;
 mod positional_delete_tests;
