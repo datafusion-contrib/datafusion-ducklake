@@ -115,6 +115,47 @@ pub const DELETE_FILE_PATH_FIELD_ID: i32 = 2_147_483_646;
 /// is Iceberg's `2147483545`. See [`DELETE_FILE_PATH_FIELD_ID`].
 pub const DELETE_POS_FIELD_ID: i32 = 2_147_483_645;
 
+/// What the catalog records of one data file that a scan reads.
+///
+/// [`DuckLakeTable::scan`] attaches one to the [`PartitionedFile`] of each data
+/// file it plans, in [`PartitionedFile::extensions`]. Read it with
+/// `file.extensions.get::<PlannedDataFile>()`. The values come from the listing
+/// that the scan planned from, so they are the catalog's at the scan's snapshot,
+/// read in the same consistent read as the rest of the scan. A caller that needs
+/// these facts for the files of a scan can take them from the plan, and need not
+/// list the files again (for example with [`DuckLakeTable::files_matching`]).
+///
+/// A file that the scan splits into byte ranges carries the same values in each
+/// range. Delete files and inlined rows carry none.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct PlannedDataFile {
+    /// The catalog's `data_file_id` of the file.
+    pub data_file_id: i64,
+    /// The rowid of the file's first row ([`DuckLakeTableFile::row_id_start`]).
+    pub row_id_start: Option<i64>,
+    /// The rows the file holds before deletes, the catalog's `record_count`
+    /// ([`DuckLakeTableFile::max_row_count`]).
+    pub record_count: Option<i64>,
+    /// The snapshot that added the file ([`DuckLakeTableFile::begin_snapshot`]).
+    pub begin_snapshot: Option<i64>,
+    /// For a merged partial file, the newest origin snapshot of its rows
+    /// ([`DuckLakeTableFile::partial_max`]).
+    pub partial_max: Option<i64>,
+}
+
+impl From<&DuckLakeTableFile> for PlannedDataFile {
+    fn from(file: &DuckLakeTableFile) -> Self {
+        Self {
+            data_file_id: file.data_file_id,
+            row_id_start: file.row_id_start,
+            record_count: file.max_row_count,
+            begin_snapshot: file.begin_snapshot,
+            partial_max: file.partial_max,
+        }
+    }
+}
+
 /// How many times a scan reads its inlined rows and its files before it gives
 /// up on a catalog where flushes keep moving the rows, as official DuckLake.
 pub(crate) const SCAN_READ_ATTEMPTS: usize = 10;
@@ -2620,13 +2661,21 @@ impl DuckLakeTable {
         Ok(pf)
     }
 
+    /// [`Self::partitioned_file`] for a data file that a scan reads, with the
+    /// file's catalog facts attached ([`PlannedDataFile`]).
+    fn planned_file(&self, table_file: &DuckLakeTableFile) -> DataFusionResult<PartitionedFile> {
+        let mut pf = self.partitioned_file(&table_file.file)?;
+        pf.extensions.insert(PlannedDataFile::from(table_file));
+        Ok(pf)
+    }
+
     fn partitioned_data_file(
         &self,
         table_file: &DuckLakeTableFile,
         include_rowid: bool,
         file_statistics: &HashMap<i64, Arc<Statistics>>,
     ) -> DataFusionResult<PartitionedFile> {
-        let mut file = self.partitioned_file(&table_file.file)?;
+        let mut file = self.planned_file(table_file)?;
         if let Some(statistics) = file_statistics.get(&table_file.data_file_id) {
             let statistics = if include_rowid {
                 let mut statistics = statistics.as_ref().clone();
@@ -5694,7 +5743,7 @@ impl DuckLakeTable {
         let mut deletes = HashMap::new();
         let mut paths = HashMap::with_capacity(files.len());
         for table_file in files {
-            let mut pf = self.partitioned_file(&table_file.file)?;
+            let mut pf = self.planned_file(table_file)?;
             pf.partition_values = vec![
                 ScalarValue::Int64(Some(table_file.data_file_id)),
                 ScalarValue::Int64(table_file.row_id_start),
@@ -5987,19 +6036,11 @@ impl DuckLakeTable {
             .deleted_positions_for_file(state, table_file, inlined_positions)
             .await?;
         let scan: Arc<dyn ExecutionPlan> = if deleted_positions.is_empty() {
-            let resolved_path = self.resolve_file_path(&table_file.file)?;
-            let mut pf = PartitionedFile::new(
-                &resolved_path,
-                validated_file_size(table_file.file.file_size_bytes, &resolved_path)?,
-            );
-            if let Some(hint) = metadata_size_hint(table_file.file.footer_size) {
-                pf = pf.with_metadata_size_hint(hint);
-            }
             let builder = self
                 .scan_config_builder(Arc::new(
                     self.create_parquet_source(state, read_schema.clone())?,
                 ))
-                .with_file_group(FileGroup::new(vec![pf]))
+                .with_file_group(FileGroup::new(vec![self.planned_file(table_file)?]))
                 .with_projection_indices(Some(projection))?;
             DataSourceExec::from_data_source(builder.build())
         } else {
@@ -6012,9 +6053,7 @@ impl DuckLakeTable {
             let pos_index = proj.len() - 1;
             let builder = self
                 .scan_config_builder(Arc::new(self.create_parquet_source(state, table_schema)?))
-                .with_file_group(FileGroup::new(vec![
-                    self.partitioned_file(&table_file.file)?,
-                ]))
+                .with_file_group(FileGroup::new(vec![self.planned_file(table_file)?]))
                 .with_projection_indices(Some(proj))?;
             let scan = DataSourceExec::from_data_source(builder.build());
             Arc::new(DeleteFilterExec::try_new(
