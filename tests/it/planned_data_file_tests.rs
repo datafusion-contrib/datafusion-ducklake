@@ -4,9 +4,10 @@
 //!
 //! Each test plans a scan through one of the scan's read paths, and checks two
 //! things: every data file of the plan carries the facts, and the facts are the
-//! catalog's own, as [`DuckLakeTable::files_matching`] lists them at the scan's
-//! snapshot. A wrong `row_id_start` would place a file's rows at the wrong
-//! rowids, so the values matter as much as their presence.
+//! catalog's own. The expected values are the rows of `ducklake_data_file`,
+//! read with SQL, for the files that [`DuckLakeTable::files_matching`] lists
+//! at the scan's snapshot. A wrong `row_id_start` would place a file's rows at
+//! the wrong rowids, so the values matter as much as their presence.
 
 #![cfg(all(feature = "write-sqlite", feature = "metadata-sqlite"))]
 
@@ -166,17 +167,49 @@ fn as_ducklake(table: &Arc<dyn TableProvider>) -> &DuckLakeTable {
         .expect("provider is a DuckLakeTable")
 }
 
+/// `row_id_start`, `record_count`, `begin_snapshot` and `partial_max` of one
+/// data file.
+type Facts = (Option<i64>, Option<i64>, Option<i64>, Option<i64>);
+
+fn facts_of(file: &PlannedDataFile) -> Facts {
+    (
+        file.row_id_start,
+        file.record_count,
+        file.begin_snapshot,
+        file.partial_max,
+    )
+}
+
 /// The facts the catalog records of every data file `table` reads at its
-/// snapshot, by data file id.
-fn catalog_facts(table: &DuckLakeTable) -> BTreeMap<i64, PlannedDataFile> {
+/// snapshot, by data file id. `files_matching` gives the files; the values are
+/// the columns of their `ducklake_data_file` rows, read here with SQL, so they
+/// do not pass through the conversion that the scan uses.
+async fn catalog_facts(temp: &TempDir, table: &DuckLakeTable) -> BTreeMap<i64, Facts> {
     let everything: Arc<dyn PhysicalExpr> =
         Arc::new(Literal::new(ScalarValue::Boolean(Some(true))));
-    table
-        .files_matching(&everything)
-        .unwrap()
-        .iter()
-        .map(|file| (file.data_file_id, PlannedDataFile::from(file)))
-        .collect()
+    let listed = table.files_matching(&everything).unwrap();
+    let pool = SqlitePool::connect(&db_url(temp)).await.unwrap();
+    let mut facts = BTreeMap::new();
+    for file in listed.iter() {
+        let row = sqlx::query(
+            "SELECT row_id_start, record_count, begin_snapshot, partial_max \
+             FROM ducklake_data_file WHERE data_file_id = ?",
+        )
+        .bind(file.data_file_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        facts.insert(
+            file.data_file_id,
+            (
+                row.try_get(0).unwrap(),
+                row.try_get(1).unwrap(),
+                row.try_get(2).unwrap(),
+                row.try_get(3).unwrap(),
+            ),
+        );
+    }
+    facts
 }
 
 /// Each Parquet file range `plan` reads: its path, and the facts it carries.
@@ -203,8 +236,12 @@ fn planned(plan: &Arc<dyn ExecutionPlan>) -> Vec<(String, Option<PlannedDataFile
 /// Every file range of `plan` carries facts, and they are the catalog's facts
 /// of `table`'s files: each data file it lists is in the plan, with the same
 /// values in each of its ranges. Returns the ranges the plan reads.
-fn assert_planned_facts(plan: &Arc<dyn ExecutionPlan>, table: &DuckLakeTable) -> usize {
-    let catalog = catalog_facts(table);
+async fn assert_planned_facts(
+    temp: &TempDir,
+    plan: &Arc<dyn ExecutionPlan>,
+    table: &DuckLakeTable,
+) -> usize {
+    let catalog = catalog_facts(temp, table).await;
     let ranges = planned(plan);
     let mut seen = BTreeMap::new();
     for (path, facts) in &ranges {
@@ -214,8 +251,12 @@ fn assert_planned_facts(plan: &Arc<dyn ExecutionPlan>, table: &DuckLakeTable) ->
         let listed = catalog
             .get(&facts.data_file_id)
             .unwrap_or_else(|| panic!("{path}: the catalog lists no file {facts:?}"));
-        assert_eq!(facts, listed, "{path}: the facts are the catalog's");
-        seen.insert(facts.data_file_id, facts.clone());
+        assert_eq!(
+            &facts_of(facts),
+            listed,
+            "{path}: the facts are the catalog's"
+        );
+        seen.insert(facts.data_file_id, facts_of(facts));
     }
     assert_eq!(seen, catalog, "the plan reads every file the catalog lists");
     ranges.len()
@@ -245,14 +286,19 @@ async fn every_file_of_a_scan_carries_the_catalogs_facts() {
         .unwrap();
     let table = table_of(&ctx).await;
     let table = as_ducklake(&table);
-    assert_eq!(catalog_facts(table).len(), 3, "three data files");
-    let ranges = assert_planned_facts(&plan, table);
+    let facts = catalog_facts(&temp, table).await;
+    assert_eq!(facts.len(), 3, "three data files");
+    let ranges = assert_planned_facts(&temp, &plan, table).await;
     assert!(ranges > 3, "the planner split the files: {ranges} ranges");
-    let facts = catalog_facts(table);
-    let starts: Vec<Option<i64>> = facts.values().map(|f| f.row_id_start).collect();
+    let starts: Vec<Option<i64>> = facts.values().map(|f| f.0).collect();
     assert_eq!(starts, vec![Some(0), Some(100), Some(200)]);
-    let counts: Vec<Option<i64>> = facts.values().map(|f| f.record_count).collect();
+    let counts: Vec<Option<i64>> = facts.values().map(|f| f.1).collect();
     assert_eq!(counts, vec![Some(100); 3], "counts are before deletes");
+    let added: Vec<i64> = facts.values().map(|f| f.2.unwrap()).collect();
+    assert!(
+        added.windows(2).all(|pair| pair[0] < pair[1]),
+        "each file has the snapshot of its own write: {added:?}"
+    );
 }
 
 /// A scan that projects `rowid` reads each file with its `row_id_start`.
@@ -278,33 +324,36 @@ async fn a_rowid_scan_carries_the_catalogs_facts() {
         .scan(&ctx.state(), Some(&[0, rowid]), &[], None)
         .await
         .unwrap();
-    assert_planned_facts(&plan, as_ducklake(&table));
+    assert_planned_facts(&temp, &plan, as_ducklake(&table)).await;
 }
 
-/// A merged partial file read at a snapshot below its `partial_max` goes
-/// through the snapshot-filtered read path, and carries the facts the catalog
-/// records at that snapshot.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_partial_file_read_in_the_past_carries_the_catalogs_facts() {
-    let temp = TempDir::new().unwrap();
-    seed(&temp, vec![1, 2]).await;
-    append(&temp, vec![3, 4]).await;
-    let past = head(&temp).await;
-    append(&temp, vec![5, 6]).await;
-    merge(&temp).await;
+/// `main.t` with three files merged into one partial file. Returns the
+/// snapshot before the last of the three, at which a read sees four rows.
+async fn merged_partial_file(temp: &TempDir) -> i64 {
+    seed(temp, vec![1, 2]).await;
+    append(temp, vec![3, 4]).await;
+    let past = head(temp).await;
+    append(temp, vec![5, 6]).await;
+    merge(temp).await;
+    past
+}
 
-    let provider = Arc::new(SqliteMetadataProvider::new(&db_url(&temp)).await.unwrap());
+/// Read `main.t` at `past`, below the merged file's `partial_max`, and check
+/// the facts of the plan and the rows of the read.
+async fn assert_partial_file_read(temp: &TempDir, past: i64) {
+    let provider = Arc::new(SqliteMetadataProvider::new(&db_url(temp)).await.unwrap());
     let ctx = session(DuckLakeCatalog::with_snapshot(provider, past).unwrap());
     let table = table_of(&ctx).await;
-    let facts = catalog_facts(as_ducklake(&table));
+    let facts = catalog_facts(temp, as_ducklake(&table)).await;
     assert_eq!(facts.len(), 1, "one merged file: {facts:?}");
-    let merged = facts.values().next().unwrap();
+    let (_, _, begin_snapshot, partial_max) = *facts.values().next().unwrap();
     assert!(
-        merged.partial_max.is_some_and(|max| max > past),
-        "the merged file holds rows newer than the read: {merged:?}"
+        partial_max.is_some_and(|max| max > past),
+        "the merged file holds rows newer than the read: {facts:?}"
     );
+    assert_ne!(begin_snapshot, partial_max, "two distinct facts: {facts:?}");
     let plan = table.scan(&ctx.state(), None, &[], None).await.unwrap();
-    assert_planned_facts(&plan, as_ducklake(&table));
+    assert_planned_facts(temp, &plan, as_ducklake(&table)).await;
 
     let rows = datafusion::physical_plan::collect(plan, ctx.task_ctx())
         .await
@@ -313,4 +362,51 @@ async fn a_partial_file_read_in_the_past_carries_the_catalogs_facts() {
         .map(RecordBatch::num_rows)
         .sum::<usize>();
     assert_eq!(rows, 4, "the read sees the rows of its snapshot");
+}
+
+/// A merged partial file read at a snapshot below its `partial_max` goes
+/// through the snapshot-filtered read path, and carries the facts the catalog
+/// records at that snapshot.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_partial_file_read_in_the_past_carries_the_catalogs_facts() {
+    let temp = TempDir::new().unwrap();
+    let past = merged_partial_file(&temp).await;
+    assert_partial_file_read(&temp, past).await;
+}
+
+/// The same read of a partial file that has a name mapping. The scan plans
+/// such a file on its own, through a different builder.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_name_mapped_partial_file_carries_the_catalogs_facts() {
+    let temp = TempDir::new().unwrap();
+    let past = merged_partial_file(&temp).await;
+
+    let pool = SqlitePool::connect(&db_url(&temp)).await.unwrap();
+    sqlx::query(
+        "INSERT INTO ducklake_column_mapping(mapping_id, table_id, type) \
+         SELECT 7, table_id, 'map_by_name' FROM ducklake_data_file \
+         WHERE end_snapshot IS NULL",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO ducklake_name_mapping(\
+            mapping_id, column_id, source_name, target_field_id, parent_column, is_partition) \
+         SELECT 7, column_id, column_name, column_id, NULL, 0 FROM ducklake_column \
+         WHERE end_snapshot IS NULL",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let mapped =
+        sqlx::query("UPDATE ducklake_data_file SET mapping_id = 7 WHERE end_snapshot IS NULL")
+            .execute(&pool)
+            .await
+            .unwrap()
+            .rows_affected();
+    assert_eq!(mapped, 1, "the merged file has the mapping");
+    pool.close().await;
+
+    assert_partial_file_read(&temp, past).await;
 }

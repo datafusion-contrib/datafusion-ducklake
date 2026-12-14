@@ -2644,9 +2644,6 @@ impl DuckLakeTable {
         Ok((Arc::new(schema), mapped.names, constants))
     }
 
-    /// Build a DataFusion file descriptor and attach the catalog's file-level
-    /// statistics. `include_rowid` adds an unknown trailing statistic for an
-    /// embedded rowid column so the vector still matches the scan schema.
     /// A [`PartitionedFile`] for `file`: its resolved path, validated size, and
     /// the catalog's footer-size hint when it has one.
     fn partitioned_file(&self, file: &DuckLakeFileData) -> DataFusionResult<PartitionedFile> {
@@ -2669,6 +2666,9 @@ impl DuckLakeTable {
         Ok(pf)
     }
 
+    /// Build a DataFusion file descriptor and attach the catalog's file-level
+    /// statistics. `include_rowid` adds an unknown trailing statistic for an
+    /// embedded rowid column so the vector still matches the scan schema.
     fn partitioned_data_file(
         &self,
         table_file: &DuckLakeTableFile,
@@ -6035,12 +6035,13 @@ impl DuckLakeTable {
         let deleted_positions = self
             .deleted_positions_for_file(state, table_file, inlined_positions)
             .await?;
+        let file = self.planned_file(table_file)?;
         let scan: Arc<dyn ExecutionPlan> = if deleted_positions.is_empty() {
             let builder = self
                 .scan_config_builder(Arc::new(
                     self.create_parquet_source(state, read_schema.clone())?,
                 ))
-                .with_file_group(FileGroup::new(vec![self.planned_file(table_file)?]))
+                .with_file_group(FileGroup::new(vec![file]))
                 .with_projection_indices(Some(projection))?;
             DataSourceExec::from_data_source(builder.build())
         } else {
@@ -6053,7 +6054,7 @@ impl DuckLakeTable {
             let pos_index = proj.len() - 1;
             let builder = self
                 .scan_config_builder(Arc::new(self.create_parquet_source(state, table_schema)?))
-                .with_file_group(FileGroup::new(vec![self.planned_file(table_file)?]))
+                .with_file_group(FileGroup::new(vec![file]))
                 .with_projection_indices(Some(proj))?;
             let scan = DataSourceExec::from_data_source(builder.build());
             Arc::new(DeleteFilterExec::try_new(
