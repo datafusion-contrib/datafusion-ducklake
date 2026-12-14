@@ -1080,8 +1080,10 @@ catalog or stored in Parquet; each handles both as official DuckLake's SQL does.
   (`DELETE ... WHERE (k) IN (SELECT k FROM staged)`), `update_by_keys` gives each matched row its
   staged row's values, matched to the table's columns by name, and keeps its `rowid` (`MERGE ...
   WHEN MATCHED THEN UPDATE SET *`; of staged rows sharing a key, the last one's values win, as a
-  small `MERGE` source updates in source order, and the row counts once), and `upsert_by_keys`
-  deletes the matched rows and appends every staged row in one snapshot. Matches come from
+  small `MERGE` source updates in source order, and the row counts once), `upsert_by_keys`
+  deletes the matched rows and appends every staged row in one snapshot, and
+  `delete_keys_and_append` deletes the rows matching one staged batch of keys and appends
+  another of rows in one snapshot (`DELETE` then `INSERT` in one transaction). Matches come from
   Parquet files, pruned by the catalog statistics of the key columns and read `concurrency` files
   at a time, and from inlined rows. Deletions are recorded as a SQL `DELETE` records them, new
   rows inlined or written as a SQL `INSERT` or `UPDATE` writes them, and the commit runs the

@@ -1264,3 +1264,97 @@ async fn measure_rowid_lookup_on_a_merged_file() {
         got.rows_decoded
     );
 }
+
+/// The deletions feed reads a few deleted rows of a file with a page index
+/// through their pages, not their whole row groups. One row of every row
+/// group is deleted, so skipping row groups alone would read the whole
+/// file: the feed returns each deleted row with its `rowid` and values, and
+/// fetches under half of what a scan of the table fetches. (The rest of its
+/// bytes are the footer, the page index and the delete file.)
+#[tokio::test(flavor = "multi_thread")]
+async fn the_deletions_feed_reads_only_the_pages_it_needs() {
+    // One file of 200,000 rows: 25 row groups of 8,192 rows, pages of 1,024.
+    let lake = Lake::new(0).await;
+    lake.insert(0, 200_000).await;
+    let before = lake.head();
+    assert_eq!(files(&lake, before).await.0, 1, "one data file");
+    // The file starts at rowid 0, so a rowid is its row's position: one row
+    // in each row group, at a page the others' do not share.
+    let rowids: Vec<i64> = (0..25).map(|group| group * 8_192 + 100).collect();
+    let list = rowids
+        .iter()
+        .map(i64::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+
+    // The deleted rows as a scan of the table gave them before the delete.
+    let rows_of = |batches: Vec<RecordBatch>| {
+        let mut rows: Vec<Vec<String>> = batches
+            .iter()
+            .flat_map(|batch| {
+                (0..batch.num_rows()).map(move |row| {
+                    batch
+                        .columns()
+                        .iter()
+                        .map(|column| cell(column.as_ref(), row))
+                        .collect()
+                })
+            })
+            .collect();
+        rows.sort_by_key(|row: &Vec<String>| row[0].parse::<i64>().unwrap());
+        rows
+    };
+    let expected = rows_of(
+        reader(&lake.provider, before)
+            .await
+            .ctx
+            .sql(&format!(
+                "SELECT rowid, id, k, v, p FROM lake.main.t WHERE rowid IN ({list})"
+            ))
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap(),
+    );
+    assert_eq!(expected.len(), rowids.len());
+
+    let (ctx, table) = lake.writable().await;
+    let result = table.delete_rowids(&ctx.state(), &rowids).await.unwrap();
+    assert_eq!(result.rows_deleted, 25);
+    let head = lake.head();
+
+    // The feed, read through a store that counts the bytes it fetches.
+    let feed = reader(&lake.provider, head).await;
+    datafusion_ducklake::register_ducklake_functions(&feed.ctx, Arc::clone(&lake.provider));
+    feed.store.take();
+    let batches = feed
+        .ctx
+        .sql(&format!(
+            "SELECT rowid, id, k, v, p FROM ducklake_table_deletions('main.t', {before}, {head})"
+        ))
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    let feed_bytes = feed.store.take();
+    assert_eq!(rows_of(batches), expected);
+
+    // A scan of the table, in a session of its own, so it reads every
+    // footer as the feed did.
+    let scan = reader(&lake.provider, head).await;
+    scan.store.take();
+    scan.ctx
+        .sql("SELECT id, k, v, p FROM lake.main.t")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    let scan_bytes = scan.store.take();
+    assert!(
+        feed_bytes * 2 < scan_bytes,
+        "the feed fetched {feed_bytes} bytes, a scan of the table {scan_bytes}"
+    );
+}

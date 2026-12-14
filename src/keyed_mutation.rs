@@ -1207,6 +1207,10 @@ impl<'a> KeyedMutation<'a> {
     /// `rows` missing from `keys` adds a row without deleting one. When
     /// nothing matches and `rows` is empty, nothing is committed and
     /// `snapshot_id` is `None`.
+    ///
+    /// Unlike the other keyed mutations, this one has no `_from` form: it
+    /// takes both batches held, so what it holds grows with them rather than
+    /// staying within [`KeyedMutationOptions`].
     pub async fn delete_keys_and_append(
         self,
         state: &dyn Session,

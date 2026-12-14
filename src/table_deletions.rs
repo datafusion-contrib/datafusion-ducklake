@@ -59,6 +59,7 @@ use crate::metadata_provider::{
 };
 use crate::path_resolver::resolve_path;
 use crate::row_id::{SNAPSHOT_ID_PARQUET_FIELD_ID, positional_table_schema_reserving};
+use crate::rowid_lookup::{position_runs, runs_selection, runs_selector_count};
 use crate::table::{
     ParquetFileLayout, apply_name_mapping_to_layout, cached_parquet_reader_factory,
     delete_file_schema, metadata_size_hint, read_parquet_file_layout, read_parquet_footer_facts,
@@ -1290,34 +1291,14 @@ impl DeletedPositions {
     fn deleted_runs(&self) -> impl Iterator<Item = (i64, i64)> + '_ {
         let mut plain = self.positions.iter().copied().peekable();
         let mut dated = self.dated.iter().map(|&(position, _)| position).peekable();
-        let mut merged =
-            std::iter::from_fn(
-                move || match (plain.peek().copied(), dated.peek().copied()) {
-                    (Some(p), Some(d)) if p <= d => {
-                        plain.next();
-                        if p == d {
-                            dated.next();
-                        }
-                        Some(p)
-                    },
-                    (_, Some(_)) => dated.next(),
-                    (Some(_), None) => plain.next(),
-                    (None, None) => None,
-                },
-            )
-            .peekable();
-        std::iter::from_fn(move || {
-            let first = merged.next()?;
-            let mut last = first;
-            while let Some(&next) = merged.peek() {
-                if next > last.saturating_add(1) {
-                    break;
-                }
-                last = next;
-                merged.next();
+        position_runs(std::iter::from_fn(move || {
+            match (plain.peek().copied(), dated.peek().copied()) {
+                (Some(p), Some(d)) if p <= d => plain.next(),
+                (_, Some(_)) => dated.next(),
+                (Some(_), None) => plain.next(),
+                (None, None) => None,
             }
-            Some((first, last))
-        })
+        }))
     }
 
     /// A selection of just the deleted positions of a file of `rows` rows, so
@@ -1339,13 +1320,11 @@ impl DeletedPositions {
             return Ok(None);
         }
         // Count first, so the selectors are allocated once, at their size.
-        let (mut deleted, mut selectors, mut at) = (0i64, 0usize, 0i64);
+        let mut deleted = 0i64;
         let mut bounds = None;
         for (first, last) in self.deleted_runs() {
             bounds.get_or_insert((first, last)).1 = last;
             deleted += last - first + 1;
-            selectors += usize::from(first > at) + 1;
-            at = last + 1;
         }
         let Some((first, last)) = bounds else {
             return Ok(None);
@@ -1353,7 +1332,7 @@ impl DeletedPositions {
         if first < 0 || last >= rows || deleted > rows / 8 {
             return Ok(None);
         }
-        selectors += usize::from(rows > at);
+        let selectors = runs_selector_count(self.deleted_runs(), rows);
 
         // The selectors and the copy `RowSelection` collects them into are
         // reserved before either is allocated; the selectors' vector is
@@ -1363,20 +1342,7 @@ impl DeletedPositions {
             .lock()
             .unwrap()
             .try_grow(bytes.saturating_mul(2))?;
-        let mut runs = Vec::with_capacity(selectors);
-        let mut at = 0i64;
-        for (first, last) in self.deleted_runs() {
-            if first > at {
-                runs.push(RowSelector::skip((first - at) as usize));
-            }
-            runs.push(RowSelector::select((last - first + 1) as usize));
-            at = last + 1;
-        }
-        if rows > at {
-            runs.push(RowSelector::skip((rows - at) as usize));
-        }
-        debug_assert_eq!(runs.len(), selectors);
-        let selection = RowSelection::from(runs);
+        let selection = runs_selection(self.deleted_runs(), rows, selectors);
         reservation.lock().unwrap().shrink(bytes);
         Ok(Some(selection))
     }
