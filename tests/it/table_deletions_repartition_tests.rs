@@ -8,17 +8,28 @@
 //! scans (no special settings needed), sending the delete-position set to one
 //! partition and the matching data batches to others — deletions were silently
 //! missed, and positions matched in the wrong partition emitted the wrong
-//! row's content. All tests here FAIL on the pre-fix code.
+//! row's content. Tests 1-4 FAIL on the pre-fix code. Test 5 checks that a
+//! few deleted rows are read without reading the whole file.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use arrow::array::{Int32Array, Int64Array, StringArray};
+use async_trait::async_trait;
+use bytes::Bytes;
 use datafusion::config::ConfigOptions;
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
 use datafusion::prelude::*;
 use datafusion_ducklake::{DuckdbMetadataProvider, register_ducklake_functions};
+use futures::stream::BoxStream;
+use object_store::local::LocalFileSystem;
+use object_store::path::Path as ObjectPath;
+use object_store::{
+    CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
+    PutMultipartOptions, PutOptions, PutPayload, PutResult,
+};
 use tempfile::TempDir;
 
 /// Rows-per-file large enough to span many record batches and several Parquet
@@ -175,5 +186,188 @@ async fn deletions_without_rowid_projection() -> DataFusionResult<()> {
         }
     }
     assert_eq!(ids, vec![300_005]);
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// 5. A few deleted rows read only the row groups that hold them; many deleted
+//    rows read the whole file.
+// ---------------------------------------------------------------------------
+
+/// Counts the bytes fetched from each object.
+#[derive(Debug, Default)]
+struct ByteCountingStore {
+    inner: LocalFileSystem,
+    fetched: Mutex<BTreeMap<ObjectPath, u64>>,
+}
+
+impl ByteCountingStore {
+    fn count(&self, location: &ObjectPath, bytes: u64) {
+        *self
+            .fetched
+            .lock()
+            .unwrap()
+            .entry(location.clone())
+            .or_default() += bytes;
+    }
+
+    /// `(bytes fetched, file size)` of the one data file read (delete files
+    /// excluded).
+    fn data_file_read(&self) -> (u64, u64) {
+        let fetched = self.fetched.lock().unwrap();
+        let data: Vec<_> = fetched
+            .iter()
+            .filter(|(path, _)| !path.as_ref().ends_with("-delete.parquet"))
+            .collect();
+        assert_eq!(data.len(), 1, "one data file read, got {data:?}");
+        let (path, &bytes) = data[0];
+        let size = std::fs::metadata(format!("/{path}")).unwrap().len();
+        (bytes, size)
+    }
+}
+
+impl std::fmt::Display for ByteCountingStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "ByteCountingStore({})", self.inner)
+    }
+}
+
+#[async_trait]
+impl ObjectStore for ByteCountingStore {
+    async fn put_opts(
+        &self,
+        location: &ObjectPath,
+        payload: PutPayload,
+        opts: PutOptions,
+    ) -> object_store::Result<PutResult> {
+        self.inner.put_opts(location, payload, opts).await
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        location: &ObjectPath,
+        opts: PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn MultipartUpload>> {
+        self.inner.put_multipart_opts(location, opts).await
+    }
+
+    async fn get_opts(
+        &self,
+        location: &ObjectPath,
+        options: GetOptions,
+    ) -> object_store::Result<GetResult> {
+        let head = options.head;
+        let result = self.inner.get_opts(location, options).await?;
+        if !head {
+            self.count(location, result.range.end - result.range.start);
+        }
+        Ok(result)
+    }
+
+    async fn get_ranges(
+        &self,
+        location: &ObjectPath,
+        ranges: &[Range<u64>],
+    ) -> object_store::Result<Vec<Bytes>> {
+        self.count(location, ranges.iter().map(|r| r.end - r.start).sum());
+        self.inner.get_ranges(location, ranges).await
+    }
+
+    fn delete_stream(
+        &self,
+        locations: BoxStream<'static, object_store::Result<ObjectPath>>,
+    ) -> BoxStream<'static, object_store::Result<ObjectPath>> {
+        self.inner.delete_stream(locations)
+    }
+
+    fn list(
+        &self,
+        prefix: Option<&ObjectPath>,
+    ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        self.inner.list(prefix)
+    }
+
+    async fn list_with_delimiter(
+        &self,
+        prefix: Option<&ObjectPath>,
+    ) -> object_store::Result<ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+
+    async fn copy_opts(
+        &self,
+        from: &ObjectPath,
+        to: &ObjectPath,
+        options: CopyOptions,
+    ) -> object_store::Result<()> {
+        self.inner.copy_opts(from, to, options).await
+    }
+}
+
+/// One 600k-row file of `(id, payload)`, the payload an md5 so it does not
+/// compress, then `DELETE … WHERE {predicate}`. Returns the number deleted.
+fn build_payload_catalog(path: &Path, predicate: &str) -> DataFusionResult<i64> {
+    let conn = duckdb::Connection::open_in_memory().map_err(box_err)?;
+    crate::common::ensure_ducklake_installed();
+    conn.execute("LOAD ducklake;", []).map_err(box_err)?;
+    crate::common::attach_catalog_without_inlining(&conn, path, "c").map_err(box_err)?;
+    conn.execute("CREATE TABLE c.t(id INTEGER, payload VARCHAR);", [])
+        .map_err(box_err)?;
+    conn.execute(
+        &format!("INSERT INTO c.t SELECT i, md5(i::VARCHAR) FROM range(0, {BIG}) t(i);"),
+        [],
+    )
+    .map_err(box_err)?;
+    conn.execute(&format!("DELETE FROM c.t WHERE {predicate};"), [])
+        .map_err(box_err)
+        .map(|deleted| deleted as i64)
+}
+
+/// The deletions feed of the catalog at `path`, read through a store that
+/// counts bytes: the number of deleted rows, and the store.
+async fn counted_deletions(path: &Path) -> DataFusionResult<(usize, Arc<ByteCountingStore>)> {
+    let store = Arc::new(ByteCountingStore::default());
+    let ctx = SessionContext::new();
+    ctx.runtime_env().register_object_store(
+        &url::Url::parse("file://").map_err(box_err)?,
+        Arc::clone(&store) as Arc<dyn ObjectStore>,
+    );
+    let provider =
+        Arc::new(DuckdbMetadataProvider::new(path.to_str().expect("utf8 path")).map_err(box_err)?);
+    register_ducklake_functions(&ctx, provider);
+    let batches = ctx
+        .sql("SELECT id, payload FROM ducklake_table_deletions('main.t', 0, 3)")
+        .await?
+        .collect()
+        .await?;
+    let rows = batches.iter().map(|b| b.num_rows()).sum();
+    Ok((rows, store))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn few_deletions_read_only_their_row_groups() -> DataFusionResult<()> {
+    let temp = TempDir::new().map_err(box_err)?;
+
+    // One deleted row, in the third of five row groups.
+    let sparse = temp.path().join("sparse.ducklake");
+    assert_eq!(build_payload_catalog(&sparse, "id = 300005")?, 1);
+    let (rows, store) = counted_deletions(&sparse).await?;
+    assert_eq!(rows, 1);
+    let (fetched, size) = store.data_file_read();
+    assert!(
+        fetched * 2 < size,
+        "one deleted row fetched {fetched} of the data file's {size} bytes"
+    );
+
+    // A quarter of the rows deleted, above the 1-in-8 cutoff: the whole file.
+    let dense = temp.path().join("dense.ducklake");
+    assert_eq!(build_payload_catalog(&dense, "id % 4 = 0")?, BIG / 4);
+    let (rows, store) = counted_deletions(&dense).await?;
+    assert_eq!(rows as i64, BIG / 4);
+    let (fetched, size) = store.data_file_read();
+    assert!(
+        fetched * 4 > size * 3,
+        "a quarter deleted fetched only {fetched} of the data file's {size} bytes"
+    );
     Ok(())
 }

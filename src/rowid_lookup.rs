@@ -46,19 +46,62 @@ pub(crate) fn positions_selection(positions: &HashSet<i64>, rows: i64) -> RowSel
         .filter(|p| (0..rows).contains(p))
         .collect();
     sorted.sort_unstable();
-    let mut selectors = Vec::with_capacity(sorted.len() * 2 + 1);
-    let mut at = 0i64;
-    for position in sorted {
-        if position > at {
-            selectors.push(RowSelector::skip((position - at) as usize));
+    let runs = || position_runs(sorted.iter().copied());
+    runs_selection(runs(), rows, runs_selector_count(runs(), rows))
+}
+
+/// Sorted positions as inclusive runs `(first, last)` of consecutive
+/// positions, a position given more than once counted once.
+pub(crate) fn position_runs(sorted: impl Iterator<Item = i64>) -> impl Iterator<Item = (i64, i64)> {
+    let mut sorted = sorted.peekable();
+    std::iter::from_fn(move || {
+        let first = sorted.next()?;
+        let mut last = first;
+        while let Some(&next) = sorted.peek() {
+            if next > last.saturating_add(1) {
+                break;
+            }
+            last = next;
+            sorted.next();
         }
-        selectors.push(RowSelector::select(1));
-        at = position + 1;
+        Some((first, last))
+    })
+}
+
+/// How many selectors [`runs_selection`] makes of `runs` in a file of `rows`
+/// rows.
+pub(crate) fn runs_selector_count(runs: impl Iterator<Item = (i64, i64)>, rows: i64) -> usize {
+    let (mut selectors, mut at) = (0usize, 0i64);
+    for (first, last) in runs {
+        selectors += usize::from(first > at) + 1;
+        at = last + 1;
+    }
+    selectors + usize::from(rows > at)
+}
+
+/// A selection of a file of `rows` rows that reads `runs`, as
+/// [`position_runs`] gives them and all within the file, and skips every
+/// other row. `selectors` is their [`runs_selector_count`], so the selectors
+/// are allocated once, at their size.
+pub(crate) fn runs_selection(
+    runs: impl Iterator<Item = (i64, i64)>,
+    rows: i64,
+    selectors: usize,
+) -> RowSelection {
+    let mut out = Vec::with_capacity(selectors);
+    let mut at = 0i64;
+    for (first, last) in runs {
+        if first > at {
+            out.push(RowSelector::skip((first - at) as usize));
+        }
+        out.push(RowSelector::select((last - first + 1) as usize));
+        at = last + 1;
     }
     if rows > at {
-        selectors.push(RowSelector::skip((rows - at) as usize));
+        out.push(RowSelector::skip((rows - at) as usize));
     }
-    selectors.into()
+    debug_assert_eq!(out.len(), selectors);
+    out.into()
 }
 
 /// Options for [`DuckLakeTable::read_columns_by_rowid_with`].

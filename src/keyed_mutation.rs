@@ -1196,6 +1196,55 @@ impl<'a> KeyedMutation<'a> {
             .await
     }
 
+    /// Delete every row whose key equals the key of a row of `keys`, and
+    /// append every row of `rows`, in one snapshot: [`Self::upsert_by_keys`]
+    /// for when the rows to delete are not only the ones `rows` replaces,
+    /// such as a materialized view whose changed rows are partly removed
+    /// and partly rewritten. `keys` needs only the key columns, found by
+    /// name, as [`Self::delete_by_keys`] takes them; `rows` must carry every
+    /// column of the table and is laid out as [`Self::upsert_by_keys`] lays
+    /// it out. The rows of `rows` are appended whatever their keys: a key of
+    /// `rows` missing from `keys` adds a row without deleting one. When
+    /// nothing matches and `rows` is empty, nothing is committed and
+    /// `snapshot_id` is `None`.
+    ///
+    /// Unlike the other keyed mutations, this one has no `_from` form: it
+    /// takes both batches held, so what it holds grows with them rather than
+    /// staying within [`KeyedMutationOptions`].
+    pub async fn delete_keys_and_append(
+        self,
+        state: &dyn Session,
+        keys: Vec<RecordBatch>,
+        rows: Vec<RecordBatch>,
+    ) -> crate::Result<KeyedMutationResult> {
+        let context = self.context(state)?;
+        let keys = context.conform(&keys, &context.key_indices, false)?;
+        let all: Vec<usize> = (0..context.physical_schema.fields().len()).collect();
+        let rows = context.conform(&rows, &all, true)?;
+        let rows_inserted: u64 = rows.iter().map(|batch| batch.num_rows() as u64).sum();
+        let mut matched = Matched::held(state);
+        if keys.iter().any(|batch| batch.num_rows() > 0) {
+            self.match_chunk(&context, state, &keys, &mut matched)
+                .await?;
+        }
+        if rows_inserted == 0 {
+            return self.delete_matched(&context, state, matched, true).await;
+        }
+        let data = context
+            .table_writer
+            .stage_inserted_rows(
+                &context.schema_name,
+                &context.table_name,
+                &context.physical_schema,
+                context.base_snapshot,
+                &context.insert_layout,
+                rows,
+            )
+            .await?;
+        self.upsert_matched(&context, state, matched, data, rows_inserted)
+            .await
+    }
+
     /// Record the deletion of the rows `matched` logs and commit it with
     /// `data`, the `rows_inserted` appended rows.
     async fn upsert_matched(

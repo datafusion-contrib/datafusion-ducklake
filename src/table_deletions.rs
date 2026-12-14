@@ -28,16 +28,18 @@ use arrow::compute::take;
 use arrow::datatypes::{DataType, Field, FieldRef, Schema, SchemaRef};
 use async_trait::async_trait;
 use datafusion::catalog::Session;
-use datafusion::common::tree_node::TreeNodeRecursion;
+use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{Result as DataFusionResult, ScalarValue};
 use datafusion::datasource::listing::PartitionedFile;
-use datafusion::datasource::physical_plan::{FileGroup, FileScanConfigBuilder};
+use datafusion::datasource::physical_plan::parquet::ParquetRowSelection;
+use datafusion::datasource::physical_plan::{FileGroup, FileScanConfig, FileScanConfigBuilder};
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::datasource::{TableProvider, TableType};
 use datafusion::error::DataFusionError;
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use datafusion::execution::object_store::ObjectStoreUrl;
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
+use datafusion::parquet::arrow::arrow_reader::{RowSelection, RowSelector};
 use datafusion::physical_expr::expressions::{Column, Literal};
 use datafusion::physical_expr::{EquivalenceProperties, PhysicalExpr};
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType, reset_plan_states};
@@ -57,6 +59,7 @@ use crate::metadata_provider::{
 };
 use crate::path_resolver::resolve_path;
 use crate::row_id::{SNAPSHOT_ID_PARQUET_FIELD_ID, positional_table_schema_reserving};
+use crate::rowid_lookup::{position_runs, runs_selection, runs_selector_count};
 use crate::table::{
     ParquetFileLayout, apply_name_mapping_to_layout, cached_parquet_reader_factory,
     delete_file_schema, metadata_size_hint, read_parquet_file_layout, read_parquet_footer_facts,
@@ -1282,6 +1285,127 @@ impl DeletedPositions {
     pub(crate) fn is_empty(&self) -> bool {
         self.all_below.is_none_or(|n| n <= 0) && self.positions.is_empty() && self.dated.is_empty()
     }
+
+    /// The deleted positions of both lists in order, each once, as inclusive
+    /// runs `(first, last)` of consecutive positions. Allocates nothing.
+    fn deleted_runs(&self) -> impl Iterator<Item = (i64, i64)> + '_ {
+        let mut plain = self.positions.iter().copied().peekable();
+        let mut dated = self.dated.iter().map(|&(position, _)| position).peekable();
+        position_runs(std::iter::from_fn(move || {
+            match (plain.peek().copied(), dated.peek().copied()) {
+                (Some(p), Some(d)) if p <= d => plain.next(),
+                (_, Some(_)) => dated.next(),
+                (Some(_), None) => plain.next(),
+                (None, None) => None,
+            }
+        }))
+    }
+
+    /// A selection of just the deleted positions of a file of `rows` rows, so
+    /// the Parquet reader skips the row groups, and with a page index the
+    /// pages, that hold none of them. `None` (read the whole file) for a
+    /// whole-file delete, when a position falls outside the file, or when
+    /// more than 1 row in 8 is deleted, where skipping saves little.
+    ///
+    /// The selection is charged to `reservation` before it is allocated and
+    /// stays charged, as the scan holds it until the read ends. A selection
+    /// too large for the pool fails the read with a resources error, as the
+    /// position sets do.
+    pub(crate) fn row_selection(
+        &self,
+        rows: i64,
+        reservation: &Mutex<MemoryReservation>,
+    ) -> DataFusionResult<Option<RowSelection>> {
+        if self.all_below.is_some() || rows <= 0 {
+            return Ok(None);
+        }
+        // Count first, so the selectors are allocated once, at their size.
+        let mut deleted = 0i64;
+        let mut bounds = None;
+        for (first, last) in self.deleted_runs() {
+            bounds.get_or_insert((first, last)).1 = last;
+            deleted += last - first + 1;
+        }
+        let Some((first, last)) = bounds else {
+            return Ok(None);
+        };
+        if first < 0 || last >= rows || deleted > rows / 8 {
+            return Ok(None);
+        }
+        let selectors = runs_selector_count(self.deleted_runs(), rows);
+
+        // The selectors and the copy `RowSelection` collects them into are
+        // reserved before either is allocated; the selectors' vector is
+        // released once it is collected.
+        let bytes = selectors.saturating_mul(size_of::<RowSelector>());
+        reservation
+            .lock()
+            .unwrap()
+            .try_grow(bytes.saturating_mul(2))?;
+        let selection = runs_selection(self.deleted_runs(), rows, selectors);
+        reservation.lock().unwrap().shrink(bytes);
+        Ok(Some(selection))
+    }
+}
+
+/// `plan` with the one file of its one Parquet scan reading only
+/// `selection`, which is moved into the file rather than copied. The
+/// position column the scan appends is the reader's row number, which stays
+/// the row's physical position when rows are skipped.
+fn with_row_selection(
+    plan: &Arc<dyn ExecutionPlan>,
+    selection: RowSelection,
+) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
+    let mut selection = Some(selection);
+    let mut scans = 0;
+    let plan = Arc::clone(plan)
+        .transform_down(|node| {
+            let Some(exec) = node.as_ref().downcast_ref::<DataSourceExec>() else {
+                return Ok(Transformed::no(node));
+            };
+            let Some(config) = exec.data_source().as_ref().downcast_ref::<FileScanConfig>() else {
+                return Ok(Transformed::no(node));
+            };
+            let mut config = config.clone();
+            let mut files = 0;
+            config.file_groups = config
+                .file_groups
+                .iter()
+                .map(|group| {
+                    FileGroup::new(
+                        group
+                            .files()
+                            .iter()
+                            .map(|file| {
+                                files += 1;
+                                match selection.take() {
+                                    Some(selection) => file
+                                        .clone()
+                                        .with_extension(ParquetRowSelection::new(selection)),
+                                    None => file.clone(),
+                                }
+                            })
+                            .collect(),
+                    )
+                })
+                .collect();
+            if files != 1 {
+                return Err(DataFusionError::Internal(format!(
+                    "deletions data-file scan: expected one file to select from, found {files}"
+                )));
+            }
+            scans += 1;
+            Ok(Transformed::yes(
+                DataSourceExec::from_data_source(config) as Arc<dyn ExecutionPlan>
+            ))
+        })?
+        .data;
+    if scans != 1 {
+        return Err(DataFusionError::Internal(format!(
+            "deletions data-file scan: expected one parquet scan to select from, found {scans}"
+        )));
+    }
+    Ok(plan)
 }
 
 /// Builds one data file's [`DeletedPositions`], charging what it holds to a
@@ -1565,7 +1689,12 @@ impl DeletionRead {
                  file, found {partitions}"
             )));
         }
-        let data = reset_plan_states(Arc::clone(&scan.data_scan))?.execute(0, context)?;
+        // Read only the deleted rows' row groups and pages when they are few.
+        let data_scan = match deleted.row_selection(source.layout.row_count, &reservation)? {
+            Some(selection) => with_row_selection(&scan.data_scan, selection)?,
+            None => Arc::clone(&scan.data_scan),
+        };
+        let data = reset_plan_states(data_scan)?.execute(0, context)?;
         let read = Arc::clone(&self);
         Ok(data
             .try_filter_map(move |batch| {
@@ -1663,6 +1792,135 @@ mod tests {
     use crate::test_alloc::{BudgetPool, measure};
     use arrow::array::StringArray;
     use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+
+    /// A deletions read selects the deleted positions, from both position
+    /// lists, as merged runs, and reads whole files when selecting cannot
+    /// help or would be wrong.
+    #[test]
+    fn row_selection_selects_only_the_deleted_positions() {
+        let charged = reservation(Arc::new(BudgetPool::default()) as _);
+        let deleted = |all_below, positions, dated| DeletedPositions {
+            all_below,
+            positions,
+            dated,
+            except: Vec::new(),
+        };
+        let runs = |selection: RowSelection| -> Vec<(bool, usize)> {
+            Vec::<RowSelector>::from(selection)
+                .into_iter()
+                .map(|selector| (selector.skip, selector.row_count))
+                .collect()
+        };
+        let selection = deleted(None, vec![10, 11, 12, 50], vec![(13, 7), (90, 7)])
+            .row_selection(100, &charged)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            runs(selection),
+            [(true, 10), (false, 4), (true, 36), (false, 1), (true, 39), (false, 1), (true, 9)],
+            "adjacent positions form one run, and the file's tail is skipped"
+        );
+        let selection = deleted(None, vec![0, 5], vec![(5, 3), (99, 3)])
+            .row_selection(100, &charged)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            runs(selection),
+            [(false, 1), (true, 4), (false, 1), (true, 93), (false, 1)],
+            "the first and last rows, and a position in both lists once"
+        );
+
+        let whole = [
+            (
+                deleted(Some(10), vec![], vec![]),
+                100,
+                "a whole-file delete",
+            ),
+            (deleted(None, vec![], vec![]), 100, "no position"),
+            (
+                deleted(None, vec![100], vec![]),
+                100,
+                "a position past the file",
+            ),
+            (deleted(None, vec![-1], vec![]), 100, "a negative position"),
+            (
+                deleted(None, (0..13).collect(), vec![]),
+                100,
+                "over 1 row in 8",
+            ),
+            (deleted(None, vec![0], vec![]), 0, "an empty file"),
+        ];
+        for (positions, rows, case) in whole {
+            assert!(
+                positions.row_selection(rows, &charged).unwrap().is_none(),
+                "{case}"
+            );
+        }
+        let dense_enough = deleted(None, (0..12).map(|p| p * 8).collect(), vec![]);
+        assert!(
+            dense_enough.row_selection(100, &charged).unwrap().is_some(),
+            "1 row in 8 still selects"
+        );
+    }
+
+    /// A deletions read's row selection is reserved before it is allocated,
+    /// stays charged while the scan holds it, and a pool too small for it
+    /// refuses it.
+    #[test]
+    fn row_selection_is_reserved_before_it_is_allocated() {
+        // Scattered positions at the 1-in-8 cutoff, half of them dated and a
+        // tenth in both lists: the most selectors a file of `rows` can need.
+        let rows = 800_000i64;
+        let deleted = DeletedPositions {
+            all_below: None,
+            positions: (0..rows / 8)
+                .filter(|i| i % 2 == 0)
+                .map(|i| i * 8)
+                .collect(),
+            dated: (0..rows / 8)
+                .filter(|i| i % 2 == 1 || i % 10 == 0)
+                .map(|i| (i * 8, 3))
+                .collect(),
+            except: Vec::new(),
+        };
+        let budget = Arc::new(BudgetPool::default());
+        let charged = reservation(Arc::clone(&budget) as _);
+        let (selection, measured) = measure(|| deleted.row_selection(rows, &charged).unwrap());
+        let selection = selection.expect("at the cutoff, a selection");
+        assert!(
+            measured.excess <= 0,
+            "allocated {} bytes beyond the reservation (peak {} allocated, {} reserved)",
+            measured.excess,
+            measured.peak,
+            budget.peak()
+        );
+        let selectors: Vec<RowSelector> = selection.clone().into();
+        // Every position isolated, the first at row 0: a select per position,
+        // a skip between each two, and the tail skipped.
+        assert_eq!(selectors.len(), 2 * (rows as usize / 8));
+        assert_eq!(
+            selectors.iter().map(|s| s.row_count).sum::<usize>(),
+            rows as usize
+        );
+        assert_eq!(
+            charged.lock().unwrap().size(),
+            selectors.len() * size_of::<RowSelector>(),
+            "the selection stays charged while the scan holds it"
+        );
+        assert!(
+            budget.peak() <= 2 * measured.peak + 4096,
+            "reserved {} for a peak of {} allocated",
+            budget.peak(),
+            measured.peak
+        );
+
+        // A pool one byte short of the reservation's peak refuses it.
+        let short = reservation(Arc::new(GreedyMemoryPool::new(budget.peak() - 1)));
+        assert!(matches!(
+            deleted.row_selection(rows, &short),
+            Err(DataFusionError::ResourcesExhausted(_))
+        ));
+    }
 
     /// A delete file batch: `(file_path, pos)`, plus each position's snapshot
     /// when `snapshots` is given.
