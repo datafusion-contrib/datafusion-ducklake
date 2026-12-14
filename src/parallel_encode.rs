@@ -837,7 +837,8 @@ fn encode_row_group(
     encoding: &GroupEncoding,
     batches: &[RecordBatch],
 ) -> Result<(Vec<ArrowColumnChunk>, WrittenLeafStats, usize)> {
-    let props = props_for_row_group(&encoding.base, batches)?;
+    // Each row group's properties are its own.
+    let props = props_for_row_group(&encoding.base, batches, true)?;
     // A writer over nothing gives the column writers for these properties;
     // the chunks they close are appended to the real file.
     let (_, factory) = ArrowWriter::try_new(std::io::sink(), encoding.schema.clone(), Some(props))?

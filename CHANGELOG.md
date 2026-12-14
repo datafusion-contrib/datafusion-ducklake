@@ -94,6 +94,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A row group's bloom filters are sized for its distinct values, as DuckDB sizes them, not for a
+  full row group's: writing a few rows no longer holds about 256 KiB per low-cardinality column.
 - A keyed mutation also charges to the session's memory pool what it holds while it matches the
   table: each scan batch it reads, while it is matched; each batch's matching positions (and an
   update's new versions) until they are logged (and written); an update's existing deletions and
