@@ -99,7 +99,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - On PostgreSQL multicatalog, a `DELETE`/`UPDATE` that rewrites a delete file no longer runs out of
-  retries while other tables or catalogs commit; other backends back off before re-dating. (#471)
+  retries while other tables or catalogs commit. (#471)
 - A row group's bloom filters are sized for its distinct values, as DuckDB sizes them, not for a
   full row group's: writing a few rows no longer holds about 256 KiB per low-cardinality column.
 - A keyed mutation also charges to the session's memory pool what it holds while it matches the

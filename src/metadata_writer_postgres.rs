@@ -10247,10 +10247,14 @@ impl PostgresMetadataWriter {
                 .fetch_one(&mut *tx)
                 .await?
             },
+            // `NOW()` is when the transaction began, which for a reservation
+            // is before the caller wrote its files: the snapshot is timed
+            // when it commits instead.
             Some(reserved) => {
                 sqlx::query_scalar(
                     "INSERT INTO ducklake_snapshot (snapshot_id, snapshot_time, schema_version)
-                     OVERRIDING SYSTEM VALUE VALUES ($1, NOW(), 0) RETURNING snapshot_id",
+                     OVERRIDING SYSTEM VALUE VALUES ($1, clock_timestamp(), 0)
+                     RETURNING snapshot_id",
                 )
                 .bind(reserved)
                 .fetch_one(&mut *tx)

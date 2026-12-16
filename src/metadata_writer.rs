@@ -5676,6 +5676,12 @@ pub trait MetadataWriter: Send + Sync + std::fmt::Debug {
     /// while the caller writes the files, so the caller reads no catalog
     /// metadata through this writer in the meantime.
     ///
+    /// Other commits to the catalog wait for the lock meanwhile, up to the
+    /// writer's lock timeout. A commit that waits for it blocks its thread, so
+    /// on a `current_thread` runtime one made by another task of the same
+    /// runtime also stops the uploads it waits for, until its lock timeout
+    /// fails it.
+    ///
     /// Default: `None`. The commit then retries by re-dating to
     /// [`Self::next_snapshot_id`], which another commit can still take first.
     fn reserve_commit_snapshot(&self) -> Result<Option<Box<dyn ReservedCommitSnapshot + '_>>> {

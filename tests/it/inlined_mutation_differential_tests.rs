@@ -4027,13 +4027,13 @@ pub(crate) mod redate {
             );
         }
 
-        /// Another catalog of the store takes a snapshot id while each
-        /// delete file of a `DELETE` uploads, and another table of the same
-        /// catalog commits from the first re-upload on. The first attempt
-        /// loses its date. The retry locks the catalog and draws its id before
-        /// it uploads, so the second attempt commits, and the same catalog's
-        /// commit lands after it. Before the fix, every attempt lost its id to
-        /// the other catalog until the retries ran out (#471).
+        /// While each delete file of a `DELETE` uploads, another catalog of
+        /// the store and another table of the statement's own catalog both
+        /// commit, as on a busy store. The first attempt loses its date. The
+        /// retry locks the catalog and draws its id before it uploads, so the
+        /// same catalog's commit during the re-upload waits for the lock, and
+        /// the second attempt commits. Before the fix, every attempt lost its
+        /// id until the retries ran out (#471).
         #[cfg_attr(all(feature = "skip-tests-with-docker", target_os = "macos"), ignore)]
         #[tokio::test(flavor = "multi_thread")]
         async fn a_retried_rewrite_reserves_its_snapshot_id() {
@@ -4065,7 +4065,7 @@ pub(crate) mod redate {
                 }
             };
             let side = side_for(catalog, "lake").await;
-            let other = Arc::new(side_for(other_catalog, "other").await);
+            let other = side_for(other_catalog, "other").await;
             super::conflict_setup(&side, ConflictSetup::WithDeleteFile(LIMIT)).await;
             let append = |writer: Arc<dyn datafusion_ducklake::MetadataWriter>| async move {
                 DuckLakeTableWriter::new(writer, Arc::new(LocalFileSystem::new()))
@@ -4078,28 +4078,53 @@ pub(crate) mod redate {
             append(Arc::clone(&other.writer)).await;
             append(Arc::clone(&side.writer)).await;
 
-            let puts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            // Per upload: whether the same catalog's commit waited for the
+            // catalog lock (rather than landing during the upload), and the
+            // task that makes it.
             let same_catalog = Arc::new(std::sync::Mutex::new(Vec::new()));
             let store = Arc::new(super::EveryPutStore {
                 inner: LocalFileSystem::new(),
                 armed: std::sync::atomic::AtomicBool::new(true),
                 puts: std::sync::atomic::AtomicUsize::new(0),
                 hook: Box::new({
-                    let other = Arc::clone(&other);
+                    let other = Arc::clone(&other.writer);
                     let lake = Arc::clone(&side.writer);
+                    let pool = pool.clone();
                     let same_catalog = Arc::clone(&same_catalog);
-                    let puts = Arc::clone(&puts);
                     move || {
-                        let other = Arc::clone(&other.writer);
-                        if puts.fetch_add(1, std::sync::atomic::Ordering::SeqCst) > 0 {
-                            // Waits for the catalog lock the retry holds.
-                            let lake = Arc::clone(&lake);
-                            same_catalog
-                                .lock()
-                                .unwrap()
-                                .push(tokio::spawn(append(lake)));
-                        }
-                        Box::pin(append(other))
+                        let other = Arc::clone(&other);
+                        let lake = Arc::clone(&lake);
+                        let pool = pool.clone();
+                        let same_catalog = Arc::clone(&same_catalog);
+                        Box::pin(async move {
+                            append(other).await;
+                            let commit = tokio::spawn(append(lake));
+                            // Go on once the commit has landed, or waits for a
+                            // lock.
+                            let deadline =
+                                std::time::Instant::now() + std::time::Duration::from_secs(30);
+                            let waited = loop {
+                                if commit.is_finished() {
+                                    break false;
+                                }
+                                let waiting: i64 = sqlx::query_scalar(
+                                    "SELECT COUNT(*) FROM pg_stat_activity
+                                     WHERE wait_event_type = 'Lock'",
+                                )
+                                .fetch_one(&pool)
+                                .await
+                                .unwrap();
+                                if waiting > 0 {
+                                    break true;
+                                }
+                                assert!(
+                                    std::time::Instant::now() < deadline,
+                                    "the same catalog's commit neither landed nor waited"
+                                );
+                                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                            };
+                            same_catalog.lock().unwrap().push((waited, commit));
+                        })
                     }
                 }),
             });
@@ -4126,13 +4151,19 @@ pub(crate) mod redate {
                 2,
                 "the first attempt's delete file and the reserved retry's"
             );
-            let handles = std::mem::take(&mut *same_catalog.lock().unwrap());
-            assert_eq!(handles.len(), 1);
-            for handle in handles {
-                handle.await.unwrap();
+            let commits = std::mem::take(&mut *same_catalog.lock().unwrap());
+            let mut waited = Vec::new();
+            for (did_wait, commit) in commits {
+                waited.push(did_wait);
+                commit.await.unwrap();
             }
-            // The same catalog's commit waited for the reserved one, so it is
-            // the head and the `DELETE` the snapshot before it.
+            assert_eq!(
+                waited,
+                [false, true],
+                "the first upload holds no lock; the reserved retry's holds the catalog lock"
+            );
+            // The same catalog's commit that waited is the head, and the
+            // `DELETE` the snapshot before it.
             let snapshots = side
                 .provider
                 .list_snapshots()

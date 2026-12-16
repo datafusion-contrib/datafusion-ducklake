@@ -4477,15 +4477,19 @@ impl DuckLakeWriteTransaction<'_> {
                         reserved = Some(reservation);
                         (date > dated).then_some(date)
                     },
-                    Ok(None) => {
-                        // Wait before choosing the date, not after: the time
-                        // from choosing it to committing is when another commit
-                        // can take it.
-                        tokio::time::sleep(retry_wait(attempt - 1)).await;
-                        match self.redate_target(dated) {
-                            Ok(date) => date,
-                            Err(error) => return Err(self.fail_cleaned(error).await),
-                        }
+                    Ok(None) => match self.redate_target(dated) {
+                        Err(error) => return Err(self.fail_cleaned(error).await),
+                        Ok(None) => None,
+                        Ok(Some(next)) => {
+                            // Wait before choosing the date, not after: the time
+                            // from choosing it to committing is when another
+                            // commit can take it.
+                            tokio::time::sleep(retry_wait(attempt - 1)).await;
+                            match self.redate_target(dated) {
+                                Ok(now) => Some(now.map_or(next, |now| now.max(next))),
+                                Err(error) => return Err(self.fail_cleaned(error).await),
+                            }
+                        },
                     },
                 };
                 if let Some(date) = date {
@@ -4555,16 +4559,21 @@ impl DuckLakeWriteTransaction<'_> {
     }
 
     /// What [`Self::redate`] reads from the catalog, read up front: the
-    /// directory of each stage's table, in stage order. Also refuses an
+    /// directory of each stage's table, in stage order, for the stages that
+    /// rewrite a delete file (`None` for the others). Also refuses an
     /// encrypted catalog, as writing any delete file does.
-    fn prepare_redate(&self) -> Result<Vec<String>> {
+    fn prepare_redate(&self) -> Result<Vec<Option<String>>> {
         self.writer
             .refuse_encrypted_parquet("write a delete file")?;
         self.writes
             .iter()
             .map(|prepared| {
+                if prepared.write.rewritten_deletes.is_empty() {
+                    return Ok(None);
+                }
                 self.writer
                     .table_key(&prepared.write.schema_name, &prepared.write.table_name)
+                    .map(Some)
             })
             .collect()
     }
@@ -4574,9 +4583,12 @@ impl DuckLakeWriteTransaction<'_> {
     /// the stages' table directories ([`Self::prepare_redate`]); this reads no
     /// catalog metadata, so it can run while a reservation holds the catalog
     /// lock.
-    async fn redate(&mut self, date: i64, keys: &[String]) -> Result<()> {
+    async fn redate(&mut self, date: i64, keys: &[Option<String>]) -> Result<()> {
         let writer = self.writer;
         for (prepared, table_key) in self.writes.iter_mut().zip(keys) {
+            let Some(table_key) = table_key else {
+                continue;
+            };
             for (entry, source) in prepared
                 .write
                 .rewritten_deletes
