@@ -714,6 +714,7 @@ async fn history(lake: &Lake, seed: u64, steps: usize) -> i64 {
                         RewriteOptions {
                             delete_threshold: 0.0,
                             data_file_ids: None,
+                            sort: None,
                         },
                     )
                     .await

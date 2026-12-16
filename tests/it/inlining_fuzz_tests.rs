@@ -1654,6 +1654,7 @@ impl Lake {
                         RewriteOptions {
                             delete_threshold: 0.0,
                             data_file_ids: None,
+                            sort: None,
                         },
                     )
                     .await

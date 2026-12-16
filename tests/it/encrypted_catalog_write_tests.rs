@@ -191,6 +191,7 @@ async fn flush_and_compaction_are_refused() {
             RewriteOptions {
                 delete_threshold: 0.0,
                 data_file_ids: None,
+                sort: None,
             },
         )
         .await

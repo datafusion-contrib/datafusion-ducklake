@@ -25,6 +25,119 @@
 //! else a match ignoring ASCII case. A key naming a missing column fails the
 //! write, as official's does.
 
+/// A sort key that failed to evaluate: the one failure after which rows are
+/// written in their arrival order, by an insert or a compaction
+/// ([`is_sort_key_failure`]).
+#[derive(Debug)]
+pub(crate) struct SortKeyFailure(pub(crate) datafusion::error::DataFusionError);
+
+impl std::fmt::Display for SortKeyFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "a sort key failed to evaluate: {}", self.0)
+    }
+}
+
+impl std::error::Error for SortKeyFailure {}
+
+/// Whether `error` is, or is caused by, a sort key that failed to evaluate
+/// ([`SortKeyFailure`]), and nothing else: not a source that failed, nor a
+/// sort that ran out of memory or disk.
+pub(crate) fn is_sort_key_failure(error: &(dyn std::error::Error + 'static)) -> bool {
+    let mut current = Some(error);
+    while let Some(error) = current {
+        if error.is::<SortKeyFailure>() {
+            return true;
+        }
+        current = error.source();
+    }
+    false
+}
+
+/// `ordering` with each key that is not a bare column wrapped so that its
+/// evaluation error is a [`SortKeyFailure`]. A bare column cannot fail to
+/// evaluate, and is left as it is.
+pub(crate) fn tag_key_failures(
+    ordering: &datafusion::physical_expr::LexOrdering,
+) -> datafusion::physical_expr::LexOrdering {
+    use datafusion::physical_expr::PhysicalSortExpr;
+    use datafusion::physical_expr::expressions::Column;
+
+    let keys = ordering.iter().map(|key| {
+        if key.expr.downcast_ref::<Column>().is_some() {
+            key.clone()
+        } else {
+            PhysicalSortExpr::new(
+                std::sync::Arc::new(TaggedKey(std::sync::Arc::clone(&key.expr))),
+                key.options,
+            )
+        }
+    });
+    datafusion::physical_expr::LexOrdering::new(keys).unwrap_or_else(|| ordering.clone())
+}
+
+/// A sort key whose evaluation error is a [`SortKeyFailure`].
+#[derive(Debug, Eq)]
+struct TaggedKey(std::sync::Arc<dyn datafusion::physical_expr::PhysicalExpr>);
+
+// By hand, as DataFusion's own wrappers do: the derives do not see through
+// `Arc<dyn PhysicalExpr>` (rust-lang/rust#78808).
+impl PartialEq for TaggedKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.eq(&other.0)
+    }
+}
+
+impl std::hash::Hash for TaggedKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.0.hash(state);
+    }
+}
+
+impl std::fmt::Display for TaggedKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.0, f)
+    }
+}
+
+impl datafusion::physical_expr::PhysicalExpr for TaggedKey {
+    fn return_field(
+        &self,
+        input_schema: &arrow::datatypes::Schema,
+    ) -> datafusion::error::Result<arrow::datatypes::FieldRef> {
+        self.0.return_field(input_schema)
+    }
+
+    fn evaluate(
+        &self,
+        batch: &arrow::record_batch::RecordBatch,
+    ) -> datafusion::error::Result<datafusion::logical_expr::ColumnarValue> {
+        self.0.evaluate(batch).map_err(|error| {
+            datafusion::error::DataFusionError::External(Box::new(SortKeyFailure(error)))
+        })
+    }
+
+    fn children(&self) -> Vec<&std::sync::Arc<dyn datafusion::physical_expr::PhysicalExpr>> {
+        vec![&self.0]
+    }
+
+    fn with_new_children(
+        self: std::sync::Arc<Self>,
+        children: Vec<std::sync::Arc<dyn datafusion::physical_expr::PhysicalExpr>>,
+    ) -> datafusion::error::Result<std::sync::Arc<dyn datafusion::physical_expr::PhysicalExpr>>
+    {
+        match <[_; 1]>::try_from(children) {
+            Ok([child]) => Ok(std::sync::Arc::new(TaggedKey(child))),
+            Err(_) => Err(datafusion::error::DataFusionError::Internal(
+                "a tagged sort key has one child".to_string(),
+            )),
+        }
+    }
+
+    fn fmt_sql(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt_sql(f)
+    }
+}
+
 /// A sort key's direction. Serializes to the catalog `sort_direction` string
 /// (`"ASC"` / `"DESC"`), matching DuckLake's on-disk form.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
