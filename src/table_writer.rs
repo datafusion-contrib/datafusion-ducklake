@@ -4370,12 +4370,15 @@ impl DuckLakeWriteTransaction<'_> {
     ///
     /// A `DELETE` or `UPDATE` that rewrites a delete file dates its deletions
     /// to the snapshot after the one it read. When the catalog committed other
-    /// snapshots first, the commit is refused; the deletions are then re-dated
-    /// to the snapshot after the catalog's latest, the delete files written
-    /// again (removing those of the refused attempt), and the commit retried
-    /// after official DuckLake's backoff, for at most 10 attempts as its
-    /// default `ducklake_max_retry_count` allows; then it fails with
-    /// official's "Exceeded the maximum retry count" error.
+    /// snapshots first, the commit is refused; after official DuckLake's
+    /// backoff the deletions are then re-dated, the delete files written again
+    /// (removing those of the refused attempt), and the commit retried. A
+    /// backend that draws snapshot ids ([`MetadataWriter::draw_snapshot_id`])
+    /// re-dates to a drawn id, which no other commit can take, and commits at
+    /// it; otherwise the date is the snapshot after the catalog's latest. At
+    /// most 10 attempts are made, as official's default
+    /// `ducklake_max_retry_count` allows; then the commit fails with official's
+    /// "Exceeded the maximum retry count" error.
     /// Each attempt checks the commit's conflicts first: another transaction's
     /// deletion from, or compaction of, a data file the statement deletes
     /// from since it read the file aborts with
@@ -4386,18 +4389,26 @@ impl DuckLakeWriteTransaction<'_> {
             return Ok(Vec::new());
         }
         let mut attempt = 0;
+        // The id the next attempt commits at, when the backend drew one.
+        let mut drawn: Option<i64> = None;
         let committed = loop {
             let writes = self
                 .writes
                 .iter()
                 .map(|prepared| prepared.write.clone().with_materialized_nulls())
                 .collect::<Result<Vec<_>>>()?;
-            let committed = self.writer.with_inlining_limit(|| {
-                self.writer.metadata.commit_multi_table(
+            let committed = self.writer.with_inlining_limit(|| match drawn.take() {
+                Some(snapshot_id) => self.writer.metadata.commit_multi_table_at(
                     &writes,
                     &self.commit_metadata,
                     self.expected_base_snapshot_id,
-                )
+                    snapshot_id,
+                ),
+                None => self.writer.metadata.commit_multi_table(
+                    &writes,
+                    &self.commit_metadata,
+                    self.expected_base_snapshot_id,
+                ),
             });
             let e = match committed {
                 Ok(committed) => break committed,
@@ -4414,7 +4425,7 @@ impl DuckLakeWriteTransaction<'_> {
             } else {
                 None
             };
-            if let Some(date) = redate {
+            if let Some(next) = redate {
                 attempt += 1;
                 if attempt >= MAX_COMMIT_ATTEMPTS {
                     return Err(self
@@ -4427,7 +4438,16 @@ impl DuckLakeWriteTransaction<'_> {
                         )))
                         .await);
                 }
+                // Choose the date after the wait, not before: the time from
+                // choosing it to committing is when another commit can take it.
                 tokio::time::sleep(retry_wait(attempt - 1)).await;
+                let date = match self.retry_date(next) {
+                    Ok((date, is_drawn)) => {
+                        drawn = is_drawn.then_some(date);
+                        date
+                    },
+                    Err(error) => return Err(self.fail_cleaned(error).await),
+                };
                 if let Err(redate) = self.redate(date).await {
                     return Err(self.fail_cleaned(redate).await);
                 }
@@ -4484,6 +4504,20 @@ impl DuckLakeWriteTransaction<'_> {
             return Ok(None);
         };
         Ok((next > dated).then_some(next))
+    }
+
+    /// The snapshot a retry re-dates to, and whether it was drawn
+    /// ([`MetadataWriter::draw_snapshot_id`]) so the retry commits at it. A
+    /// backend that draws no id gets the snapshot after the catalog's latest,
+    /// re-read after the backoff; `next` is that snapshot as read before it.
+    fn retry_date(&self, next: i64) -> Result<(i64, bool)> {
+        if let Some(drawn) = self.writer.metadata.draw_snapshot_id()? {
+            return Ok((drawn, true));
+        }
+        Ok((
+            self.redate_target()?.map_or(next, |now| now.max(next)),
+            false,
+        ))
     }
 
     /// Write every rewritten delete file again with the statement's deletions

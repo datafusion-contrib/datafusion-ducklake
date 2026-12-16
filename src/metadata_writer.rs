@@ -5646,6 +5646,39 @@ pub trait MetadataWriter: Send + Sync + std::fmt::Debug {
         ))
     }
 
+    /// Draw a snapshot id that no other commit can take, for a staged commit
+    /// whose rewritten delete files were refused because another snapshot took
+    /// the id they were dated to. The caller writes them again dated to the
+    /// drawn id and commits at it with [`Self::commit_multi_table_at`]. The
+    /// draw takes no lock: a commit to the same catalog can still land first,
+    /// and the commit is then refused again.
+    ///
+    /// Default: `None`. The commit then retries by re-dating to
+    /// [`Self::next_snapshot_id`], which another commit can still take first.
+    fn draw_snapshot_id(&self) -> Result<Option<i64>> {
+        Ok(None)
+    }
+
+    /// [`Self::commit_multi_table`] at `snapshot_id`, an id from
+    /// [`Self::draw_snapshot_id`]. Refused with the conflict a rewritten
+    /// delete file's date raises when the catalog already has a snapshot at
+    /// or after `snapshot_id`, so snapshot ids still follow commit order
+    /// within the catalog.
+    ///
+    /// Default: an error; a writer that draws ids implements it.
+    fn commit_multi_table_at(
+        &self,
+        _writes: &[StagedTableWrite],
+        _commit_metadata: &SnapshotCommitMetadata,
+        _expected_base_snapshot_id: Option<i64>,
+        _snapshot_id: i64,
+    ) -> Result<MultiTableCommit> {
+        Err(DuckLakeError::InvalidConfig(
+            "committing at a drawn snapshot id is not supported by this metadata writer"
+                .to_string(),
+        ))
+    }
+
     /// Register a positional delete file for a single data file, superseding any
     /// prior live delete file for it (at most one is live per data file).
     ///
