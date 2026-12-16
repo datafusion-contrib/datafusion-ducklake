@@ -10006,6 +10006,7 @@ async fn compact_bound_or_not(
                 RewriteOptions {
                     delete_threshold: 0.5,
                     data_file_ids: None,
+                    sort: None,
                 },
             )
             .await

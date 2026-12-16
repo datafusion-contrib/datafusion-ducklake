@@ -212,7 +212,9 @@ pub use metadata_provider_sqlite::SqliteMetadataProvider;
 
 // Re-export write types (feature-gated)
 #[cfg(feature = "write")]
-pub use compaction::{CheckpointResult, CompactionResult, MergeOptions, RewriteOptions};
+pub use compaction::{
+    CheckpointResult, CompactionResult, MergeOptions, RewriteOptions, SortOptions,
+};
 #[cfg(feature = "write")]
 pub use delete_exec::DuckLakeDeleteExec;
 #[cfg(feature = "write-postgres")]

@@ -2512,6 +2512,7 @@ pub(crate) async fn maintenance_flushes_inlined_data(make: MakeLake) {
             RewriteOptions {
                 delete_threshold: 0.5,
                 data_file_ids: None,
+                sort: None,
             },
         )
         .await
@@ -2525,6 +2526,7 @@ pub(crate) async fn maintenance_flushes_inlined_data(make: MakeLake) {
             RewriteOptions {
                 delete_threshold: 0.5,
                 data_file_ids: None,
+                sort: None,
             },
         )
         .await
@@ -3083,6 +3085,7 @@ async fn flush_triggers_skip_deletions_a_flush_leaves_inlined() {
             RewriteOptions {
                 delete_threshold: 0.0,
                 data_file_ids: None,
+                sort: None,
             },
         )
         .await
