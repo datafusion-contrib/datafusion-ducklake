@@ -3814,3 +3814,461 @@ mod official_parity {
         );
     }
 }
+
+/// Commit ADD COLUMN metadata until the SQL column-DDL hook supports it.
+async fn add_defaulted_struct_fields(
+    lake: &crate::inlining_abstraction_tests::Lake,
+    fields: &[(&str, &str, &str)],
+) {
+    let url = format!("sqlite:{}", lake._dir.path().join("lake.db").display());
+    let pool = SqlitePool::connect(&url).await.unwrap();
+    let mut tx = pool.begin().await.unwrap();
+    let (snapshot, version): (i64, i64) = sqlx::query_as(
+        "INSERT INTO ducklake_snapshot
+             (snapshot_id, snapshot_time, schema_version, next_catalog_id, next_file_id)
+         SELECT snapshot_id + 1, CURRENT_TIMESTAMP, schema_version + 1,
+                next_catalog_id, next_file_id
+         FROM ducklake_snapshot ORDER BY snapshot_id DESC LIMIT 1
+         RETURNING snapshot_id, schema_version",
+    )
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO ducklake_snapshot_changes (snapshot_id, changes_made) VALUES (?, ?)")
+        .bind(snapshot)
+        .bind(format!("altered_table:{}", lake.table_id("t")))
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO ducklake_schema_versions (begin_snapshot, schema_version, table_id) VALUES (?, ?, ?)")
+        .bind(snapshot).bind(version).bind(lake.table_id("t"))
+        .execute(&mut *tx).await.unwrap();
+    for &(parent, name, default) in fields {
+        sqlx::query(
+            "INSERT INTO ducklake_column
+                 (column_id, begin_snapshot, table_id, column_order, column_name,
+                  column_type, nulls_allowed, parent_column, initial_default,
+                  default_value, default_value_type, default_value_dialect)
+             SELECT (SELECT MAX(column_id) + 1 FROM ducklake_column), ?, table_id,
+                    (SELECT MAX(column_order) + 1 FROM ducklake_column), ?, 'int32', 1, column_id, ?, ?, 'literal', 'duckdb'
+             FROM ducklake_column WHERE column_name = ? AND end_snapshot IS NULL",
+        )
+        .bind(snapshot)
+        .bind(name)
+        .bind(default)
+        .bind(default)
+        .bind(parent)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    }
+    sqlx::query("UPDATE ducklake_metadata SET value = (SELECT MAX(column_id) + 1 FROM ducklake_column) WHERE key = 'next_column_id' AND scope IS NULL")
+        .execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+    pool.close().await;
+}
+
+/// Mutations and compaction must see the same nested initial defaults as SELECT.
+#[tokio::test(flavor = "multi_thread")]
+async fn nested_defaults_survive_mutations_and_compaction() {
+    use crate::inlining_abstraction_tests::{create_with, lines, sqlite};
+
+    // DataFusion 56 leaves extracted struct fields unresolved in DML expressions.
+    let config = SessionConfig::new().set_bool(
+        "datafusion.optimizer.enable_leaf_expression_pushdown",
+        false,
+    );
+    let mut outcomes = Vec::new();
+    for operation in [
+        "delete_child",
+        "delete_no_pushdown",
+        "update_assignment",
+        "update_assignment_unaliased",
+        "delete_null",
+        "update",
+        "update_predicate",
+        "update_all",
+        "merge",
+        "rewrite",
+        "lookup",
+        "mapped_update",
+    ] {
+        let lake = sqlite()(Some(0)).await;
+        create_with(
+            &lake,
+            "t",
+            &[
+                ("id", DataType::Int32),
+                (
+                    "s",
+                    DataType::Struct(
+                        vec![
+                            Field::new("a", DataType::Int32, true),
+                            Field::new(
+                                "n",
+                                DataType::Struct(
+                                    vec![Field::new("p", DataType::Int32, true)].into(),
+                                ),
+                                true,
+                            ),
+                        ]
+                        .into(),
+                    ),
+                ),
+            ],
+        )
+        .unwrap();
+        lake.sql("INSERT INTO lake.main.t VALUES (1, named_struct('a', 10, 'n', named_struct('p', 1))), (2, NULL)").await.unwrap();
+        lake.sql("INSERT INTO lake.main.t VALUES (3, named_struct('a', 30, 'n', CAST(NULL AS STRUCT<p INTEGER>))), (4, named_struct('a', 40, 'n', named_struct('p', 4)))").await.unwrap();
+
+        add_defaulted_struct_fields(&lake, &[("s", "b", "42"), ("n", "q", "5")]).await;
+        if operation == "mapped_update" {
+            let pool = SqlitePool::connect(&format!(
+                "sqlite:{}",
+                lake._dir.path().join("lake.db").display()
+            ))
+            .await
+            .unwrap();
+            sqlx::raw_sql(
+                "INSERT INTO ducklake_column_mapping SELECT 1, table_id, 'map_by_name' FROM ducklake_table WHERE table_name = 't';
+                 INSERT INTO ducklake_name_mapping
+                 SELECT 1, column_id, column_name, column_id, parent_column, 0
+                 FROM ducklake_column WHERE column_name NOT IN ('b', 'q');
+                 UPDATE ducklake_data_file SET mapping_id = 1;"
+            ).execute(&pool).await.unwrap();
+            pool.close().await;
+        }
+
+        lake.sql("INSERT INTO lake.main.t VALUES (5, named_struct('a', 50, 'b', CAST(NULL AS INT), 'n', named_struct('p', 5, 'q', CAST(NULL AS INT)))), (6, named_struct('a', 60, 'b', 99, 'n', named_struct('p', 6, 'q', 9)))").await.unwrap();
+        let query = "SELECT id, s['a'], s['b'], s['n']['p'], s['n']['q'],
+                            s IS NULL, s['n'] IS NULL
+                     FROM lake.main.t ORDER BY id";
+        let read = || async {
+            let ctx = SessionContext::new();
+            DuckLakeCatalog::register(&ctx, "lake", lake.catalog());
+            lines(
+                &ctx.sql(query).await.unwrap().collect().await.unwrap(),
+                false,
+            )
+        };
+        let mut expected = vec![
+            "1,10,42,1,5,false,false",
+            "2,NULL,NULL,NULL,NULL,true,true",
+            "3,30,42,NULL,NULL,false,true",
+            "4,40,42,4,5,false,false",
+            "5,50,NULL,5,NULL,false,false",
+            "6,60,99,6,9,false,false",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect::<Vec<_>>();
+        assert_eq!(read().await, expected);
+        match operation {
+            "delete_no_pushdown"
+            | "delete_child"
+            | "delete_null"
+            | "update_predicate"
+            | "update_assignment"
+            | "update_assignment_unaliased" => {
+                let ctx = SessionContext::new_with_config(config.clone());
+                DuckLakeCatalog::register(&ctx, "lake", lake.catalog());
+                let statement = match operation {
+                    "delete_no_pushdown" => "DELETE FROM lake.main.t WHERE s['b'] = 42 AND id = 1",
+                    "delete_child" => "DELETE FROM lake.main.t WHERE s['n']['q'] = 5",
+                    "delete_null" => "DELETE FROM lake.main.t WHERE s['b'] IS NULL",
+                    "update_assignment_unaliased" => {
+                        "UPDATE lake.main.t SET id = s['b'] WHERE s['n']['q'] = 5 AND id = 1"
+                    },
+                    "update_assignment" => {
+                        "UPDATE lake.main.t AS x SET id = x.s['b'] WHERE x.s['n']['q'] = 5 AND x.id = 1"
+                    },
+                    _ => "UPDATE lake.main.t SET id = 10 WHERE s['b'] = 42 AND id = 1",
+                };
+                let snapshot = lake.provider.get_current_snapshot().unwrap();
+                ctx.sql(&format!("EXPLAIN {statement}"))
+                    .await
+                    .unwrap()
+                    .collect()
+                    .await
+                    .unwrap();
+                assert_eq!(lake.provider.get_current_snapshot().unwrap(), snapshot);
+                ctx.sql(statement).await.unwrap().collect().await.unwrap();
+                match operation {
+                    "delete_no_pushdown" => {
+                        expected.remove(0);
+                    },
+                    "delete_child" => {
+                        expected.retain(|row| !row.starts_with("1,") && !row.starts_with("4,"))
+                    },
+                    "delete_null" => {
+                        expected.retain(|row| !row.starts_with("2,") && !row.starts_with("5,"))
+                    },
+                    "update_assignment" | "update_assignment_unaliased" => {
+                        expected.remove(0);
+                        expected.push("42,10,42,1,5,false,false".into());
+                    },
+                    _ => {
+                        expected.remove(0);
+                        expected.push("10,10,42,1,5,false,false".into());
+                    },
+                }
+            },
+            "update_all" => {
+                lake.sql("UPDATE lake.main.t SET id = id + 10")
+                    .await
+                    .unwrap();
+                expected = expected
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, row)| format!("{}{}", i + 11, &row[1..]))
+                    .collect();
+            },
+            "lookup" => {
+                let (ctx, table) = lake.table("t").await;
+                let batches = table
+                    .read_rows_by_rowid(&ctx.state(), &[0, 1, 2, 3, 4, 5])
+                    .await
+                    .unwrap();
+                ctx.register_table(
+                    "looked_up",
+                    Arc::new(
+                        datafusion::datasource::MemTable::try_new(
+                            batches[0].schema(),
+                            vec![batches],
+                        )
+                        .unwrap(),
+                    ),
+                )
+                .unwrap();
+                let rows = ctx
+                    .sql(&query.replace("lake.main.t", "looked_up"))
+                    .await
+                    .unwrap()
+                    .collect()
+                    .await
+                    .unwrap();
+                outcomes.push((operation, lines(&rows, false), expected.clone()));
+            },
+            "update" | "mapped_update" => {
+                lake.sql("UPDATE lake.main.t SET id = 10 WHERE id = 1")
+                    .await
+                    .unwrap();
+                expected.remove(0);
+                expected.push("10,10,42,1,5,false,false".into());
+            },
+            "merge" => {
+                let (ctx, table) = lake.table("t").await;
+                assert!(
+                    table
+                        .merge_adjacent_files(&ctx.state(), MergeOptions::default())
+                        .await
+                        .unwrap()
+                        .did_work()
+                );
+            },
+            "rewrite" => {
+                lake.sql("DELETE FROM lake.main.t WHERE id = 4")
+                    .await
+                    .unwrap();
+                expected.remove(3);
+                let (ctx, table) = lake.table("t").await;
+                assert!(
+                    table
+                        .rewrite_data_files(
+                            &ctx.state(),
+                            RewriteOptions {
+                                delete_threshold: 0.0,
+                                ..RewriteOptions::default()
+                            }
+                        )
+                        .await
+                        .unwrap()
+                        .did_work()
+                );
+            },
+            _ => unreachable!(),
+        }
+        outcomes.push((operation, read().await, expected));
+    }
+    // The schema-evolution history also works as consecutive ordinary SQL mutations.
+    let lake = sqlite()(Some(0)).await;
+    create_with(
+        &lake,
+        "t",
+        &[
+            ("id", DataType::Int32),
+            (
+                "s",
+                DataType::Struct(vec![Field::new("a", DataType::Int32, true)].into()),
+            ),
+        ],
+    )
+    .unwrap();
+    lake.sql(
+        "INSERT INTO lake.main.t VALUES (1, named_struct('a', 10)), (2, named_struct('a', 20))",
+    )
+    .await
+    .unwrap();
+    add_defaulted_struct_fields(&lake, &[("s", "b", "42")]).await;
+    let ctx = SessionContext::new_with_config(config);
+    DuckLakeCatalog::register(&ctx, "lake", lake.catalog());
+    let rows = ctx
+        .sql("SELECT id, s['b'] FROM lake.main.t ORDER BY id")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    assert_eq!(lines(&rows, false), vec!["1,42", "2,42"]);
+    ctx.sql("DELETE FROM lake.main.t WHERE s['b'] = 42 AND id = 1")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    ctx.sql("UPDATE lake.main.t SET id = 20 WHERE id = 2")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    let rows = ctx
+        .sql("SELECT id, s['b'] FROM lake.main.t ORDER BY id")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    outcomes.push((
+        "delete_then_update",
+        lines(&rows, false),
+        vec!["20,42".to_string()],
+    ));
+    let actual: Vec<_> = outcomes.iter().map(|(op, rows, _)| (*op, rows)).collect();
+    let expected: Vec<_> = outcomes.iter().map(|(op, _, rows)| (*op, rows)).collect();
+    assert_eq!(
+        actual, expected,
+        "nested defaults after mutation and compaction"
+    );
+}
+
+/// The default fill also descends through collection elements, preserving NULL
+/// lists, empty lists and NULL struct elements.
+#[tokio::test(flavor = "multi_thread")]
+async fn nested_list_defaults_survive_rewrites() {
+    use crate::inlining_abstraction_tests::{create_with, lines, sqlite};
+    let element = DataType::Struct(vec![Field::new("a", DataType::Int32, true)].into());
+    let list = DataType::List(Arc::new(Field::new("item", element, true)));
+    let values = "[named_struct('a', 10), NULL]";
+    let empty = "CAST([] AS STRUCT<a INTEGER>[] )";
+    let mut outcomes = Vec::new();
+    for operation in ["update", "merge"] {
+        let lake = sqlite()(Some(0)).await;
+        create_with(&lake, "t", &[("id", DataType::Int32), ("s", list.clone())]).unwrap();
+        lake.sql(&format!(
+            "INSERT INTO lake.main.t VALUES (1, {values}), (2, NULL)"
+        ))
+        .await
+        .unwrap();
+        lake.sql(&format!(
+            "INSERT INTO lake.main.t VALUES (3, {empty}), (4, {values})"
+        ))
+        .await
+        .unwrap();
+        add_defaulted_struct_fields(&lake, &[("element", "b", "42")]).await;
+        let query = "SELECT id, s[1]['a'], s[1]['b'], s[2]['b'],
+                            s IS NULL, array_length(s), s[1] IS NULL, s[2] IS NULL
+                     FROM lake.main.t ORDER BY id";
+        let read = || async {
+            let ctx = SessionContext::new();
+            DuckLakeCatalog::register(&ctx, "lake", lake.catalog());
+            lines(
+                &ctx.sql(query).await.unwrap().collect().await.unwrap(),
+                false,
+            )
+        };
+        let mut expected = vec![
+            "1,10,42,NULL,false,2,false,true",
+            "2,NULL,NULL,NULL,true,NULL,true,true",
+            "3,NULL,NULL,NULL,false,0,true,true",
+            "4,10,42,NULL,false,2,false,true",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect::<Vec<_>>();
+        assert_eq!(read().await, expected);
+        if operation == "update" {
+            lake.sql("UPDATE lake.main.t SET id = id + 10")
+                .await
+                .unwrap();
+            expected = expected
+                .into_iter()
+                .enumerate()
+                .map(|(i, row)| format!("{}{}", i + 11, &row[1..]))
+                .collect();
+        } else {
+            let (ctx, table) = lake.table("t").await;
+            assert!(
+                table
+                    .merge_adjacent_files(&ctx.state(), MergeOptions::default())
+                    .await
+                    .unwrap()
+                    .did_work()
+            );
+        }
+        outcomes.push((operation, read().await, expected));
+    }
+    let actual: Vec<_> = outcomes.iter().map(|(op, rows, _)| (*op, rows)).collect();
+    let expected: Vec<_> = outcomes.iter().map(|(op, _, rows)| (*op, rows)).collect();
+    assert_eq!(actual, expected, "nested list defaults after rewrites");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nested_invalid_default_does_not_publish_update() {
+    use crate::inlining_abstraction_tests::{create_with, lines, sqlite};
+
+    let lake = sqlite()(Some(0)).await;
+    create_with(
+        &lake,
+        "t",
+        &[
+            ("id", DataType::Int32),
+            (
+                "s",
+                DataType::Struct(vec![Field::new("a", DataType::Int32, true)].into()),
+            ),
+        ],
+    )
+    .unwrap();
+    lake.sql("INSERT INTO lake.main.t VALUES (1, named_struct('a', 10))")
+        .await
+        .unwrap();
+    add_defaulted_struct_fields(&lake, &[("s", "b", "invalid-integer")]).await;
+    let ctx = SessionContext::new();
+    DuckLakeCatalog::register(&ctx, "lake", lake.catalog());
+    let snapshot = lake.head();
+    let error = async {
+        ctx.sql("UPDATE lake.main.t SET id = id + 10")
+            .await?
+            .collect()
+            .await
+    }
+    .await
+    .expect_err("an invalid nested default must reject the UPDATE")
+    .to_string();
+    assert!(
+        error.contains("Cannot decode initial_default 'invalid-integer'")
+            && error.contains("as Int32"),
+        "{error}"
+    );
+    assert_eq!(lake.head(), snapshot, "a failed decode must not publish");
+    // Project only the ID so readback does not need the malformed default.
+    let rows = ctx
+        .sql("SELECT id FROM lake.main.t")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    assert_eq!(lines(&rows, false), vec!["1"]);
+}

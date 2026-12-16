@@ -146,6 +146,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - Concurrent MySQL inlined writes no longer reuse row IDs or miss intervening catalog changes.
+- Fill nested struct defaults in mutations, compaction and full-row reads by rowid. (#460)
 
 ## [0.10.0] - 2026-12-03
 
