@@ -7525,156 +7525,45 @@ impl MetadataWriter for PostgresMetadataWriter {
         commit_metadata: &SnapshotCommitMetadata,
         expected_base_snapshot_id: Option<i64>,
     ) -> Result<MultiTableCommit> {
-        if writes.is_empty() {
-            return Err(crate::DuckLakeError::InvalidConfig(
-                "commit_multi_table requires at least one table stage".to_string(),
-            ));
-        }
-        let table_ids = writes
-            .iter()
-            .map(|write| write.table_id)
-            .collect::<std::collections::HashSet<_>>();
-        if table_ids.len() != writes.len() {
-            return Err(crate::DuckLakeError::InvalidConfig(
-                "commit_multi_table requires one stage per table".to_string(),
-            ));
-        }
-
+        validate_multi_table_stages(writes)?;
         self.block_on(async {
             let mut tx = self.pool.begin().await?;
             lock_catalog(self.catalog_id, self.lock_timeout_ms, &mut tx).await?;
-            for write in writes {
-                // Official checks its conflicts first.
-                check_staged_conflicts(&mut tx, write, None).await?;
-                validate_staged_table(&mut tx, write).await?;
-                assert_table_not_in_other_catalog(self.catalog_id, write.table_id, &mut tx).await?;
-                validate_row_mutation_stage(write)?;
-            }
-            if let Some(expected) = expected_base_snapshot_id {
-                for write in writes {
-                    detect_replace_conflict(
-                        write.table_id,
-                        expected,
-                        ConflictScope::of(write),
-                        &mut tx,
-                    )
-                    .await?;
-                    detect_created_table_conflict(&mut tx, write.table_id, expected).await?;
-                }
-            }
-            let mut had_live_data = Vec::with_capacity(writes.len());
-            for write in writes {
-                let files: bool = sqlx::query_scalar(
-                    "SELECT EXISTS(
-                         SELECT 1 FROM ducklake_data_file
-                         WHERE table_id = $1 AND end_snapshot IS NULL
-                     )",
-                )
-                .bind(write.table_id)
-                .fetch_one(&mut *tx)
-                .await?;
-                let mut inline_rows = 0i64;
-                for (table_name, system) in inlined_tables(&mut tx, write.table_id).await? {
-                    let sql = format!(
-                        "SELECT COUNT(*)::BIGINT FROM {} WHERE {} IS NULL",
-                        quote_ident(&table_name),
-                        system.end_snapshot,
-                    );
-                    inline_rows += sqlx::query_scalar::<_, i64>(AssertSqlSafe(sql))
-                        .fetch_one(&mut *tx)
-                        .await?;
-                }
-                had_live_data.push((files, inline_rows > 0));
-            }
-            crate::metadata_writer_postgres::utc_snapshot_time(&mut tx).await?;
+            self.commit_multi_table_locked(
+                tx,
+                None,
+                writes,
+                commit_metadata,
+                expected_base_snapshot_id,
+            )
+            .await
+        })
+    }
+
+    fn reserve_commit_snapshot(
+        &self,
+    ) -> Result<Option<Box<dyn crate::metadata_writer::ReservedCommitSnapshot + '_>>> {
+        self.block_on(async {
+            let mut tx = self.pool.begin().await?;
+            lock_catalog(self.catalog_id, self.lock_timeout_ms, &mut tx).await?;
+            // Every commit to this catalog draws its id under the lock, so the
+            // id drawn here is past each of them, and no commit to this catalog
+            // lands before the reservation commits or is dropped. Commits to
+            // other catalogs draw later ids meanwhile, as they already may
+            // between any commit's draw and its COMMIT.
             let snapshot_id: i64 = sqlx::query_scalar(
-                "INSERT INTO ducklake_snapshot (snapshot_time, schema_version)
-                 VALUES (NOW(), 0) RETURNING snapshot_id",
+                "SELECT nextval(pg_get_serial_sequence('ducklake_snapshot', 'snapshot_id'))",
             )
             .fetch_one(&mut *tx)
             .await?;
-            let mut schema_version = 0;
-            let mut schema_changed = false;
-            let mut committed_writes = Vec::with_capacity(writes.len());
-            let mut tables = Vec::with_capacity(writes.len());
-            for write in writes {
-                let (schema_id, table_id) = finalize_table_snapshot(
-                    self.catalog_id,
-                    snapshot_id,
-                    &mut schema_version,
-                    &mut schema_changed,
-                    &write.schema_name,
-                    &write.table_name,
-                    write.table_id,
-                    &write.columns,
-                    &write.column_ids,
-                    write.mode,
-                    write.base_snapshot_id,
-                    write.inserts_rows(),
-                    &mut tx,
-                )
-                .await?;
-                let mut committed_write = write.clone();
-                committed_write.table_id = table_id;
-                committed_writes.push(committed_write);
-                tables.push(CommitIds {
-                    snapshot_id,
-                    schema_id,
-                    table_id,
-                });
-            }
-
-            for (write, (had_files, had_inlined_rows)) in committed_writes.iter().zip(had_live_data)
-            {
-                apply_dropped_data_file_stats(&mut tx, write.table_id, &write.dropped_files)
-                    .await?;
-                // Files commit before inlined rows, so inlined rows draw their row
-                // ids after every file's, as official's commit assigns them.
-                if let StagedTableData::Files(files) = &write.data {
-                    commit_files_at_snapshot(&mut tx, snapshot_id, write, files).await?;
-                }
-                if !write.inserted_files.is_empty() {
-                    commit_files_at_snapshot(&mut tx, snapshot_id, write, &write.inserted_files)
-                        .await?;
-                }
-                if let StagedTableData::Inlined(batches) = &write.data {
-                    commit_inlined_at_snapshot(
-                        &mut tx,
-                        Some(self.catalog_id),
-                        snapshot_id,
-                        write,
-                        batches,
-                    )
-                    .await?;
-                }
-                apply_positional_deletes_at_snapshot(
-                    &mut tx,
-                    write.table_id,
-                    snapshot_id,
-                    write.base_snapshot_id,
-                    &write.positional_deletes,
-                )
-                .await?;
-                apply_inlined_deletes_at_snapshot(
-                    &mut tx,
-                    write.table_id,
-                    snapshot_id,
-                    write.base_snapshot_id,
-                    &write.inlined_deletes,
-                )
-                .await?;
-                apply_row_mutation_at_snapshot(&mut tx, snapshot_id, write, Some(self.catalog_id))
-                    .await?;
-                let changes_made = staged_table_write_changes(write, had_files, had_inlined_rows);
-                record_snapshot_changes(&mut tx, snapshot_id, &changes_made, commit_metadata)
-                    .await?;
-            }
-            advance_catalog_head(self.catalog_id, snapshot_id, &mut tx).await?;
-            self.commit_networked(tx).await?;
-            Ok(MultiTableCommit {
+            Ok(Some(Box::new(PostgresReservedSnapshot {
+                writer: self,
+                tx: Some(tx),
                 snapshot_id,
-                tables,
             })
+                as Box<
+                    dyn crate::metadata_writer::ReservedCommitSnapshot + '_,
+                >))
         })
     }
 
@@ -10221,6 +10110,233 @@ async fn enforce_inline_partition_fence(
         )));
     }
     Ok(())
+}
+
+/// [`MetadataWriter::commit_multi_table`]'s checks of its stages.
+fn validate_multi_table_stages(writes: &[StagedTableWrite]) -> Result<()> {
+    if writes.is_empty() {
+        return Err(crate::DuckLakeError::InvalidConfig(
+            "commit_multi_table requires at least one table stage".to_string(),
+        ));
+    }
+    let table_ids = writes
+        .iter()
+        .map(|write| write.table_id)
+        .collect::<std::collections::HashSet<_>>();
+    if table_ids.len() != writes.len() {
+        return Err(crate::DuckLakeError::InvalidConfig(
+            "commit_multi_table requires one stage per table".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// A snapshot id of a [`PostgresMetadataWriter`]'s catalog, drawn in `tx`
+/// while it holds the catalog lock.
+struct PostgresReservedSnapshot<'a> {
+    writer: &'a PostgresMetadataWriter,
+    /// `None` once committed.
+    tx: Option<sqlx::Transaction<'static, Postgres>>,
+    snapshot_id: i64,
+}
+
+impl crate::metadata_writer::ReservedCommitSnapshot for PostgresReservedSnapshot<'_> {
+    fn snapshot_id(&self) -> i64 {
+        self.snapshot_id
+    }
+
+    fn commit(
+        mut self: Box<Self>,
+        writes: &[StagedTableWrite],
+        commit_metadata: &SnapshotCommitMetadata,
+        expected_base_snapshot_id: Option<i64>,
+    ) -> Result<MultiTableCommit> {
+        validate_multi_table_stages(writes)?;
+        let tx = self.tx.take().ok_or_else(|| {
+            crate::DuckLakeError::Internal("reserved snapshot committed twice".to_string())
+        })?;
+        let writer = self.writer;
+        let snapshot_id = self.snapshot_id;
+        writer.block_on(writer.commit_multi_table_locked(
+            tx,
+            Some(snapshot_id),
+            writes,
+            commit_metadata,
+            expected_base_snapshot_id,
+        ))
+    }
+}
+
+impl Drop for PostgresReservedSnapshot<'_> {
+    fn drop(&mut self) {
+        // Roll back on the catalog runtime, which owns the connection: a
+        // pooled connection dropped outside a runtime cannot return to its
+        // pool.
+        if let Some(tx) = self.tx.take() {
+            crate::metadata_provider::block_on(async move {
+                if let Err(error) = tx.rollback().await {
+                    tracing::warn!(%error, "failed to roll back a reserved commit snapshot");
+                }
+            });
+        }
+    }
+}
+
+impl PostgresMetadataWriter {
+    /// [`MetadataWriter::commit_multi_table`] in `tx`, which holds the catalog
+    /// lock, at `reserved` when given (drawn under that lock), else at the
+    /// next id of the snapshot sequence.
+    async fn commit_multi_table_locked(
+        &self,
+        mut tx: sqlx::Transaction<'static, Postgres>,
+        reserved: Option<i64>,
+        writes: &[StagedTableWrite],
+        commit_metadata: &SnapshotCommitMetadata,
+        expected_base_snapshot_id: Option<i64>,
+    ) -> Result<MultiTableCommit> {
+        for write in writes {
+            // Official checks its conflicts first.
+            check_staged_conflicts(&mut tx, write, None).await?;
+            validate_staged_table(&mut tx, write).await?;
+            assert_table_not_in_other_catalog(self.catalog_id, write.table_id, &mut tx).await?;
+            validate_row_mutation_stage(write)?;
+        }
+        if let Some(expected) = expected_base_snapshot_id {
+            for write in writes {
+                detect_replace_conflict(
+                    write.table_id,
+                    expected,
+                    ConflictScope::of(write),
+                    &mut tx,
+                )
+                .await?;
+                detect_created_table_conflict(&mut tx, write.table_id, expected).await?;
+            }
+        }
+        let mut had_live_data = Vec::with_capacity(writes.len());
+        for write in writes {
+            let files: bool = sqlx::query_scalar(
+                "SELECT EXISTS(
+                     SELECT 1 FROM ducklake_data_file
+                     WHERE table_id = $1 AND end_snapshot IS NULL
+                 )",
+            )
+            .bind(write.table_id)
+            .fetch_one(&mut *tx)
+            .await?;
+            let mut inline_rows = 0i64;
+            for (table_name, system) in inlined_tables(&mut tx, write.table_id).await? {
+                let sql = format!(
+                    "SELECT COUNT(*)::BIGINT FROM {} WHERE {} IS NULL",
+                    quote_ident(&table_name),
+                    system.end_snapshot,
+                );
+                inline_rows += sqlx::query_scalar::<_, i64>(AssertSqlSafe(sql))
+                    .fetch_one(&mut *tx)
+                    .await?;
+            }
+            had_live_data.push((files, inline_rows > 0));
+        }
+        crate::metadata_writer_postgres::utc_snapshot_time(&mut tx).await?;
+        let snapshot_id: i64 = match reserved {
+            None => {
+                sqlx::query_scalar(
+                    "INSERT INTO ducklake_snapshot (snapshot_time, schema_version)
+                     VALUES (NOW(), 0) RETURNING snapshot_id",
+                )
+                .fetch_one(&mut *tx)
+                .await?
+            },
+            Some(reserved) => {
+                sqlx::query_scalar(
+                    "INSERT INTO ducklake_snapshot (snapshot_id, snapshot_time, schema_version)
+                     OVERRIDING SYSTEM VALUE VALUES ($1, NOW(), 0) RETURNING snapshot_id",
+                )
+                .bind(reserved)
+                .fetch_one(&mut *tx)
+                .await?
+            },
+        };
+        let mut schema_version = 0;
+        let mut schema_changed = false;
+        let mut committed_writes = Vec::with_capacity(writes.len());
+        let mut tables = Vec::with_capacity(writes.len());
+        for write in writes {
+            let (schema_id, table_id) = finalize_table_snapshot(
+                self.catalog_id,
+                snapshot_id,
+                &mut schema_version,
+                &mut schema_changed,
+                &write.schema_name,
+                &write.table_name,
+                write.table_id,
+                &write.columns,
+                &write.column_ids,
+                write.mode,
+                write.base_snapshot_id,
+                write.inserts_rows(),
+                &mut tx,
+            )
+            .await?;
+            let mut committed_write = write.clone();
+            committed_write.table_id = table_id;
+            committed_writes.push(committed_write);
+            tables.push(CommitIds {
+                snapshot_id,
+                schema_id,
+                table_id,
+            });
+        }
+
+        for (write, (had_files, had_inlined_rows)) in committed_writes.iter().zip(had_live_data) {
+            apply_dropped_data_file_stats(&mut tx, write.table_id, &write.dropped_files).await?;
+            // Files commit before inlined rows, so inlined rows draw their row
+            // ids after every file's, as official's commit assigns them.
+            if let StagedTableData::Files(files) = &write.data {
+                commit_files_at_snapshot(&mut tx, snapshot_id, write, files).await?;
+            }
+            if !write.inserted_files.is_empty() {
+                commit_files_at_snapshot(&mut tx, snapshot_id, write, &write.inserted_files)
+                    .await?;
+            }
+            if let StagedTableData::Inlined(batches) = &write.data {
+                commit_inlined_at_snapshot(
+                    &mut tx,
+                    Some(self.catalog_id),
+                    snapshot_id,
+                    write,
+                    batches,
+                )
+                .await?;
+            }
+            apply_positional_deletes_at_snapshot(
+                &mut tx,
+                write.table_id,
+                snapshot_id,
+                write.base_snapshot_id,
+                &write.positional_deletes,
+            )
+            .await?;
+            apply_inlined_deletes_at_snapshot(
+                &mut tx,
+                write.table_id,
+                snapshot_id,
+                write.base_snapshot_id,
+                &write.inlined_deletes,
+            )
+            .await?;
+            apply_row_mutation_at_snapshot(&mut tx, snapshot_id, write, Some(self.catalog_id))
+                .await?;
+            let changes_made = staged_table_write_changes(write, had_files, had_inlined_rows);
+            record_snapshot_changes(&mut tx, snapshot_id, &changes_made, commit_metadata).await?;
+        }
+        advance_catalog_head(self.catalog_id, snapshot_id, &mut tx).await?;
+        self.commit_networked(tx).await?;
+        Ok(MultiTableCommit {
+            snapshot_id,
+            tables,
+        })
+    }
 }
 
 #[cfg(test)]

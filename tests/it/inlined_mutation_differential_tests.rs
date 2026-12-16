@@ -4026,6 +4026,139 @@ pub(crate) mod redate {
                 expected
             );
         }
+
+        /// Another catalog of the store takes a snapshot id while each
+        /// delete file of a `DELETE` uploads, and another table of the same
+        /// catalog commits from the first re-upload on. The first attempt
+        /// loses its date. The retry locks the catalog and draws its id before
+        /// it uploads, so the second attempt commits, and the same catalog's
+        /// commit lands after it. Before the fix, every attempt lost its id to
+        /// the other catalog until the retries ran out (#471).
+        #[cfg_attr(all(feature = "skip-tests-with-docker", target_os = "macos"), ignore)]
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_retried_rewrite_reserves_its_snapshot_id() {
+            let container = Postgres::default().start().await.unwrap();
+            let port = container.get_host_port_ipv4(5432).await.unwrap();
+            let url = format!("postgresql://postgres:postgres@127.0.0.1:{port}/postgres");
+            let temp = tempfile::TempDir::new().unwrap();
+            let data = temp.path().join("data");
+            std::fs::create_dir_all(&data).unwrap();
+            let pool = sqlx::PgPool::connect(&url).await.unwrap();
+            datafusion_ducklake::initialize_multicatalog_schema(&pool)
+                .await
+                .unwrap();
+            let manager = MulticatalogManager::new(pool.clone());
+            let other_catalog = manager.create_catalog("other").await.unwrap();
+            let catalog = manager.create_catalog("lake").await.unwrap();
+            let side_for = async |catalog, name| {
+                let writer = PostgresMetadataWriter::with_pool(pool.clone(), catalog)
+                    .await
+                    .unwrap();
+                writer.set_data_path(data.to_str().unwrap()).unwrap();
+                CrateSide {
+                    writer: Arc::new(writer),
+                    provider: Arc::new(
+                        MulticatalogProvider::with_pool(pool.clone(), name)
+                            .await
+                            .unwrap(),
+                    ),
+                }
+            };
+            let side = side_for(catalog, "lake").await;
+            let other = Arc::new(side_for(other_catalog, "other").await);
+            super::conflict_setup(&side, ConflictSetup::WithDeleteFile(LIMIT)).await;
+            let append = |writer: Arc<dyn datafusion_ducklake::MetadataWriter>| async move {
+                DuckLakeTableWriter::new(writer, Arc::new(LocalFileSystem::new()))
+                    .unwrap()
+                    .append_table("main", "u", &[id_value([1], |_| "u".to_string())])
+                    .await
+                    .unwrap();
+            };
+            // `main.u` exists in both catalogs before the statement runs.
+            append(Arc::clone(&other.writer)).await;
+            append(Arc::clone(&side.writer)).await;
+
+            let puts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let same_catalog = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let store = Arc::new(super::EveryPutStore {
+                inner: LocalFileSystem::new(),
+                armed: std::sync::atomic::AtomicBool::new(true),
+                puts: std::sync::atomic::AtomicUsize::new(0),
+                hook: Box::new({
+                    let other = Arc::clone(&other);
+                    let lake = Arc::clone(&side.writer);
+                    let same_catalog = Arc::clone(&same_catalog);
+                    let puts = Arc::clone(&puts);
+                    move || {
+                        let other = Arc::clone(&other.writer);
+                        if puts.fetch_add(1, std::sync::atomic::Ordering::SeqCst) > 0 {
+                            // Waits for the catalog lock the retry holds.
+                            let lake = Arc::clone(&lake);
+                            same_catalog
+                                .lock()
+                                .unwrap()
+                                .push(tokio::spawn(append(lake)));
+                        }
+                        Box::pin(append(other))
+                    }
+                }),
+            });
+            let ctx = SessionContext::new();
+            ctx.register_object_store(
+                &url::Url::parse("file:///").unwrap(),
+                Arc::clone(&store) as _,
+            );
+            let lake =
+                DuckLakeCatalog::with_writer(Arc::clone(&side.provider), Arc::clone(&side.writer))
+                    .unwrap();
+            DuckLakeCatalog::register(&ctx, "lake", lake);
+            ctx.sql(DELETE_RANGE)
+                .await
+                .unwrap()
+                .collect()
+                .await
+                .unwrap();
+            store
+                .armed
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+            assert_eq!(
+                store.puts.load(std::sync::atomic::Ordering::SeqCst),
+                2,
+                "the first attempt's delete file and the reserved retry's"
+            );
+            let handles = std::mem::take(&mut *same_catalog.lock().unwrap());
+            assert_eq!(handles.len(), 1);
+            for handle in handles {
+                handle.await.unwrap();
+            }
+            // The same catalog's commit waited for the reserved one, so it is
+            // the head and the `DELETE` the snapshot before it.
+            let snapshots = side
+                .provider
+                .list_snapshots()
+                .unwrap()
+                .iter()
+                .map(|snapshot| snapshot.snapshot_id)
+                .collect::<Vec<_>>();
+            let before = |snapshot: i64| {
+                snapshots
+                    .iter()
+                    .copied()
+                    .filter(|id| *id < snapshot)
+                    .max()
+                    .unwrap()
+            };
+            let deleted = before(side.provider.get_current_snapshot().unwrap());
+            let expected: Vec<String> = (20..=26).map(|id| format!("{deleted}:{id}")).collect();
+            assert_eq!(
+                super::feed(&side, "ducklake_table_deletions", deleted, deleted).await,
+                expected
+            );
+            let previous = before(deleted);
+            let values = crate_values(&side.provider, &[previous, deleted]).await;
+            assert!(ids(&values[0]).contains(&20));
+            assert!(!ids(&values[1]).contains(&20));
+        }
     }
 }
 
