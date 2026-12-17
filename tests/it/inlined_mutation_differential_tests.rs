@@ -1957,6 +1957,7 @@ pub(crate) mod redate {
                         datafusion_ducklake::RewriteOptions {
                             delete_threshold: 0.0,
                             data_file_ids: None,
+                            sort: None,
                         },
                     )
                     .await
@@ -2753,6 +2754,7 @@ pub(crate) mod redate {
                         datafusion_ducklake::RewriteOptions {
                             delete_threshold: 0.0,
                             data_file_ids: None,
+                            sort: None,
                         },
                     )
                     .await

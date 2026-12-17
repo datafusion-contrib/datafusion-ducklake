@@ -11,6 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `PostgresMetadataWriter::with_reserved_retry_snapshots` (opt-in, not DuckLake behaviour): a retried
   delete-file rewrite holds the catalog lock, so it cannot lose its snapshot id to other commits. (#471)
+- `SortOptions` (`MergeOptions::sort`, `RewriteOptions::sort`): a pool and a batch size for the
+  sort a merge or delete rewrite of a sorted table runs. The sources and their read-ahead still read
+  in the session's pool; only the sort reserves from `pool`, and spills once `pool` refuses it more.
+  Unset, the sort runs in the session's pool as before. The files written are the same either way.
 - Column statistics record `UUID` bounds as canonical DuckDB UUID strings. (#435)
 - `DuckLakeWriteOptions::encode_memory` (and `DuckLakeTableWriter::with_encode_memory`): a write's
   own DataFusion `MemoryPool` that counts what encoding its row groups holds on an encode pool,
@@ -49,6 +53,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **BREAKING** (API): `MergeOptions` and `RewriteOptions` have a new public field, `sort`. A struct
+  literal that names every field needs `sort: None` or `..Default::default()`.
+- **BREAKING** (behaviour): a merge or delete rewrite of a sorted table writes its rows unsorted only
+  when a sort key fails to evaluate. Any other failure of its sort (the memory pool refusing it, the
+  spill disk failing, a source that cannot be read) fails the operation, where it used to write the
+  rows unsorted. A sort key of a type DataFusion's sort cannot order leaves the rows unsorted, as a
+  key DataFusion cannot plan does.
 - **BREAKING** (behaviour): keyed mutations take what they hold outside their batches from the
   session's memory pool (the runtime's `memory_pool`) as it grows, and give it back as they let
   go: every byte their sort reserves (its threshold, `KeyedMutationOptions::sort_memory_bytes`,

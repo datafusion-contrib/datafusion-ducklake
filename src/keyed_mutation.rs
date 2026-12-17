@@ -189,7 +189,7 @@ use futures::future::BoxFuture;
 use futures::{StreamExt, TryStreamExt};
 
 pub(crate) mod position_log;
-mod staged;
+pub(crate) mod staged;
 
 use crate::rowid_lookup::bounded;
 

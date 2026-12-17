@@ -906,6 +906,7 @@ async fn rewrite_preserves_partition_assignment() {
         RewriteOptions {
             delete_threshold: 0.5,
             data_file_ids: None,
+            sort: None,
         },
     )
     .await;

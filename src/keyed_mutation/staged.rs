@@ -279,7 +279,7 @@ fn sort_batch_rows(memory: usize, row_bytes: usize, batch_size: usize) -> usize 
 }
 
 /// What one row of `batch` takes in memory.
-fn row_bytes(batch: &RecordBatch) -> usize {
+pub(crate) fn row_bytes(batch: &RecordBatch) -> usize {
     batch.get_array_memory_size() / batch.num_rows().max(1)
 }
 
@@ -448,7 +448,7 @@ impl MemoryPool for SortPool {
 /// spills would ask for more than the merge reservation it keeps, whatever
 /// the pool's size. In place, the buffered batches are concatenated and
 /// sorted within that reservation.
-fn sort_context(
+pub(crate) fn sort_context(
     session: &TaskContext,
     pool: Arc<dyn MemoryPool>,
     memory: usize,
@@ -474,9 +474,9 @@ fn sort_context(
 }
 
 /// The rows a sort reads, handed out once.
-struct SortInput {
-    schema: SchemaRef,
-    rows: Mutex<Option<BoxStream<'static, DataFusionResult<RecordBatch>>>>,
+pub(crate) struct SortInput {
+    pub(crate) schema: SchemaRef,
+    pub(crate) rows: Mutex<Option<BoxStream<'static, DataFusionResult<RecordBatch>>>>,
 }
 
 impl std::fmt::Debug for SortInput {
@@ -666,7 +666,7 @@ fn out_of_sort_memory(error: DataFusionError, pool: &SortPool) -> DataFusionErro
 
 /// `schema` as a sort holds it: every view type in it in its large offset
 /// layout ([`sort_layout`]).
-fn sort_schema(schema: &SchemaRef) -> SchemaRef {
+pub(crate) fn sort_schema(schema: &SchemaRef) -> SchemaRef {
     let fields: Vec<Field> = schema
         .fields()
         .iter()
@@ -707,7 +707,7 @@ fn sort_layout(data_type: &DataType) -> DataType {
 
 /// `batch` with its columns cast to `schema`'s types: into the layout
 /// [`sort_schema`] gives a sort, or back out of it.
-fn relaid(batch: &RecordBatch, schema: &SchemaRef) -> DataFusionResult<RecordBatch> {
+pub(crate) fn relaid(batch: &RecordBatch, schema: &SchemaRef) -> DataFusionResult<RecordBatch> {
     let columns = batch
         .columns()
         .iter()
@@ -1000,32 +1000,13 @@ impl SortedKeys {
     }
 }
 
-/// A sort key of an insert that failed to evaluate over the staged rows: the
-/// one failure after which the rows are written in arrival order
-/// ([`is_sort_key_failure`]).
-#[derive(Debug)]
-struct SortKeyFailure(DataFusionError);
-
-impl std::fmt::Display for SortKeyFailure {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "a sort key failed to evaluate: {}", self.0)
-    }
-}
-
-impl std::error::Error for SortKeyFailure {}
+use crate::sort::SortKeyFailure;
 
 /// Whether `error`, of [`sorted_rows`], is a sort key that failed to evaluate
 /// over the staged rows, and nothing else: not a source that failed, nor a
 /// sort that ran out of memory or disk.
 pub(super) fn is_sort_key_failure(error: &DataFusionError) -> bool {
-    let mut current: Option<&(dyn std::error::Error + 'static)> = Some(error);
-    while let Some(error) = current {
-        if error.is::<SortKeyFailure>() {
-            return true;
-        }
-        current = error.source();
-    }
-    false
+    crate::sort::is_sort_key_failure(error)
 }
 
 /// `rows` (of `staged`, with their ordinals) sorted by `keys` (bound to
