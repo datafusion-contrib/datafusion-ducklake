@@ -101,6 +101,18 @@ async fn table_exists(pool: &PgPool, name: &str) -> bool {
 // Catalog shape: the actual point of #165
 // ---------------------------------------------------------------------------
 
+/// See [`crate::multicatalog_postgres_tests::assert_queued_commit_is_stamped_at_commit`].
+#[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(all(feature = "skip-tests-with-docker", target_os = "macos"), ignore)]
+async fn a_queued_commit_is_stamped_when_it_commits() {
+    let (writer, pool, _conn, _tmp, _container) = setup().await.unwrap();
+    crate::multicatalog_postgres_tests::assert_queued_commit_is_stamped_at_commit(
+        Arc::new(writer),
+        &pool,
+    )
+    .await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[cfg_attr(all(feature = "skip-tests-with-docker", target_os = "macos"), ignore)]
 async fn creates_no_multicatalog_tables() {
