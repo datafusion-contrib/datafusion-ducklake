@@ -1004,6 +1004,13 @@ pub(crate) struct RewrittenDelete {
 /// `ducklake_max_retry_count`, which bounds its attempts, the first included.
 const MAX_COMMIT_ATTEMPTS: u32 = 10;
 
+/// How many delete files a retried commit rewrites at once. Official rewrites
+/// them as concurrent tasks (duckdb/ducklake#1875) on its async scheduler
+/// (#1999): each mostly waits on storage, and the retry cannot take its
+/// snapshot id until all are written, so the fewer round trips, the shorter
+/// the window in which another commit can take the id first.
+const REDATE_CONCURRENCY: usize = 16;
+
 /// Official DuckLake's default `ducklake_retry_wait_ms`.
 const RETRY_WAIT_MS: f64 = 100.0;
 
@@ -2335,18 +2342,20 @@ impl DuckLakeTableWriter {
     ) -> Result<(DeleteFileInfo, i64, i64)> {
         self.refuse_encrypted_parquet("write a delete file")?;
         let table_key = self.table_key(schema_name, table_name)?;
-        self.write_rewritten_delete_file_at(&table_key, source, date)
+        self.write_rewritten_delete_file_at(&table_key, source, date, &mut Vec::new())
             .await
     }
 
     /// [`Self::write_rewritten_delete_file`] in the table directory
     /// `table_key` ([`Self::table_key`]), reading no catalog metadata: the
-    /// caller checks [`Self::refuse_encrypted_parquet`].
+    /// caller checks [`Self::refuse_encrypted_parquet`]. The object's key is
+    /// pushed to `written` before the upload starts.
     async fn write_rewritten_delete_file_at(
         &self,
         table_key: &str,
         source: &RewrittenDeleteSource,
         date: i64,
+        written: &mut Vec<ObjectPath>,
     ) -> Result<(DeleteFileInfo, i64, i64)> {
         let mut deletions = source
             .existing
@@ -2357,13 +2366,12 @@ impl DuckLakeTableWriter {
         deletions.sort_unstable();
         let begin_snapshot = deletions.iter().map(|(_, s)| *s).min().unwrap_or(date);
         let partial_max = deletions.iter().map(|(_, s)| *s).max().unwrap_or(date);
-        let mut written = Vec::new();
         let delete = self
             .write_delete_file_with_snapshots_at(
                 table_key,
                 &source.data_file_path,
                 &deletions,
-                &mut written,
+                written,
             )
             .await?;
         Ok((delete, begin_snapshot, partial_max))
@@ -4397,14 +4405,17 @@ impl DuckLakeWriteTransaction<'_> {
     /// A `DELETE` or `UPDATE` that rewrites a delete file dates its deletions
     /// to the snapshot after the one it read. When the catalog committed other
     /// snapshots first, the commit is refused, and the deletions are re-dated,
-    /// the delete files written again (removing those of the refused attempt)
-    /// and the commit retried. A backend that can reserve the next snapshot id
-    /// ([`MetadataWriter::reserve_commit_snapshot`]) re-dates to the reserved
-    /// id, writes the files and commits while it holds the catalog lock, so the
-    /// retry cannot lose the id again. Otherwise each retry waits official
-    /// DuckLake's backoff first, then re-dates to the snapshot after the
-    /// catalog's latest. Either way at most 10 attempts are made, as official's
-    /// default `ducklake_max_retry_count` allows; then the commit fails with
+    /// the delete files written again and the commit retried, as official
+    /// DuckLake retries it: each retry waits official's backoff, re-dates to
+    /// the snapshot after the catalog's latest and rewrites the files
+    /// concurrently, so another commit has as little time as it can to take
+    /// that id first. The refused attempt's files are removed after the next
+    /// attempt, not before it. A writer that opts in to reserving the id
+    /// ([`MetadataWriter::reserve_commit_snapshot`], not DuckLake behaviour)
+    /// instead re-dates to the reserved id, writes the files and commits while
+    /// it holds the catalog lock, so the retry cannot lose the id again.
+    /// Either way at most 10 attempts are made, as official's default
+    /// `ducklake_max_retry_count` allows; then the commit fails with
     /// official's "Exceeded the maximum retry count" error.
     /// Each attempt checks the commit's conflicts first: another transaction's
     /// deletion from, or compaction of, a data file the statement deletes
@@ -4421,6 +4432,11 @@ impl DuckLakeWriteTransaction<'_> {
         // lock, when the backend reserves one.
         let mut reserved: Option<Box<dyn crate::metadata_writer::ReservedCommitSnapshot + '_>> =
             None;
+        // The refused attempt's delete files, which nothing references. They
+        // are removed after the next attempt, so removing them does not widen
+        // the window in which another commit can take that attempt's id (or,
+        // with a reservation, hold the catalog lock longer).
+        let mut stale = Vec::new();
         let committed = loop {
             let writes = self
                 .writes
@@ -4440,6 +4456,7 @@ impl DuckLakeWriteTransaction<'_> {
                     self.expected_base_snapshot_id,
                 ),
             });
+            remove_stale(&writer.object_store, std::mem::take(&mut stale)).await;
             let e = match committed {
                 Ok(committed) => break committed,
                 Err(e) => e,
@@ -4493,9 +4510,10 @@ impl DuckLakeWriteTransaction<'_> {
                     },
                 };
                 if let Some(date) = date {
-                    if let Err(error) = self.redate(date, &keys).await {
+                    if let Err(error) = self.redate(date, &keys, &mut stale).await {
                         // Dropping the reservation rolls it back.
                         drop(reserved.take());
+                        remove_stale(&writer.object_store, std::mem::take(&mut stale)).await;
                         return Err(self.fail_cleaned(error).await);
                     }
                     continue;
@@ -4579,47 +4597,79 @@ impl DuckLakeWriteTransaction<'_> {
     }
 
     /// Write every rewritten delete file again with the statement's deletions
-    /// dated `date`, replacing the files of the refused attempt. `keys` are
-    /// the stages' table directories ([`Self::prepare_redate`]); this reads no
-    /// catalog metadata, so it can run while a reservation holds the catalog
-    /// lock.
-    async fn redate(&mut self, date: i64, keys: &[Option<String>]) -> Result<()> {
+    /// dated `date`, up to [`REDATE_CONCURRENCY`] at once, as official does.
+    /// `keys` are the stages' table directories ([`Self::prepare_redate`]);
+    /// this reads no catalog metadata, so it can run while a reservation holds
+    /// the catalog lock. The files of the refused attempt each new file
+    /// replaces are pushed to `stale`, for the caller to remove, even when
+    /// another file fails; a failed file's partial upload is staged for
+    /// cleanup.
+    async fn redate(
+        &mut self,
+        date: i64,
+        keys: &[Option<String>],
+        stale: &mut Vec<ObjectPath>,
+    ) -> Result<()> {
         let writer = self.writer;
-        for (prepared, table_key) in self.writes.iter_mut().zip(keys) {
-            let Some(table_key) = table_key else {
+        // Boxed, so the stream's futures name no closure lifetimes, which
+        // would keep the commit future from being `Send`.
+        let mut rewrites: Vec<futures::future::BoxFuture<'_, _>> = Vec::new();
+        for (stage, (prepared, key)) in self.writes.iter().zip(keys).enumerate() {
+            let Some(key) = key.as_deref() else {
                 continue;
             };
-            for (entry, source) in prepared
-                .write
-                .rewritten_deletes
-                .iter_mut()
-                .zip(&prepared.rewrite_sources)
-            {
-                let (delete, begin_snapshot, partial_max) = writer
-                    .write_rewritten_delete_file_at(table_key, source, date)
-                    .await?;
-                let new_path = object_key(table_key, &delete.path, delete.path_is_relative)?;
-                let old_path = object_key(
-                    table_key,
-                    &entry.delete.delete.path,
-                    entry.delete.delete.path_is_relative,
-                )?;
-                prepared.object_paths.push(new_path);
-                entry.delete.delete = delete;
-                entry.delete.begin_snapshot = begin_snapshot;
-                entry.delete.partial_max = Some(partial_max);
-                // The refused attempt's file is referenced by nothing.
-                match writer.object_store.delete(&old_path).await {
-                    Ok(())
-                    | Err(object_store::Error::NotFound {
-                        ..
-                    }) => {},
-                    Err(error) => return Err(error.into()),
-                }
-                prepared.object_paths.retain(|path| *path != old_path);
+            for (index, source) in prepared.rewrite_sources.iter().enumerate() {
+                rewrites.push(Box::pin(async move {
+                    let mut written = Vec::new();
+                    let outcome = writer
+                        .write_rewritten_delete_file_at(key, source, date, &mut written)
+                        .await;
+                    (stage, index, written, outcome)
+                }));
             }
         }
-        Ok(())
+        let rewritten = futures::stream::iter(rewrites)
+            .buffer_unordered(REDATE_CONCURRENCY)
+            .collect::<Vec<_>>()
+            .await;
+        let mut failure = None;
+        for (stage, index, written, outcome) in rewritten {
+            let prepared = &mut self.writes[stage];
+            let (delete, begin_snapshot, partial_max) = match outcome {
+                Ok(outcome) => outcome,
+                Err(error) => {
+                    prepared.object_paths.extend(written);
+                    failure.get_or_insert(error);
+                    continue;
+                },
+            };
+            let table_key = keys[stage].as_deref().unwrap_or_default();
+            let entry = &mut prepared.write.rewritten_deletes[index];
+            let paths =
+                object_key(table_key, &delete.path, delete.path_is_relative).and_then(|new_path| {
+                    object_key(
+                        table_key,
+                        &entry.delete.delete.path,
+                        entry.delete.delete.path_is_relative,
+                    )
+                    .map(|old_path| (new_path, old_path))
+                });
+            let (new_path, old_path) = match paths {
+                Ok(paths) => paths,
+                Err(error) => {
+                    prepared.object_paths.extend(written);
+                    failure.get_or_insert(error);
+                    continue;
+                },
+            };
+            prepared.object_paths.push(new_path);
+            prepared.object_paths.retain(|path| *path != old_path);
+            stale.push(old_path);
+            entry.delete.delete = delete;
+            entry.delete.begin_snapshot = begin_snapshot;
+            entry.delete.partial_max = Some(partial_max);
+        }
+        failure.map_or(Ok(()), Err)
     }
 
     /// `error`, once the staged files are removed: the metadata transaction
@@ -4655,6 +4705,14 @@ impl DuckLakeWriteTransaction<'_> {
             )));
         }
         Ok(())
+    }
+}
+
+/// Remove the delete files a retried commit replaced. Nothing references them,
+/// so a failure only leaves an orphan for the orphan sweep, and is logged.
+async fn remove_stale(object_store: &Arc<dyn ObjectStore>, stale: Vec<ObjectPath>) {
+    for failure in remove_objects(object_store, stale).await {
+        tracing::warn!(error = %failure, "failed to remove a replaced delete file");
     }
 }
 

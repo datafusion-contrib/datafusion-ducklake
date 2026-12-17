@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `PostgresMetadataWriter::with_reserved_retry_snapshots` (opt-in, not DuckLake behaviour): a retried
+  delete-file rewrite holds the catalog lock, so it cannot lose its snapshot id to other commits. (#471)
 - Column statistics record `UUID` bounds as canonical DuckDB UUID strings. (#435)
 - `DuckLakeWriteOptions::encode_memory` (and `DuckLakeTableWriter::with_encode_memory`): a write's
   own DataFusion `MemoryPool` that counts what encoding its row groups holds on an encode pool,
@@ -98,8 +100,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- On PostgreSQL multicatalog, a `DELETE`/`UPDATE` that rewrites a delete file no longer runs out of
-  retries while other tables or catalogs commit. (#471)
+- A retried `DELETE`/`UPDATE` that rewrites delete files backs off before re-dating and rewrites
+  them concurrently, as official does, so concurrent commits exhaust its retries far less. (#471)
 - A row group's bloom filters are sized for its distinct values, as DuckDB sizes them, not for a
   full row group's: writing a few rows no longer holds about 256 KiB per low-cardinality column.
 - A keyed mutation also charges to the session's memory pool what it holds while it matches the

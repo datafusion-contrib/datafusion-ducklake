@@ -1763,6 +1763,7 @@ pub struct PostgresMetadataWriter {
     lock_timeout_ms: u32,
     commit_guard: Option<Arc<dyn PostgresCommitGuard>>,
     data_inlining_row_limit: Option<usize>,
+    reserve_retry_snapshots: bool,
 }
 
 impl PostgresMetadataWriter {
@@ -2481,6 +2482,7 @@ impl PostgresMetadataWriter {
             lock_timeout_ms: DEFAULT_LOCK_TIMEOUT_MS,
             commit_guard: None,
             data_inlining_row_limit: None,
+            reserve_retry_snapshots: false,
         })
     }
 
@@ -2526,6 +2528,32 @@ impl PostgresMetadataWriter {
     #[must_use]
     pub fn with_data_inlining_row_limit(mut self, limit: usize) -> Self {
         self.data_inlining_row_limit = Some(limit);
+        self
+    }
+
+    /// Opt in to locking the catalog for the retry of a commit whose
+    /// rewritten delete files lost their snapshot id to another commit
+    /// ([`MetadataWriter::reserve_commit_snapshot`]). Off by default.
+    ///
+    /// **This is not DuckLake behaviour.** Official DuckLake retries such a
+    /// commit without a lock: it waits, re-dates the files to the snapshot
+    /// after the catalog's latest and commits, which another commit can still
+    /// beat. Upstream was offered the lock (duckdb/ducklake#1866) and chose to
+    /// shorten the re-dating instead (duckdb/ducklake#1875, #1999), as this
+    /// crate does by default. With the lock, a retry draws its snapshot id and
+    /// holds the catalog lock while it rewrites the files, so it cannot lose
+    /// the id again, however often other catalogs of the store commit. The
+    /// costs:
+    ///
+    /// - Every other commit to this catalog waits for the rewrite, and fails
+    ///   once it has waited [`Self::with_lock_timeout`].
+    /// - The retried snapshot is stamped when it commits, while the commits
+    ///   queued behind it are stamped when their transaction began, so their
+    ///   times can run behind their ids by the length of the rewrite, which
+    ///   misleads time-based lookups (`with_snapshot_at`, expiry by age).
+    #[must_use]
+    pub fn with_reserved_retry_snapshots(mut self, reserve: bool) -> Self {
+        self.reserve_retry_snapshots = reserve;
         self
     }
 
@@ -7543,6 +7571,11 @@ impl MetadataWriter for PostgresMetadataWriter {
     fn reserve_commit_snapshot(
         &self,
     ) -> Result<Option<Box<dyn crate::metadata_writer::ReservedCommitSnapshot + '_>>> {
+        // Official DuckLake takes no lock here; the lock is an opt-in
+        // divergence, see `with_reserved_retry_snapshots`.
+        if !self.reserve_retry_snapshots {
+            return Ok(None);
+        }
         self.block_on(async {
             let mut tx = self.pool.begin().await?;
             lock_catalog(self.catalog_id, self.lock_timeout_ms, &mut tx).await?;

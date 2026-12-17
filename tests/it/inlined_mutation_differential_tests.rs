@@ -4029,14 +4029,28 @@ pub(crate) mod redate {
 
         /// While each delete file of a `DELETE` uploads, another catalog of
         /// the store and another table of the statement's own catalog both
-        /// commit, as on a busy store. The first attempt loses its date. The
-        /// retry locks the catalog and draws its id before it uploads, so the
-        /// same catalog's commit during the re-upload waits for the lock, and
-        /// the second attempt commits. Before the fix, every attempt lost its
-        /// id until the retries ran out (#471).
+        /// commit, as on a busy store. The first attempt loses its date. With
+        /// `with_reserved_retry_snapshots`, the retry locks the catalog and
+        /// draws its id before it uploads, so the same catalog's commit during
+        /// the re-upload waits for the lock, and the second attempt commits.
+        /// Without it, every attempt loses its id until the retries run out
+        /// (#471).
         #[cfg_attr(all(feature = "skip-tests-with-docker", target_os = "macos"), ignore)]
         #[tokio::test(flavor = "multi_thread")]
         async fn a_retried_rewrite_reserves_its_snapshot_id() {
+            retry_under_a_commit_per_upload(true).await;
+        }
+
+        /// By default the retry takes no lock, as official DuckLake's does: a
+        /// commit made during every upload takes every attempt's id, and the
+        /// retries run out with official's error.
+        #[cfg_attr(all(feature = "skip-tests-with-docker", target_os = "macos"), ignore)]
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_retried_rewrite_takes_no_lock_by_default() {
+            retry_under_a_commit_per_upload(false).await;
+        }
+
+        async fn retry_under_a_commit_per_upload(reserve: bool) {
             let container = Postgres::default().start().await.unwrap();
             let port = container.get_host_port_ipv4(5432).await.unwrap();
             let url = format!("postgresql://postgres:postgres@127.0.0.1:{port}/postgres");
@@ -4053,7 +4067,8 @@ pub(crate) mod redate {
             let side_for = async |catalog, name| {
                 let writer = PostgresMetadataWriter::with_pool(pool.clone(), catalog)
                     .await
-                    .unwrap();
+                    .unwrap()
+                    .with_reserved_retry_snapshots(reserve);
                 writer.set_data_path(data.to_str().unwrap()).unwrap();
                 CrateSide {
                     writer: Arc::new(writer),
@@ -4137,15 +4152,25 @@ pub(crate) mod redate {
                 DuckLakeCatalog::with_writer(Arc::clone(&side.provider), Arc::clone(&side.writer))
                     .unwrap();
             DuckLakeCatalog::register(&ctx, "lake", lake);
-            ctx.sql(DELETE_RANGE)
-                .await
-                .unwrap()
-                .collect()
-                .await
-                .unwrap();
+            let deleted = ctx.sql(DELETE_RANGE).await.unwrap().collect().await;
             store
                 .armed
                 .store(false, std::sync::atomic::Ordering::SeqCst);
+            if !reserve {
+                let error = deleted.unwrap_err().to_string();
+                assert!(
+                    error.contains("Exceeded the maximum retry count of 10"),
+                    "{error}"
+                );
+                assert_eq!(store.puts.load(std::sync::atomic::Ordering::SeqCst), 10);
+                let commits = std::mem::take(&mut *same_catalog.lock().unwrap());
+                for (did_wait, commit) in commits {
+                    assert!(!did_wait, "no attempt holds the catalog lock");
+                    commit.await.unwrap();
+                }
+                return;
+            }
+            deleted.unwrap();
             assert_eq!(
                 store.puts.load(std::sync::atomic::Ordering::SeqCst),
                 2,

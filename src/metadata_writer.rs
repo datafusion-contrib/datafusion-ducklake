@@ -5677,13 +5677,19 @@ pub trait MetadataWriter: Send + Sync + std::fmt::Debug {
     /// metadata through this writer in the meantime.
     ///
     /// Other commits to the catalog wait for the lock meanwhile, up to the
-    /// writer's lock timeout. A commit that waits for it blocks its thread, so
-    /// on a `current_thread` runtime one made by another task of the same
-    /// runtime also stops the uploads it waits for, until its lock timeout
-    /// fails it.
+    /// writer's lock timeout. A commit that waits for it blocks its thread. On
+    /// a multi-threaded runtime the worker is handed off first, so the uploads
+    /// go on; on a `current_thread` runtime one made by another task of the
+    /// same runtime also stops the uploads it waits for, until its lock
+    /// timeout fails it.
     ///
-    /// Default: `None`. The commit then retries by re-dating to
-    /// [`Self::next_snapshot_id`], which another commit can still take first.
+    /// This is not DuckLake behaviour: official retries without a lock (see
+    /// `PostgresMetadataWriter::with_reserved_retry_snapshots`, the only
+    /// writer that implements it, and only when opted in).
+    ///
+    /// Default: `None`. The commit then retries as official does: it waits,
+    /// then re-dates to [`Self::next_snapshot_id`], which another commit can
+    /// still take first.
     fn reserve_commit_snapshot(&self) -> Result<Option<Box<dyn ReservedCommitSnapshot + '_>>> {
         Ok(None)
     }
