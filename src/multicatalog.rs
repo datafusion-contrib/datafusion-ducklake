@@ -77,7 +77,7 @@ pub(crate) async fn drop_live_table(
     crate::metadata_writer_postgres::utc_snapshot_time(tx).await?;
     let drop_snapshot: i64 = sqlx::query(
         "INSERT INTO ducklake_snapshot (snapshot_time, schema_version)
-             VALUES (CURRENT_TIMESTAMP, 0) RETURNING snapshot_id",
+             VALUES (clock_timestamp(), 0) RETURNING snapshot_id",
     )
     .fetch_one(&mut **tx)
     .await?

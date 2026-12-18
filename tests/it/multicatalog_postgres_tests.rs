@@ -53,6 +53,90 @@ async fn migrate_as_an_earlier_release(pool: &PgPool) {
         .await
         .unwrap();
 }
+/// A commit queued behind another transaction's hold on `ducklake_snapshot`
+/// is stamped with the time it inserts its snapshot, as official stamps it
+/// (`clock_timestamp()`), not when its transaction began (`NOW()`): its time
+/// is at least the moment the hold is released, and snapshot times never
+/// decrease with snapshot ids, which `with_snapshot_at` and expiry by age rely
+/// on.
+pub(crate) async fn assert_queued_commit_is_stamped_at_commit(
+    writer: Arc<dyn MetadataWriter>,
+    pool: &PgPool,
+) {
+    let mut hold = pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE ducklake_snapshot IN EXCLUSIVE MODE")
+        .execute(&mut *hold)
+        .await
+        .unwrap();
+    let commit = tokio::task::spawn_blocking(move || writer.create_snapshot());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        let waiting: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock'",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        if waiting > 0 {
+            break;
+        }
+        assert!(
+            !commit.is_finished(),
+            "the commit did not wait for the hold"
+        );
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the commit never waited for the hold"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    // Long enough that a stamp taken when the commit began is told apart.
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    let released: chrono::DateTime<chrono::Utc> = sqlx::query_scalar("SELECT clock_timestamp()")
+        .fetch_one(&mut *hold)
+        .await
+        .unwrap();
+    hold.commit().await.unwrap();
+    let snapshot_id = commit.await.unwrap().unwrap();
+    let stamped: chrono::DateTime<chrono::Utc> =
+        sqlx::query_scalar("SELECT snapshot_time FROM ducklake_snapshot WHERE snapshot_id = $1")
+            .bind(snapshot_id)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert!(
+        stamped >= released,
+        "snapshot {snapshot_id} stamped {stamped}, before it could commit at {released}"
+    );
+    let times: Vec<(i64, chrono::DateTime<chrono::Utc>)> =
+        sqlx::query_as("SELECT snapshot_id, snapshot_time FROM ducklake_snapshot ORDER BY 1")
+            .fetch_all(pool)
+            .await
+            .unwrap();
+    for pair in times.windows(2) {
+        assert!(
+            pair[0].1 <= pair[1].1,
+            "snapshot times run backwards: {pair:?}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(all(feature = "skip-tests-with-docker", target_os = "macos"), ignore)]
+async fn a_queued_commit_is_stamped_when_it_commits() {
+    let (pool, _container) = spin_up_postgres().await.unwrap();
+    let manager = MulticatalogManager::new(pool.clone());
+    // Another catalog's snapshots share the table and the id sequence.
+    manager.create_catalog("other").await.unwrap();
+    let catalog_id = manager.create_catalog("lake").await.unwrap();
+    let writer = PostgresMetadataWriter::with_pool(pool.clone(), catalog_id)
+        .await
+        .unwrap();
+    let temp = tempfile::TempDir::new().unwrap();
+    writer.set_data_path(temp.path().to_str().unwrap()).unwrap();
+    assert_queued_commit_is_stamped_at_commit(Arc::new(writer), &pool).await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[cfg_attr(all(feature = "skip-tests-with-docker", target_os = "macos"), ignore)]
 async fn multicatalog_provider_reads_inlined_rows() {

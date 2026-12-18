@@ -2931,7 +2931,7 @@ async fn insert_metadata_snapshot(
     crate::metadata_writer_postgres::utc_snapshot_time(tx).await?;
     let snapshot_id: i64 = sqlx::query(
         "INSERT INTO ducklake_snapshot (snapshot_time, schema_version)
-         VALUES (NOW(), 0) RETURNING snapshot_id",
+         VALUES (clock_timestamp(), 0) RETURNING snapshot_id",
     )
     .fetch_one(&mut **tx)
     .await?
@@ -4094,7 +4094,7 @@ async fn finalize_snapshot(
     crate::metadata_writer_postgres::utc_snapshot_time(tx).await?;
     let snapshot_id: i64 = sqlx::query(
         "INSERT INTO ducklake_snapshot (snapshot_time, schema_version)
-         VALUES (NOW(), 0) RETURNING snapshot_id",
+         VALUES (clock_timestamp(), 0) RETURNING snapshot_id",
     )
     .fetch_one(&mut **tx)
     .await?
@@ -6340,7 +6340,7 @@ impl MetadataWriter for PostgresMetadataWriter {
             crate::metadata_writer_postgres::utc_snapshot_time(&mut tx).await?;
             let row = sqlx::query(
                 "INSERT INTO ducklake_snapshot (snapshot_time, schema_version)
-                 VALUES (CURRENT_TIMESTAMP, 0) RETURNING snapshot_id",
+                 VALUES (clock_timestamp(), 0) RETURNING snapshot_id",
             )
             .fetch_one(&mut *tx)
             .await?;
@@ -6581,7 +6581,7 @@ impl MetadataWriter for PostgresMetadataWriter {
             crate::metadata_writer_postgres::utc_snapshot_time(&mut tx).await?;
             let snapshot_id: i64 = sqlx::query(
                 "INSERT INTO ducklake_snapshot (snapshot_time, schema_version)
-                 VALUES (NOW(), 0) RETURNING snapshot_id",
+                 VALUES (clock_timestamp(), 0) RETURNING snapshot_id",
             )
             .fetch_one(&mut *tx)
             .await?
@@ -7621,7 +7621,7 @@ impl MetadataWriter for PostgresMetadataWriter {
             crate::metadata_writer_postgres::utc_snapshot_time(&mut tx).await?;
             let snapshot_id: i64 = sqlx::query(
                 "INSERT INTO ducklake_snapshot (snapshot_time, schema_version)
-                 VALUES (NOW(), 0) RETURNING snapshot_id",
+                 VALUES (clock_timestamp(), 0) RETURNING snapshot_id",
             )
             .fetch_one(&mut *tx)
             .await?
@@ -7710,7 +7710,7 @@ impl MetadataWriter for PostgresMetadataWriter {
             crate::metadata_writer_postgres::utc_snapshot_time(&mut tx).await?;
             let snapshot_id: i64 = sqlx::query(
                 "INSERT INTO ducklake_snapshot (snapshot_time, schema_version)
-                 VALUES (NOW(), 0) RETURNING snapshot_id",
+                 VALUES (clock_timestamp(), 0) RETURNING snapshot_id",
             )
             .fetch_one(&mut *tx)
             .await?
@@ -8027,7 +8027,7 @@ impl MetadataWriter for PostgresMetadataWriter {
             crate::metadata_writer_postgres::utc_snapshot_time(&mut tx).await?;
             let snapshot_id: i64 = sqlx::query(
                 "INSERT INTO ducklake_snapshot (snapshot_time, schema_version)
-                 VALUES (NOW(), 0) RETURNING snapshot_id",
+                 VALUES (clock_timestamp(), 0) RETURNING snapshot_id",
             )
             .fetch_one(&mut *tx)
             .await?
@@ -8664,7 +8664,7 @@ impl MetadataWriter for PostgresMetadataWriter {
             crate::metadata_writer_postgres::utc_snapshot_time(&mut tx).await?;
             let snapshot_id: i64 = sqlx::query(
                 "INSERT INTO ducklake_snapshot (snapshot_time, schema_version)
-                 VALUES (NOW(), 0) RETURNING snapshot_id",
+                 VALUES (clock_timestamp(), 0) RETURNING snapshot_id",
             )
             .fetch_one(&mut *tx)
             .await?
@@ -8807,7 +8807,7 @@ impl MetadataWriter for PostgresMetadataWriter {
             crate::metadata_writer_postgres::utc_snapshot_time(&mut tx).await?;
             let snapshot_id: i64 = sqlx::query(
                 "INSERT INTO ducklake_snapshot (snapshot_time, schema_version)
-                 VALUES (NOW(), 0) RETURNING snapshot_id",
+                 VALUES (clock_timestamp(), 0) RETURNING snapshot_id",
             )
             .fetch_one(&mut *tx)
             .await?
@@ -8892,7 +8892,7 @@ impl MetadataWriter for PostgresMetadataWriter {
             crate::metadata_writer_postgres::utc_snapshot_time(&mut tx).await?;
             let snapshot_id: i64 = sqlx::query(
                 "INSERT INTO ducklake_snapshot (snapshot_time, schema_version)
-                 VALUES (NOW(), 0) RETURNING snapshot_id",
+                 VALUES (clock_timestamp(), 0) RETURNING snapshot_id",
             )
             .fetch_one(&mut *tx)
             .await?
@@ -9019,7 +9019,7 @@ impl MetadataWriter for PostgresMetadataWriter {
             crate::metadata_writer_postgres::utc_snapshot_time(&mut tx).await?;
             let snapshot_id: i64 = sqlx::query(
                 "INSERT INTO ducklake_snapshot (snapshot_time, schema_version)
-                 VALUES (NOW(), 0) RETURNING snapshot_id",
+                 VALUES (clock_timestamp(), 0) RETURNING snapshot_id",
             )
             .fetch_one(&mut *tx)
             .await?
@@ -9103,7 +9103,7 @@ impl MetadataWriter for PostgresMetadataWriter {
             crate::metadata_writer_postgres::utc_snapshot_time(&mut tx).await?;
             let snapshot_id: i64 = sqlx::query(
                 "INSERT INTO ducklake_snapshot (snapshot_time, schema_version)
-                 VALUES (NOW(), 0) RETURNING snapshot_id",
+                 VALUES (clock_timestamp(), 0) RETURNING snapshot_id",
             )
             .fetch_one(&mut *tx)
             .await?
@@ -9405,7 +9405,7 @@ impl MetadataWriter for PostgresMetadataWriter {
             crate::metadata_writer_postgres::utc_snapshot_time(&mut tx).await?;
             let snapshot_id: i64 = sqlx::query(
                 "INSERT INTO ducklake_snapshot (snapshot_time, schema_version)
-                 VALUES (NOW(), 0) RETURNING snapshot_id",
+                 VALUES (clock_timestamp(), 0) RETURNING snapshot_id",
             )
             .fetch_one(&mut *tx)
             .await?
@@ -9652,7 +9652,7 @@ impl MetadataWriter for PostgresMetadataWriter {
             crate::metadata_writer_postgres::utc_snapshot_time(&mut tx).await?;
             let snapshot_id: i64 = sqlx::query(
                 "INSERT INTO ducklake_snapshot (snapshot_time, schema_version)
-                 VALUES (NOW(), 0) RETURNING snapshot_id",
+                 VALUES (clock_timestamp(), 0) RETURNING snapshot_id",
             )
             .fetch_one(&mut *tx)
             .await?
@@ -10275,14 +10275,13 @@ impl PostgresMetadataWriter {
             None => {
                 sqlx::query_scalar(
                     "INSERT INTO ducklake_snapshot (snapshot_time, schema_version)
-                     VALUES (NOW(), 0) RETURNING snapshot_id",
+                     VALUES (clock_timestamp(), 0) RETURNING snapshot_id",
                 )
                 .fetch_one(&mut *tx)
                 .await?
             },
-            // `NOW()` is when the transaction began, which for a reservation
-            // is before the caller wrote its files: the snapshot is timed
-            // when it commits instead.
+            // A reservation's transaction began before the caller wrote its
+            // files: `clock_timestamp()` times the snapshot when it commits.
             Some(reserved) => {
                 sqlx::query_scalar(
                     "INSERT INTO ducklake_snapshot (snapshot_id, snapshot_time, schema_version)

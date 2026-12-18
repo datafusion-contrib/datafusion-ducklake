@@ -113,6 +113,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - A retried `DELETE`/`UPDATE` that rewrites delete files backs off before re-dating and rewrites
   them concurrently, as official does, so concurrent commits exhaust its retries far less. (#471)
+- PostgreSQL snapshots are stamped when they commit (`clock_timestamp()`), as official stamps them, so
+  a commit queued behind another no longer gets an earlier time than a lower snapshot id.
 - A row group's bloom filters are sized for its distinct values, as DuckDB sizes them, not for a
   full row group's: writing a few rows no longer holds about 256 KiB per low-cardinality column.
 - A keyed mutation also charges to the session's memory pool what it holds while it matches the
