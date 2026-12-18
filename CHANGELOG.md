@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `PostgresMetadataWriter::with_reserved_retry_snapshots` (opt-in, not DuckLake behaviour): a retried
+  delete-file rewrite holds the catalog lock, so it cannot lose its snapshot id to other commits. (#471)
 - `SortOptions` (`MergeOptions::sort`, `RewriteOptions::sort`): a pool and a batch size for the
   sort a merge or delete rewrite of a sorted table runs. The sources and their read-ahead still read
   in the session's pool; only the sort reserves from `pool`, and spills once `pool` refuses it more.
@@ -109,6 +111,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A retried `DELETE`/`UPDATE` that rewrites delete files backs off before re-dating and rewrites
+  them concurrently, as official does, so concurrent commits exhaust its retries far less. (#471)
 - PostgreSQL snapshots are stamped when they commit (`clock_timestamp()`), as official stamps them, so
   a commit queued behind another no longer gets an earlier time than a lower snapshot id.
 - A row group's bloom filters are sized for its distinct values, as DuckDB sizes them, not for a
