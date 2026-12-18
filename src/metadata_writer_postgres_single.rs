@@ -1742,7 +1742,7 @@ async fn insert_snapshot(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>) -> Resu
     sqlx::query(
         "INSERT INTO ducklake_snapshot
              (snapshot_id, snapshot_time, schema_version, next_catalog_id, next_file_id)
-         SELECT $1, NOW(), $2, next_catalog_id, next_file_id
+         SELECT $1, clock_timestamp(), $2, next_catalog_id, next_file_id
          FROM (SELECT 1) AS one
          LEFT JOIN (SELECT next_catalog_id, next_file_id FROM ducklake_snapshot
                     ORDER BY snapshot_id DESC LIMIT 1) AS head ON TRUE",
