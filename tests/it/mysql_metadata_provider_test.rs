@@ -150,6 +150,7 @@ async fn init_schema(pool: &MySqlPool) -> anyhow::Result<()> {
             file_size_bytes BIGINT NOT NULL,
             footer_size BIGINT,
             encryption_key VARCHAR(255),
+            record_count BIGINT,
             begin_snapshot BIGINT NOT NULL DEFAULT 1,
             end_snapshot BIGINT,
             FOREIGN KEY (table_id) REFERENCES ducklake_table(table_id)
@@ -377,8 +378,8 @@ async fn populate_test_data(provider: &MySqlMetadataProvider) -> anyhow::Result<
 
     // Insert data file
     sqlx::query(
-        "INSERT INTO ducklake_data_file (data_file_id, table_id, path, path_is_relative, file_size_bytes, footer_size, begin_snapshot)
-         VALUES (?, ?, ?, ?, ?, ?, ?)"
+        "INSERT INTO ducklake_data_file (data_file_id, table_id, path, path_is_relative, file_size_bytes, footer_size, record_count, begin_snapshot)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
     )
     .bind(1i64)
     .bind(1i64)
@@ -386,13 +387,14 @@ async fn populate_test_data(provider: &MySqlMetadataProvider) -> anyhow::Result<
     .bind(true)
     .bind(1024i64)
     .bind(Some(128i64))
+    .bind(100i64)
     .bind(1i64)
     .execute(pool)
     .await?;
 
     sqlx::query(
-        "INSERT INTO ducklake_data_file (data_file_id, table_id, path, path_is_relative, file_size_bytes, footer_size, begin_snapshot)
-         VALUES (?, ?, ?, ?, ?, ?, ?)"
+        "INSERT INTO ducklake_data_file (data_file_id, table_id, path, path_is_relative, file_size_bytes, footer_size, record_count, begin_snapshot)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
     )
     .bind(2i64)
     .bind(1i64)
@@ -400,6 +402,7 @@ async fn populate_test_data(provider: &MySqlMetadataProvider) -> anyhow::Result<
     .bind(true)
     .bind(2048i64)
     .bind(Some(256i64))
+    .bind(200i64)
     .bind(1i64)
     .execute(pool)
     .await?;
@@ -1065,9 +1068,14 @@ async fn test_list_all_files() {
     assert_eq!(files[0].table_name, "users");
     assert_eq!(files[0].file.file.path, "data_001.parquet");
     assert!(files[0].file.delete_file.is_some());
+    // The file's own row count, not its delete file's (#245).
+    assert_eq!(files[0].file.max_row_count, Some(100));
+    assert_eq!(files[0].file.delete_count, Some(5));
 
     assert_eq!(files[1].file.file.path, "data_002.parquet");
     assert!(files[1].file.delete_file.is_none());
+    assert_eq!(files[1].file.max_row_count, Some(200));
+    assert_eq!(files[1].file.delete_count, None);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1313,7 +1321,6 @@ async fn create_provider_with_file_stats(
     let pool = &provider.pool;
     sqlx::query(
         "ALTER TABLE ducklake_data_file
-             ADD COLUMN record_count BIGINT,
              ADD COLUMN row_id_start BIGINT,
              ADD COLUMN mapping_id BIGINT",
     )

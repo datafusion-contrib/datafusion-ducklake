@@ -414,3 +414,118 @@ async fn test_function_rejects_arguments() -> Result<(), Box<dyn std::error::Err
     println!("✓ Function argument validation test passed");
     Ok(())
 }
+
+// `record_count` in `information_schema.files` (#245)
+
+/// Writes one 5-row file into `lake.main.products` and deletes 2 of its rows,
+/// then writes one 3-row file into `lake.main.clean`, with no deletes.
+/// `attach` is the DuckLake metadata location, e.g. `ducklake:/x.ducklake` or
+/// `ducklake:sqlite:/x.sqlite`.
+fn write_file_with_deletes(attach: &str, data_path: &std::path::Path, extensions: &[&str]) {
+    common::ensure_ducklake_installed();
+    for extension in extensions {
+        common::ensure_extension_installed(extension);
+    }
+    let conn = duckdb::Connection::open_in_memory().unwrap();
+    conn.execute_batch("LOAD ducklake;").unwrap();
+    for extension in extensions {
+        conn.execute_batch(&format!("LOAD {extension};")).unwrap();
+    }
+    conn.execute_batch(&format!(
+        "ATTACH '{attach}' AS lake (DATA_PATH '{}', DATA_INLINING_ROW_LIMIT 0);
+         CREATE TABLE lake.main.products (id INT);
+         INSERT INTO lake.main.products VALUES (1), (2), (3), (4), (5);
+         DELETE FROM lake.main.products WHERE id IN (2, 4);
+         CREATE TABLE lake.main.clean (id INT);
+         INSERT INTO lake.main.clean VALUES (1), (2), (3);",
+        data_path.display()
+    ))
+    .unwrap();
+}
+
+/// Each file reports its own row count: not its delete count when it has a
+/// delete file, and not NULL when it has none.
+async fn assert_record_count_is_row_count<P>(provider: P)
+where
+    P: datafusion_ducklake::metadata_provider::MetadataProvider + 'static,
+{
+    let snapshot = provider.get_current_snapshot().unwrap();
+    let files: Vec<_> = provider
+        .list_all_files(snapshot)
+        .unwrap()
+        .into_iter()
+        .filter(|f| f.table_name == "products")
+        .collect();
+    assert_eq!(files.len(), 1, "one data file");
+    assert!(files[0].file.delete_file.is_some(), "it has a delete file");
+    assert_eq!(files[0].file.max_row_count, Some(5), "rows in the file");
+    assert_eq!(files[0].file.delete_count, Some(2), "rows deleted");
+
+    let clean: Vec<_> = provider
+        .list_all_files(snapshot)
+        .unwrap()
+        .into_iter()
+        .filter(|f| f.table_name == "clean")
+        .collect();
+    assert_eq!(clean.len(), 1, "one data file");
+    assert!(clean[0].file.delete_file.is_none(), "it has no delete file");
+    assert_eq!(clean[0].file.max_row_count, Some(3), "rows in the file");
+    assert_eq!(clean[0].file.delete_count, None, "no rows deleted");
+
+    let catalog = DuckLakeCatalog::new(provider).unwrap();
+    let ctx = SessionContext::new();
+    ctx.register_catalog("ducklake", Arc::new(catalog));
+    let batches = ctx
+        .sql(
+            "SELECT record_count FROM ducklake.information_schema.files
+             WHERE table_name IN ('products', 'clean')
+             ORDER BY table_name",
+        )
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    let counts = batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<arrow::array::Int64Array>()
+        .unwrap();
+    assert_eq!(counts.len(), 2);
+    assert_eq!(arrow::array::Array::null_count(counts), 0);
+    // Ordered by table name: clean, then products.
+    assert_eq!(counts.value(0), 3, "record_count of a file without deletes");
+    assert_eq!(counts.value(1), 5, "record_count of a file with deletes");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_files_record_count_with_deletes_duckdb() {
+    let temp = tempfile::tempdir().unwrap();
+    let catalog_path = temp.path().join("meta.ducklake");
+    write_file_with_deletes(
+        &format!("ducklake:{}", catalog_path.display()),
+        &temp.path().join("data"),
+        &[],
+    );
+    let provider = DuckdbMetadataProvider::new(catalog_path.to_str().unwrap()).unwrap();
+    assert_record_count_is_row_count(provider).await;
+}
+
+#[cfg(feature = "metadata-sqlite")]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_files_record_count_with_deletes_sqlite() {
+    let temp = tempfile::tempdir().unwrap();
+    let catalog_path = temp.path().join("meta.sqlite");
+    write_file_with_deletes(
+        &format!("ducklake:sqlite:{}", catalog_path.display()),
+        &temp.path().join("data"),
+        &["sqlite"],
+    );
+    let provider = datafusion_ducklake::SqliteMetadataProvider::new(&format!(
+        "sqlite:{}",
+        catalog_path.display()
+    ))
+    .await
+    .unwrap();
+    assert_record_count_is_row_count(provider).await;
+}
