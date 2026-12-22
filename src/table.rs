@@ -6276,6 +6276,37 @@ impl DuckLakeTable {
             .await
     }
 
+    /// [`Self::build_update_scan`] of every row of the file, and the deletes to
+    /// mask it with, which are read only when a scan of the file asks for them
+    /// ([`RewriteDeletes::positions`]): a rewrite packs many source files into one
+    /// plan, and planning it holds none of their delete sets. `None` when the
+    /// file has no deletes.
+    #[cfg(feature = "write")]
+    pub(crate) async fn build_rewrite_scan(
+        &self,
+        state: &dyn Session,
+        table_file: &DuckLakeTableFile,
+        inlined_positions: Option<HashSet<i64>>,
+    ) -> DataFusionResult<(UpdateSourceScan, Option<Arc<RewriteDeletes>>)> {
+        let mut unmasked = table_file.clone();
+        let delete_file = unmasked
+            .delete_file
+            .take()
+            .map(|delete_file| self.delete_file_scan(state, &delete_file))
+            .transpose()?;
+        let scan = self.build_update_scan(state, &unmasked, None).await?;
+        let inlined = inlined_positions.unwrap_or_default();
+        let deletes = (delete_file.is_some() || !inlined.is_empty()).then(|| {
+            Arc::new(RewriteDeletes {
+                delete_file,
+                inlined,
+                object_store_url: self.object_store_url.as_ref().clone(),
+                read: Default::default(),
+            })
+        });
+        Ok((scan, deletes))
+    }
+
     /// [`Self::build_update_scan`] for an `UPDATE ... WHERE predicate`: the
     /// predicate is also handed to the Parquet reader, so row groups and pages
     /// whose statistics rule it out are never decoded. Without it, updating one
@@ -6938,6 +6969,103 @@ pub(crate) struct UpdateSourceScan {
     pub(crate) delete_file_id: Option<i64>,
     /// The source data file's catalog path (records the delete's provenance).
     pub(crate) source_path: String,
+}
+
+/// The deletes of one source file of a rewrite, read when a scan of the file
+/// starts and dropped when its last scan ends.
+#[cfg(feature = "write")]
+#[derive(Debug)]
+pub(crate) struct RewriteDeletes {
+    /// The scan of the file's delete file, built without reading it, and the
+    /// delete file's resolved path; `None` when its only deletes are inlined.
+    delete_file: Option<(Arc<dyn ExecutionPlan>, String)>,
+    /// Positions deleted by inlined deletions.
+    inlined: HashSet<i64>,
+    object_store_url: ObjectStoreUrl,
+    /// The set the file's running scans share. A file can be split into byte
+    /// ranges that partitions read at once; each holds the set while it runs.
+    read: tokio::sync::Mutex<std::sync::Weak<DeletedPositions>>,
+}
+
+/// One source file's deleted positions, counted in the memory pool of the scan
+/// that read them for as long as they are held.
+#[cfg(feature = "write")]
+#[derive(Debug)]
+pub(crate) struct DeletedPositions {
+    positions: HashSet<i64>,
+    _reservation: datafusion::execution::memory_pool::MemoryReservation,
+}
+
+#[cfg(feature = "write")]
+impl RewriteDeletes {
+    /// The file's deleted positions: every one its delete file and its inlined
+    /// deletions name, whatever snapshot made it, as the rewrite's output
+    /// replaces both.
+    pub(crate) async fn positions(
+        &self,
+        context: &Arc<datafusion::execution::TaskContext>,
+    ) -> DataFusionResult<Arc<DeletedPositions>> {
+        let mut read = self.read.lock().await;
+        if let Some(positions) = read.upgrade() {
+            return Ok(positions);
+        }
+        let reservation =
+            datafusion::execution::memory_pool::MemoryConsumer::new("DuckLakeRewriteDeletes")
+                .register(context.memory_pool());
+        // A hash set holds 8 bytes and a control byte per bucket, and at least
+        // 8 buckets for every 7 values.
+        let bytes = |positions: &HashSet<i64>| positions.capacity() * 8 / 7 * 9;
+        let mut positions = self.inlined.clone();
+        reservation.resize(bytes(&positions));
+        if let Some((scan, path)) = &self.delete_file {
+            crate::lazy_delete_filter::for_each_delete_batch(
+                scan,
+                context,
+                &self.object_store_url,
+                path,
+                |_, entries| {
+                    positions.extend(entries.into_iter().map(|(position, _)| position));
+                    reservation.resize(bytes(&positions));
+                    Ok(())
+                },
+            )
+            .await?;
+        }
+        let positions = Arc::new(DeletedPositions {
+            positions,
+            _reservation: reservation,
+        });
+        *read = Arc::downgrade(&positions);
+        Ok(positions)
+    }
+}
+
+#[cfg(feature = "write")]
+impl DeletedPositions {
+    /// The rows of `batch` that are not deleted, by the physical positions in
+    /// its column `pos_index`.
+    pub(crate) fn live_rows(
+        &self,
+        batch: RecordBatch,
+        pos_index: usize,
+    ) -> DataFusionResult<RecordBatch> {
+        let row_positions = batch
+            .column(pos_index)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .ok_or_else(|| {
+                DataFusionError::Internal("physical-position column is not Int64".to_string())
+            })?;
+        let live: BooleanArray = row_positions
+            .values()
+            .iter()
+            .map(|position| Some(!self.positions.contains(position)))
+            .collect();
+        if live.true_count() == batch.num_rows() {
+            return Ok(batch);
+        }
+        Ok(arrow::compute::filter_record_batch(&batch, &live)?)
+    }
 }
 
 /// The rewrite produced for one source data file by

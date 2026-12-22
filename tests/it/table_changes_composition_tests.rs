@@ -192,6 +192,7 @@ async fn run_history(lake: &Lake, seed: u64, steps: usize) -> usize {
                             delete_threshold: 0.0,
                             data_file_ids: None,
                             sort: None,
+                            target_file_size: None,
                         },
                     )
                     .await
