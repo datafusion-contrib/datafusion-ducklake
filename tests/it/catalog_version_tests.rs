@@ -532,3 +532,77 @@ fn a_newer_duckdb_catalog_this_release_may_write_is_written_and_left_at_its_vers
         "{refused_read:?}"
     );
 }
+
+/// The index on `ducklake_delete_file (data_file_id)` reaches a layout version
+/// 3 catalog by `migrate`, and rebuilding the table to official's layout keeps
+/// it.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_delete_file_index_is_created_by_migrate_and_kept_by_a_rebuild() {
+    let temp = TempDir::new().unwrap();
+    let url = url(&temp);
+    // Format 1.0: the rebuild leaves a 1.1 table, which has a column more, alone.
+    drop(
+        SqliteMetadataWriter::new_with_init_format(
+            &url,
+            datafusion_ducklake::catalog_version::DuckLakeFormat::V1_0,
+        )
+        .await
+        .unwrap(),
+    );
+    let indexes = async || -> Vec<String> {
+        let pool = sqlx::SqlitePool::connect(&url).await.unwrap();
+        sqlx::query_scalar(
+            "SELECT name FROM sqlite_master WHERE type = 'index'
+             AND tbl_name = 'ducklake_delete_file' AND sql IS NOT NULL",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap()
+    };
+    let created = indexes().await;
+    execute(&url, "DROP INDEX idx_ducklake_delete_file_data_file").await;
+    // A column out of official's order, which the rebuild puts right.
+    execute(
+        &url,
+        "ALTER TABLE ducklake_delete_file DROP COLUMN end_snapshot",
+    )
+    .await;
+    execute(
+        &url,
+        "ALTER TABLE ducklake_delete_file ADD COLUMN end_snapshot INTEGER",
+    )
+    .await;
+    execute(
+        &url,
+        &format!("UPDATE ducklake_metadata SET value = '3' WHERE key = '{LAYOUT_VERSION_KEY}'"),
+    )
+    .await;
+
+    let opened = SqliteMetadataWriter::new(&url).await;
+    SqliteMetadataWriter::migrate(&url).await.unwrap();
+    let migrated = indexes().await;
+    SqliteMetadataWriter::new(&url)
+        .await
+        .unwrap()
+        .migrate_to_official_layout()
+        .unwrap();
+    let rebuilt = indexes().await;
+    let pool = sqlx::SqlitePool::connect(&url).await.unwrap();
+    let last: String = sqlx::query_scalar(
+        "SELECT name FROM pragma_table_info('ducklake_delete_file') ORDER BY cid DESC LIMIT 1",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+
+    assert!(
+        matches!(opened, Err(DuckLakeError::MigrationRequired(_))),
+        "{opened:?}"
+    );
+    assert_ne!(last, "end_snapshot", "the table was rebuilt");
+    for found in [created, migrated, rebuilt] {
+        assert_eq!(found, ["idx_ducklake_delete_file_data_file"]);
+    }
+    assert_eq!(rows(&url, LAYOUT_VERSION_KEY).await, ["4"]);
+    assert_eq!(rows(&url, MIN_VERSION_KEY).await, ["3"]);
+}

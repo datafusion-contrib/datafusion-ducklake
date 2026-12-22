@@ -1065,3 +1065,67 @@ async fn a_stats_filter_reads_only_its_columns_statistics() {
         }
     }
 }
+
+/// The index on `ducklake_delete_file (data_file_id)` reaches a layout version
+/// 3 store by `migrate`, on both layouts. The minimum version stays 3, so a
+/// release at version 3 still reads and writes the store.
+#[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(all(feature = "skip-tests-with-docker", target_os = "macos"), ignore)]
+async fn a_layout_version_3_store_is_migrated_to_the_delete_file_index() {
+    let (_container, url) = start().await;
+    let pool = pool(&url).await;
+    for (multicatalog, key, min_key) in [
+        (
+            true,
+            "datafusion_ducklake_multicatalog_version",
+            "datafusion_ducklake_multicatalog_min_version",
+        ),
+        (
+            false,
+            "datafusion_ducklake_version",
+            "datafusion_ducklake_min_version",
+        ),
+    ] {
+        reset(&pool).await;
+        let open = async || match multicatalog {
+            true => initialize_multicatalog_schema(&pool).await,
+            false => initialize_single(&pool).await,
+        };
+        let indexed = async || -> bool {
+            sqlx::query_scalar(
+                "SELECT COALESCE((SELECT indisvalid FROM pg_index
+                     WHERE indexrelid = to_regclass('idx_ducklake_delete_file_data_file')), FALSE)",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        };
+        open().await.unwrap();
+        assert!(indexed().await, "{key}: a new store has the index");
+        sqlx::query("DROP INDEX idx_ducklake_delete_file_data_file")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE ducklake_metadata SET value = '3' WHERE key = $1")
+            .bind(key)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let opened = open().await;
+        match multicatalog {
+            true => migrate_multicatalog_schema(&pool).await.unwrap(),
+            false => PostgresSingleCatalogMetadataWriter::migrate_pool(&pool)
+                .await
+                .unwrap(),
+        }
+
+        assert!(
+            matches!(opened, Err(DuckLakeError::MigrationRequired(_))),
+            "{key}: {opened:?}"
+        );
+        assert!(indexed().await, "{key}: migrate creates the index");
+        assert_eq!(stamped(&pool, key).await, ["4"], "{key}");
+        assert_eq!(stamped(&pool, min_key).await, ["3"], "{key}");
+    }
+}
