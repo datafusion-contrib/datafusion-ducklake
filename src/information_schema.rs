@@ -846,7 +846,7 @@ impl FilesTable {
                 .collect::<Vec<_>>(),
         ));
 
-        // Note: record_count might not be available in all catalogs
+        // Rows in each data file (`ducklake_data_file.record_count`), before deletes.
         let record_counts: ArrayRef = Arc::new(Int64Array::from(
             all_files_data
                 .iter()

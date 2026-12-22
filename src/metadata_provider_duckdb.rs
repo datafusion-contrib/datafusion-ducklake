@@ -2935,7 +2935,8 @@ impl MetadataProvider for DuckdbMetadataProvider {
                             (None, None)
                         };
 
-                    let max_row_count = row.get::<_, Option<i64>>(14)?;
+                    let delete_count = row.get::<_, Option<i64>>(14)?;
+                    let max_row_count = row.get::<_, Option<i64>>(15)?;
 
                     Ok(FileWithTable {
                         schema_name,
@@ -2947,12 +2948,12 @@ impl MetadataProvider for DuckdbMetadataProvider {
                             delete_file,
                             row_id_start: None,
                             snapshot_id: None,
-                            begin_snapshot: row.get(15)?,
-                            schema_version: row.get(16)?,
-                            partial_max: row.get(17)?,
+                            begin_snapshot: row.get(16)?,
+                            schema_version: row.get(17)?,
+                            partial_max: row.get(18)?,
                             max_row_count,
-                            delete_count: None,
-                            partition_id: row.get(18)?,
+                            delete_count,
+                            partition_id: row.get(19)?,
                             partition_values: Vec::new(),
                         },
                     })

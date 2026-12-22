@@ -111,6 +111,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `information_schema.files.record_count` reports each file's row count; it reported the file's
+  delete count, or NULL when the file had no deletes. (#245)
 - A retried `DELETE`/`UPDATE` that rewrites delete files backs off before re-dating and rewrites
   them concurrently, as official does, so concurrent commits exhaust its retries far less. (#471)
 - PostgreSQL snapshots are stamped when they commit (`clock_timestamp()`), as official stamps them, so
