@@ -244,6 +244,11 @@ nothing. *Keeps more files for struct fields.*
 **14. The statistics CTE is declared `MATERIALIZED` wherever the engine re-runs an inlined
 one.** See the next section. *Same files.*
 
+**15. A disjunction of more than two branches is rendered as a balanced tree of `OR`s.**
+Official joins the branches in one flat chain. SQLite parses a flat chain one level deeper per
+branch and refuses an expression deeper than 1,000 levels, so an `IN` list of 1,001 values would
+fall back to listing every file. *Same files.*
+
 ## Why the statistics CTE is materialized
 
 The CTE selects the raw `min_value` / `max_value` text and one column per conversion a

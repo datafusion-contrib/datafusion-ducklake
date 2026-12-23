@@ -65,6 +65,7 @@ use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_expr::expressions::{
     BinaryExpr, CastExpr, Column, InListExpr, IsNotNullExpr, IsNullExpr, Literal,
 };
+use datafusion::physical_expr::utils::split_disjunction;
 
 use crate::metadata_provider::DuckLakeTableColumn;
 use crate::stats_encode;
@@ -1104,7 +1105,7 @@ fn render_expr(expr: &StatsExpr, ctx: &RenderContext<'_>) -> Option<String> {
             for child in children {
                 parts.push(format!("({})", render_expr(child, ctx)?));
             }
-            (!parts.is_empty()).then(|| parts.join(" OR "))
+            (!parts.is_empty()).then(|| balanced_or(&parts))
         },
         StatsExpr::LiteralWithinBounds(literal) => {
             let min = literal.render_stat(StatKind::MinValue, ctx)?;
@@ -1155,6 +1156,17 @@ fn render_expr(expr: &StatsExpr, ctx: &RenderContext<'_>) -> Option<String> {
                 .boolean_is_not_false(&ctx.qualify(StatKind::ContainsNan)),
         ),
     }
+}
+
+/// Join `parts` with `OR` as a balanced tree. SQLite parses `a OR b OR c` one
+/// level deeper per branch and refuses an expression deeper than 1,000 levels,
+/// which would cost a long `IN` list its whole filter.
+fn balanced_or(parts: &[String]) -> String {
+    if parts.len() <= 2 {
+        return parts.join(" OR ");
+    }
+    let (left, right) = parts.split_at(parts.len() / 2);
+    format!("({}) OR ({})", balanced_or(left), balanced_or(right))
 }
 
 /// One column's contribution while lowering is still in progress.
@@ -1416,10 +1428,11 @@ fn lower_node(
             },
             Operator::Or => {
                 // A missing branch would prune files that branch admits, so the
-                // whole disjunction is abandoned.
+                // whole disjunction is abandoned. A chain is lowered flat, so
+                // its length does not become the depth of the SQL.
                 let mut parts = Vec::new();
                 let mut stats = BTreeSet::new();
-                for child in [binary.left(), binary.right()] {
+                for child in split_disjunction(expr) {
                     let mut child_stats = BTreeSet::new();
                     parts.push(lower_node(
                         child,

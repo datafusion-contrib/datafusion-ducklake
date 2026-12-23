@@ -26,7 +26,7 @@ use arrow::datatypes::{DataType, Field, Schema};
 use datafusion::common::ScalarValue;
 use datafusion::logical_expr::Operator;
 use datafusion::physical_expr::PhysicalExpr;
-use datafusion::physical_expr::expressions::{BinaryExpr, Column as PhysColumn, lit};
+use datafusion::physical_expr::expressions::{BinaryExpr, Column as PhysColumn, in_list, lit};
 use datafusion::prelude::*;
 #[cfg(feature = "metadata-duckdb")]
 use datafusion_ducklake::DuckdbMetadataProvider;
@@ -35,6 +35,7 @@ use datafusion_ducklake::stats_filter::{StatsFilter, lower_predicate};
 use datafusion_ducklake::{
     DuckLakeCatalog, SqliteMetadataProvider, metadata_provider::MetadataProvider,
 };
+use rstest::rstest;
 use sqlx::SqlitePool;
 use std::sync::Arc;
 #[cfg(feature = "metadata-duckdb")]
@@ -1402,9 +1403,18 @@ fn int32_filter(operator: Operator, value: i32) -> StatsFilter {
     let column = Arc::new(PhysColumn::new("a", 0)) as Arc<dyn PhysicalExpr>;
     let predicate =
         Arc::new(BinaryExpr::new(column, operator, lit(value))) as Arc<dyn PhysicalExpr>;
-    let schema = Schema::new(vec![Field::new("a", DataType::Int32, true)]);
+    lower_int32(&predicate)
+}
+
+/// Lower a predicate on the same column.
+fn lower_int32(predicate: &Arc<dyn PhysicalExpr>) -> StatsFilter {
     let columns = vec![DuckLakeTableColumn::new(7, "a".to_string(), "int32".to_string(), true)];
-    lower_predicate(&predicate, &schema, &columns).expect("predicate lowers to a statistics filter")
+    lower_predicate(predicate, &int32_schema(), &columns)
+        .expect("predicate lowers to a statistics filter")
+}
+
+fn int32_schema() -> Schema {
+    Schema::new(vec![Field::new("a", DataType::Int32, true)])
 }
 
 fn file_ids(files: &[datafusion_ducklake::metadata_provider::DuckLakeFileMetadata]) -> Vec<i64> {
@@ -1437,6 +1447,51 @@ async fn filtered_file_page_prunes_by_statistics() {
         .get_table_file_metadata_page(1, 1, None, 100)
         .expect("unfiltered page");
     assert_eq!(file_ids(&unfiltered), vec![1, 2, 3]);
+}
+
+/// SQLite refuses an expression nested deeper than 1,000 levels, and the listing
+/// then falls back to every file. File 2 lies between two listed values, so only
+/// a listing that ran the filter drops it.
+#[rstest]
+#[case::one(1)]
+#[case::short(32)]
+#[case::past_the_depth_limit(1_001)]
+#[case::long(5_000)]
+#[tokio::test(flavor = "multi_thread")]
+async fn filtered_file_page_prunes_by_a_list_of_values(
+    #[case] values: i32,
+    #[values(false, true)] or_chain: bool,
+) {
+    let provider = create_provider_with_file_stats().await.unwrap();
+    let last = (values * 10).to_string();
+    insert_column_stats(&provider, 1, Some("5"), Some("10"))
+        .await
+        .unwrap();
+    insert_column_stats(&provider, 2, Some("11"), Some("19"))
+        .await
+        .unwrap();
+    insert_column_stats(&provider, 3, Some(&last), Some(&last))
+        .await
+        .unwrap();
+
+    let column = Arc::new(PhysColumn::new("a", 0)) as Arc<dyn PhysicalExpr>;
+    let listed = (1..=values).map(|value| lit(value * 10));
+    let predicate = if or_chain {
+        listed
+            .map(|value| {
+                Arc::new(BinaryExpr::new(Arc::clone(&column), Operator::Eq, value))
+                    as Arc<dyn PhysicalExpr>
+            })
+            .reduce(|left, right| Arc::new(BinaryExpr::new(left, Operator::Or, right)))
+            .unwrap()
+    } else {
+        in_list(column, listed.collect(), &false, &int32_schema()).unwrap()
+    };
+
+    let filtered = provider
+        .get_table_file_metadata_page_filtered(1, 1, None, 100, Some(&lower_int32(&predicate)))
+        .expect("filtered page");
+    assert_eq!(file_ids(&filtered), vec![1, 3]);
 }
 
 /// The pruning happens inside the query, before `LIMIT`. A page whose first
