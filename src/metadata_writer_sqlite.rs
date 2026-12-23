@@ -577,8 +577,8 @@ CREATE TABLE IF NOT EXISTS ducklake_table_stats (
 -- pruning: min/max are the DuckDB-canonical VARCHAR encoding of the bounds,
 -- value_count is the non-null count, null_count the null count. Column set
 -- mirrors the official extension exactly (no PK, matching upstream). A brand-
--- new table for pre-existing catalogs: `CREATE TABLE IF NOT EXISTS` (re-run by
--- initialize_schema on every open) creates it, which is also what lets DuckDB
+-- new table for pre-existing catalogs: `CREATE TABLE IF NOT EXISTS` (run again
+-- when `migrate` upgrades a catalog) creates it, which is also what lets DuckDB
 -- attach a catalog we wrote (its global-stats query joins the two stats tables).
 CREATE TABLE IF NOT EXISTS ducklake_file_column_stats (
     data_file_id INTEGER NOT NULL,
@@ -592,6 +592,14 @@ CREATE TABLE IF NOT EXISTS ducklake_file_column_stats (
     contains_nan BOOLEAN,
     extra_stats VARCHAR
 );
+-- A filtered listing reads one column of one table, then every statistic of the
+-- files it returned. Both indexes are needed: with only the first, SQLite reads
+-- a page's statistics through it by `table_id` alone, which is slower than a
+-- scan.
+CREATE INDEX IF NOT EXISTS idx_file_column_stats_table_column
+    ON ducklake_file_column_stats (table_id, column_id);
+CREATE INDEX IF NOT EXISTS idx_file_column_stats_table_file_column
+    ON ducklake_file_column_stats (table_id, data_file_id, column_id);
 
 -- Table-wide per-column roll-up (DuckLake spec). Feeds the query optimizer
 -- (cardinality/column bounds), not file pruning. `contains_null` is a boolean

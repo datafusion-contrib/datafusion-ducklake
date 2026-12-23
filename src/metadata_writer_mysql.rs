@@ -1704,6 +1704,43 @@ async fn add_official_columns(pool: &MySqlPool) -> Result<()> {
     add_missing_positional_columns(pool).await
 }
 
+/// Create `index` on `table (columns)` unless the table has it.
+///
+/// Check-then-create races another process running the same bootstrap, and the
+/// loser gets ER_DUP_KEYNAME. Re-probe on failure and accept an index that is
+/// now there, exactly as `create_mysql_physical_indexes` does; a real failure
+/// still surfaces.
+async fn create_index_if_missing(
+    pool: &MySqlPool,
+    table: &str,
+    index: &str,
+    columns: &str,
+) -> Result<()> {
+    let exists = async || -> Result<bool> {
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM information_schema.statistics
+             WHERE table_schema = DATABASE() AND table_name = ? AND index_name = ?",
+        )
+        .bind(table)
+        .bind(index)
+        .fetch_one(pool)
+        .await?;
+        Ok(count > 0)
+    };
+    if exists().await? {
+        return Ok(());
+    }
+    let created = sqlx::query(AssertSqlSafe(format!(
+        "CREATE INDEX {index} ON {table} ({columns})"
+    )))
+    .execute(pool)
+    .await;
+    match created {
+        Err(error) if !exists().await? => Err(error.into()),
+        _ => Ok(()),
+    }
+}
+
 /// Add each of [`POSITIONAL_TABLES`]' columns a catalog that predates it lacks,
 /// last, as a release before 0.10, which names the columns it writes, still
 /// writes the table.
@@ -7902,6 +7939,16 @@ async fn upgrade_and_stamp(pool: &MySqlPool, create: Option<DuckLakeFormat>) -> 
             .execute(pool)
             .await?;
     }
+    // A filtered listing reads the statistics of the files it returned; unindexed,
+    // each page scans every table's statistics. MySQL reads the listing's filter
+    // column through this index too, so it needs no second one.
+    create_index_if_missing(
+        pool,
+        "ducklake_file_column_stats",
+        "idx_file_column_stats_table_file_column",
+        "table_id, data_file_id, column_id",
+    )
+    .await?;
     let changes_nullable: String = sqlx::query_scalar(
         "SELECT is_nullable FROM information_schema.columns
          WHERE table_schema = DATABASE()

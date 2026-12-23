@@ -17,9 +17,13 @@ use arrow::array::{
 use arrow::buffer::{OffsetBuffer, ScalarBuffer};
 use arrow::datatypes::{DataType, Field, Fields, IntervalUnit, Schema};
 use arrow::record_batch::RecordBatch;
+use datafusion::logical_expr::Operator;
+use datafusion::physical_expr::PhysicalExpr;
+use datafusion::physical_expr::expressions::{BinaryExpr, Column, lit};
 use datafusion::prelude::SessionContext;
 use datafusion_ducklake::maintenance::ExpireCriteria;
-use datafusion_ducklake::metadata_writer::InlinedRowRef;
+use datafusion_ducklake::metadata_writer::{ColumnStat, InlinedRowRef};
+use datafusion_ducklake::stats_filter::lower_predicate;
 use datafusion_ducklake::{
     ColumnDef, CommitIds, CompactionOutputFile, CompactionSourceFile, DataFileInfo,
     DeleteFileEntry, DeleteFileInfo, DuckLakeCatalog, DuckLakeTableWriter, DuckLakeWriteOptions,
@@ -1565,9 +1569,15 @@ async fn mysql_refuses_a_catalog_until_migrated() {
     .execute(&pool)
     .await
     .unwrap();
+    // An earlier release created no index on the file statistics.
+    sqlx::query("DROP INDEX idx_file_column_stats_table_file_column ON ducklake_file_column_stats")
+        .execute(&pool)
+        .await
+        .unwrap();
 
     let refused = MySqlMetadataWriter::new(&conn_str).await;
     MySqlMetadataWriter::migrate(&conn_str).await.unwrap();
+    let migrated_indexes = mysql_statistics_indexes(&pool).await;
     let reopened = MySqlMetadataWriter::new(&conn_str).await;
     mysql_stamp(&pool, LAYOUT_VERSION + 1, LAYOUT_VERSION).await;
     let compatible_initialized = MySqlMetadataWriter::new_with_init(&conn_str)
@@ -1603,6 +1613,13 @@ async fn mysql_refuses_a_catalog_until_migrated() {
         "{refused:?}"
     );
     assert!(reopened.is_ok(), "{reopened:?}");
+    assert_eq!(
+        migrated_indexes,
+        [(
+            "idx_file_column_stats_table_file_column".to_string(),
+            "table_id,data_file_id,column_id".to_string()
+        )]
+    );
     assert!(compatible_migrated.is_ok(), "{compatible_migrated:?}");
     assert!(compatible.is_ok(), "{compatible:?}");
     assert!(compatible_read.is_ok(), "{compatible_read:?}");
@@ -2154,4 +2171,156 @@ async fn mysql_inline_commit_reads_after_snapshot_lock(#[case] concurrent: &str)
             "waiting inline commit must not regress the preceding watermarks: {versions:?}"
         );
     }
+}
+
+/// A new catalog indexes its file statistics. A filtered listing and a small
+/// table's unfiltered page read them through that index, and a catalog without
+/// the index, as an earlier release created it, still reads.
+#[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(all(feature = "skip-tests-with-docker", target_os = "macos"), ignore)]
+async fn mysql_reads_file_statistics_through_the_index() {
+    let (_container, writer, pool) = start_writer().await;
+    // The second table makes the first one's statistics a small share of them all,
+    // so MySQL reads them through the index.
+    let table_id = write_files_with_statistics(&writer, "t", 10);
+    write_files_with_statistics(&writer, "other", 200);
+    let indexes = mysql_statistics_indexes(&pool).await;
+
+    let provider = MySqlMetadataProvider::from_pool(pool.clone());
+    let snapshot = provider.get_current_snapshot().unwrap();
+    let column = Arc::new(Column::new("id", 0)) as Arc<dyn PhysicalExpr>;
+    let predicate =
+        Arc::new(BinaryExpr::new(column, Operator::Eq, lit(5i32))) as Arc<dyn PhysicalExpr>;
+    let schema = Schema::new(vec![Field::new("id", DataType::Int32, false)]);
+    let columns = provider.get_table_structure(table_id, snapshot).unwrap();
+    let filter = lower_predicate(&predicate, &schema, &columns).unwrap();
+    let pages = || {
+        (
+            provider
+                .get_table_file_metadata_page_filtered(table_id, snapshot, None, 100, Some(&filter))
+                .unwrap(),
+            provider
+                .get_table_file_metadata_page(table_id, snapshot, None, 100)
+                .unwrap(),
+        )
+    };
+
+    for statement in ["SET GLOBAL log_output = 'TABLE'", "SET GLOBAL general_log = 1"] {
+        sqlx::raw_sql(statement).execute(&pool).await.unwrap();
+    }
+    let (filtered, unfiltered) = pages();
+    sqlx::raw_sql("SET GLOBAL general_log = 0")
+        .execute(&pool)
+        .await
+        .unwrap();
+    // The server logs each statement the provider ran, with its parameters.
+    let statements: Vec<String> = sqlx::query_scalar(
+        "SELECT CONVERT(argument USING utf8mb4) FROM mysql.general_log
+         WHERE command_type = 'Execute'
+           AND CONVERT(argument USING utf8mb4) LIKE '%FROM ducklake_file_column_stats%'
+         ORDER BY event_time",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    let mut reads = Vec::new();
+    for statement in &statements {
+        let plan = sqlx::raw_sql(AssertSqlSafe(format!("EXPLAIN {statement}")))
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        reads.extend(plan.iter().filter_map(|row| {
+            let table: Option<String> = row.try_get("table").unwrap();
+            let key: Option<String> = row.try_get("key").unwrap();
+            table
+                .filter(|name| name == "ducklake_file_column_stats" || name == "stats")
+                .map(|name| (name, key))
+        }));
+    }
+
+    assert_eq!(
+        indexes,
+        [(
+            "idx_file_column_stats_table_file_column".to_string(),
+            "table_id,data_file_id,column_id".to_string()
+        )]
+    );
+    let index = Some("idx_file_column_stats_table_file_column".to_string());
+    assert_eq!(
+        reads,
+        [
+            ("ducklake_file_column_stats".to_string(), index.clone()),
+            ("stats".to_string(), index.clone()),
+            ("stats".to_string(), index),
+        ]
+    );
+    assert_eq!((filtered.len(), unfiltered.len()), (1, 10));
+    assert_eq!(filtered[0].column_statistics.len(), 1);
+    assert!(
+        unfiltered
+            .iter()
+            .all(|file| file.column_statistics.len() == 1)
+    );
+
+    sqlx::query("DROP INDEX idx_file_column_stats_table_file_column ON ducklake_file_column_stats")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let (filtered_without, unfiltered_without) = pages();
+
+    assert_eq!(format!("{filtered_without:?}"), format!("{filtered:?}"));
+    assert_eq!(format!("{unfiltered_without:?}"), format!("{unfiltered:?}"));
+}
+
+/// Register `count` files in a new table `name`, the `n`th holding only `n`, and
+/// return the table's id.
+fn write_files_with_statistics(writer: &MySqlMetadataWriter, name: &str, count: i64) -> i64 {
+    let columns = int_column();
+    let setup = writer
+        .begin_write_transaction("main", name, &columns, WriteMode::Append)
+        .unwrap();
+    let files: Vec<_> = (1..=count)
+        .map(|n| {
+            DataFileInfo::new(format!("{name}-{n}.parquet"), 100, 1).with_column_stats(vec![
+                ColumnStat {
+                    column_id: setup.column_ids[0],
+                    min_value: Some(n.to_string()),
+                    max_value: Some(n.to_string()),
+                    null_count: Some(0),
+                    value_count: Some(1),
+                    contains_nan: None,
+                    column_size_bytes: Some(4),
+                },
+            ])
+        })
+        .collect();
+    writer
+        .register_data_files(
+            setup.table_id,
+            "main",
+            name,
+            setup.snapshot_id,
+            &files,
+            WriteMode::Append,
+            setup.base_snapshot_id,
+            &columns,
+            &setup.column_ids,
+        )
+        .unwrap();
+    setup.table_id
+}
+
+/// The indexes on `ducklake_file_column_stats`, each with its columns.
+async fn mysql_statistics_indexes(pool: &MySqlPool) -> Vec<(String, String)> {
+    sqlx::query_as(
+        "SELECT CAST(index_name AS CHAR),
+                CAST(GROUP_CONCAT(column_name ORDER BY seq_in_index) AS CHAR)
+         FROM information_schema.statistics
+         WHERE table_schema = DATABASE() AND table_name = 'ducklake_file_column_stats'
+         GROUP BY index_name
+         ORDER BY index_name",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap()
 }

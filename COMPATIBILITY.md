@@ -1351,15 +1351,19 @@ catalog or stored in Parquet; each handles both as official DuckLake's SQL does.
   unbounded text, and indexing it would put a value's length between a
   partitioned `INSERT` and success.
 
-- **`ducklake_file_column_stats` carries indexes this crate creates on PostgreSQL.**
-  `idx_file_column_stats_table_file_column (table_id, data_file_id, column_id)`
-  serves the paged statistics reads, and
+- **`ducklake_file_column_stats` carries indexes this crate creates on PostgreSQL,
+  SQLite, and MySQL.** `idx_file_column_stats_table_file_column (table_id, data_file_id,
+  column_id)` serves the paged statistics reads, and
   `idx_file_column_stats_table_column (table_id, column_id)` a filtered listing's
-  per-column statistics, the shape duckdb/ducklake#1147 recommends. Both layouts
-  have both. Each is added by schema bootstrap and by `migrate`, which builds it
-  inside its transaction and so blocks statistics writes until it commits; no
-  table or column changes. Official creates neither and reads a catalog with them
-  as it is.
+  per-column statistics, the shape duckdb/ducklake#1147 recommends. Both
+  PostgreSQL layouts and SQLite have both. MySQL has only the first, which serves
+  both reads there. Each is added by schema bootstrap and by `migrate`, which on
+  PostgreSQL builds it inside its transaction and so blocks statistics writes
+  until it commits; no table or column changes. `migrate` leaves a SQLite or
+  MySQL catalog already at layout version 3 without them. A DuckDB catalog gets
+  neither: DuckDB 2.0.1 scans the table with or without them, and refuses to
+  rename an indexed table or to rename or drop its columns. Official creates
+  neither and reads a catalog with them as it is.
 
 - **Partitioned writes record partition values as official does.** Hive directories take
   official's key names (`GetPartitionKeyName`): an identity key its column's name, a

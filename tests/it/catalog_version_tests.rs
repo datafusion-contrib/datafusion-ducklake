@@ -131,6 +131,17 @@ async fn an_earlier_release_catalog_is_refused_until_migrated_once() {
         &format!("DELETE FROM ducklake_metadata WHERE key IN ('{LAYOUT_VERSION_KEY}', 'version')"),
     )
     .await;
+    // An earlier release created no index on the file statistics.
+    execute(
+        &url,
+        "DROP INDEX IF EXISTS idx_file_column_stats_table_column",
+    )
+    .await;
+    execute(
+        &url,
+        "DROP INDEX IF EXISTS idx_file_column_stats_table_file_column",
+    )
+    .await;
 
     let refused = SqliteMetadataWriter::new(&url).await;
     SqliteMetadataWriter::migrate(&url).await.unwrap();
@@ -147,6 +158,23 @@ async fn an_earlier_release_catalog_is_refused_until_migrated_once() {
         rows(&url, LAYOUT_VERSION_KEY).await,
         vec![LAYOUT_VERSION.to_string()]
     );
+    assert_eq!(
+        file_statistics_indexes(&url).await,
+        ["idx_file_column_stats_table_column", "idx_file_column_stats_table_file_column"]
+    );
+}
+
+/// The names of the indexes on `ducklake_file_column_stats`.
+async fn file_statistics_indexes(url: &str) -> Vec<String> {
+    let pool = SqlitePool::connect(url).await.unwrap();
+    sqlx::query_scalar(
+        "SELECT name FROM sqlite_master
+         WHERE type = 'index' AND tbl_name = 'ducklake_file_column_stats'
+         ORDER BY name",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap()
 }
 
 /// A catalog a newer release stamped with a minimum version above this

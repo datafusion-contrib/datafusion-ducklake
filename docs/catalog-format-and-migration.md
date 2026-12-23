@@ -63,7 +63,8 @@ Free:
 - **Which features we build, and in what order.** Having a format's columns is not the same as
   producing its features. A column official added can stay empty until we build the feature.
 - **Our own additions** that official ignores: indexes, our own `ducklake_metadata` keys.
-  These go through the layout version at any time.
+  These need no new format and can be added at any time; an existing catalog gets them through
+  the layout version.
 
 Not free:
 
