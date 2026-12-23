@@ -50,6 +50,8 @@
 //! 13. Only a conjunct on one bare column is lowered; a disjunction over
 //!     several columns and a struct field are left to in-memory pruning.
 //! 14. The dialect decides CTE materialization.
+//! 15. A disjunction is rendered as a balanced tree of `OR`s, and not at all past
+//!     the dialect's branch limit ([`StatsSqlDialect::max_or_branches`]).
 //!
 //! Keep this list and the doc page exhaustive: a missing entry is worse than no
 //! list.

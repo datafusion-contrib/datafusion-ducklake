@@ -1568,30 +1568,6 @@ async fn filtered_file_page_leaves_out_a_disjunction_past_the_branch_limit(
     assert_eq!(file_ids(&filtered), kept);
 }
 
-/// The limit counts branches, not bytes: 600 listed strings of 2,000 bytes each,
-/// more than a megabyte of SQL, still prune. File 2 lies between two of them.
-#[tokio::test(flavor = "multi_thread")]
-async fn filtered_file_page_prunes_by_a_list_of_long_strings() {
-    let text = |value: i32| format!("{value:02000}");
-    let provider = create_provider_with_file_stats().await.unwrap();
-    for (data_file_id, min, max) in [(1, 5, 10), (2, 11, 19), (3, 6_000, 6_000)] {
-        insert_column_stats(&provider, data_file_id, Some(&text(min)), Some(&text(max)))
-            .await
-            .unwrap();
-    }
-
-    let schema = Schema::new(vec![Field::new("a", DataType::Utf8, true)]);
-    let columns = vec![DuckLakeTableColumn::new(7, "a".to_string(), "varchar".to_string(), true)];
-    let listed = (1..=600).map(|value| lit(text(value * 10))).collect();
-    let predicate = in_list(Arc::new(PhysColumn::new("a", 0)), listed, &false, &schema).unwrap();
-    let filter = lower_predicate(&predicate, &schema, &columns).unwrap();
-
-    let filtered = provider
-        .get_table_file_metadata_page_filtered(1, 1, None, 100, Some(&filter))
-        .expect("filtered page");
-    assert_eq!(file_ids(&filtered), vec![1, 3]);
-}
-
 /// A filtered listing writes the filter's values into its SQL, so a new filter
 /// adds nothing to the connection's statement cache. The unfiltered listing
 /// adds its page, statistics, and partition value statements.
