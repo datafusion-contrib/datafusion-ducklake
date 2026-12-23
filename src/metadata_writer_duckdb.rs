@@ -5303,7 +5303,10 @@ impl MetadataWriter for DuckdbMetadataWriter {
         }
         let had_live_data = writes
             .iter()
-            .map(|write| has_live_data(&tx, write.table_id))
+            .map(|write| match write.mode {
+                WriteMode::Replace => has_live_data(&tx, write.table_id),
+                WriteMode::Append => Ok((false, false)),
+            })
             .collect::<Result<Vec<_>>>()?;
         let (snapshot_id, _schema_version) = insert_snapshot(&tx)?;
         for write in writes {

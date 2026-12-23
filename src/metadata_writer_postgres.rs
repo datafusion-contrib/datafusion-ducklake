@@ -2418,11 +2418,8 @@ impl PostgresMetadataWriter {
             // A Replace that retired rows records their removal, as every other
             // Replace does, also when it registers no file (a fork of an empty
             // source), so the change ledger shows the rows it removed.
-            let (replaced_files, replaced_inlined) = if mode == WriteMode::Replace {
-                replaced_storage(&mut tx, table_id, snapshot_id).await?
-            } else {
-                (false, false)
-            };
+            let (replaced_files, replaced_inlined) =
+                replaced_storage(&mut tx, table_id, snapshot_id, mode).await?;
             let changes = table_storage_changes(
                 table_id,
                 (!files.is_empty()).then_some(false),
@@ -4580,7 +4577,12 @@ pub(crate) async fn replaced_storage(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     table_id: i64,
     snapshot_id: i64,
+    mode: WriteMode,
 ) -> Result<(bool, bool)> {
+    // Finding a retired inlined row scans every inlined table of the table
+    if mode != WriteMode::Replace {
+        return Ok((false, false));
+    }
     let replaced: bool = sqlx::query_scalar(
         "SELECT EXISTS(
             SELECT 1 FROM ducklake_data_file
@@ -7112,7 +7114,8 @@ impl MetadataWriter for PostgresMetadataWriter {
             .execute(&mut *tx)
             .await?;
 
-            let replaced_existing_data = replaced_storage(&mut tx, table_id, snapshot_id).await?;
+            let replaced_existing_data =
+                replaced_storage(&mut tx, table_id, snapshot_id, mode).await?;
             let changes_made = table_write_changes(table_id, mode, false, replaced_existing_data);
             record_snapshot_changes(&mut tx, snapshot_id, &changes_made, commit_metadata).await?;
 
@@ -7288,7 +7291,8 @@ impl MetadataWriter for PostgresMetadataWriter {
             .bind(table_id)
             .execute(&mut *tx)
             .await?;
-            let replaced_existing_data = replaced_storage(&mut tx, table_id, snapshot_id).await?;
+            let replaced_existing_data =
+                replaced_storage(&mut tx, table_id, snapshot_id, mode).await?;
             let changes_made = table_write_changes(table_id, mode, false, replaced_existing_data);
             record_snapshot_changes(&mut tx, snapshot_id, &changes_made, commit_metadata).await?;
             // advance_catalog_head MUST be the last write before commit.
@@ -7529,13 +7533,9 @@ impl MetadataWriter for PostgresMetadataWriter {
             // record a Replace over prior data — Parquet or inlined — as delete
             // + insert, the same semantics the Parquet path records.
             let (replaced_files, replaced_inlined) =
-                replaced_storage(&mut tx, table_id, snapshot_id).await?;
-            let changes_made = table_storage_changes(
-                table_id,
-                Some(true),
-                mode == WriteMode::Replace && replaced_files,
-                mode == WriteMode::Replace && replaced_inlined,
-            );
+                replaced_storage(&mut tx, table_id, snapshot_id, mode).await?;
+            let changes_made =
+                table_storage_changes(table_id, Some(true), replaced_files, replaced_inlined);
             record_snapshot_changes(&mut tx, snapshot_id, &changes_made, commit_metadata).await?;
             advance_catalog_head(self.catalog_id, snapshot_id, &mut tx).await?;
             self.commit(tx).await?;
@@ -8343,7 +8343,8 @@ impl MetadataWriter for PostgresMetadataWriter {
                 .await?;
             }
 
-            let replaced_existing_data = replaced_storage(&mut tx, table_id, snapshot_id).await?;
+            let replaced_existing_data =
+                replaced_storage(&mut tx, table_id, snapshot_id, mode).await?;
             let changes_made =
                 table_write_changes(table_id, mode, !deletes.is_empty(), replaced_existing_data);
             record_snapshot_changes(&mut tx, snapshot_id, &changes_made, commit_metadata).await?;
@@ -8611,7 +8612,8 @@ impl MetadataWriter for PostgresMetadataWriter {
                 .await?;
             }
 
-            let replaced_existing_data = replaced_storage(&mut tx, table_id, snapshot_id).await?;
+            let replaced_existing_data =
+                replaced_storage(&mut tx, table_id, snapshot_id, mode).await?;
             let changes_made =
                 table_write_changes(table_id, mode, !deletes.is_empty(), replaced_existing_data);
             record_snapshot_changes(&mut tx, snapshot_id, &changes_made, commit_metadata).await?;
@@ -9760,7 +9762,8 @@ impl MetadataWriter for PostgresMetadataWriter {
             )
             .await?;
 
-            let replaced_existing_data = replaced_storage(&mut tx, table_id, snapshot_id).await?;
+            let replaced_existing_data =
+                replaced_storage(&mut tx, table_id, snapshot_id, mode).await?;
             let changes_made = table_write_changes(table_id, mode, false, replaced_existing_data);
             record_snapshot_changes(
                 &mut tx,
@@ -10248,6 +10251,10 @@ impl PostgresMetadataWriter {
         }
         let mut had_live_data = Vec::with_capacity(writes.len());
         for write in writes {
+            if write.mode != WriteMode::Replace {
+                had_live_data.push((false, false));
+                continue;
+            }
             let files: bool = sqlx::query_scalar(
                 "SELECT EXISTS(
                      SELECT 1 FROM ducklake_data_file
