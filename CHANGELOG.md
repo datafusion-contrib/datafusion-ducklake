@@ -109,7 +109,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `ducklake_table_deletions` reads only the row groups (and, with a page index, the pages) holding
   a data file's deleted rows when at most 1 row in 8 is deleted.
 - New SQLite and MySQL catalogs index file column statistics, so a filtered file listing reads
-  only what it needs (MySQL takes one index, not two); a catalog at layout version 3 gets none.
+  only what it needs; `migrate` indexes a catalog below layout version 3, not one already at it.
 
 ### Fixed
 

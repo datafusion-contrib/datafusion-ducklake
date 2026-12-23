@@ -142,10 +142,10 @@ pub const MULTICATALOG_MIN_VERSION_KEY: &str = "datafusion_ducklake_multicatalog
 /// wrongly: by leaving a new required column unset, by missing rows that a
 /// new place records, or by deleting files that only a new table references.
 /// An addition older releases can ignore, such as an index or a nullable
-/// column whose NULL keeps the old meaning, raises [`LAYOUT_VERSION`] alone,
-/// so a rolling deploy or a rollback across it keeps working. It never goes
-/// down: a later release keeps the minimum of every release before it, or
-/// raises it.
+/// column whose NULL keeps the old meaning, reaches existing catalogs by
+/// raising [`LAYOUT_VERSION`] alone, so a rolling deploy or a rollback across
+/// it keeps working. It never goes down: a later release keeps the minimum of
+/// every release before it, or raises it.
 ///
 /// An older release checks it when it opens a provider or a writer, not on
 /// every statement, so stop the older releases before migrating to a release

@@ -2173,15 +2173,15 @@ async fn mysql_inline_commit_reads_after_snapshot_lock(#[case] concurrent: &str)
     }
 }
 
-/// A new catalog indexes its file statistics. A filtered listing reads them
-/// through that index, the unfiltered page does not, and a catalog without the
-/// index, as an earlier release created it, still reads.
+/// A new catalog indexes its file statistics. A filtered listing and a small
+/// table's unfiltered page read them through that index, and a catalog without
+/// the index, as an earlier release created it, still reads.
 #[tokio::test(flavor = "multi_thread")]
 #[cfg_attr(all(feature = "skip-tests-with-docker", target_os = "macos"), ignore)]
-async fn mysql_reads_file_statistics_through_the_index_when_filtered() {
+async fn mysql_reads_file_statistics_through_the_index() {
     let (_container, writer, pool) = start_writer().await;
     // The second table makes the first one's statistics a small share of them all,
-    // so MySQL reads them through the index unless the statement forbids it.
+    // so MySQL reads them through the index.
     let table_id = write_files_with_statistics(&writer, "t", 10);
     write_files_with_statistics(&writer, "other", 200);
     let indexes = mysql_statistics_indexes(&pool).await;
@@ -2250,8 +2250,8 @@ async fn mysql_reads_file_statistics_through_the_index_when_filtered() {
         reads,
         [
             ("ducklake_file_column_stats".to_string(), index.clone()),
+            ("stats".to_string(), index.clone()),
             ("stats".to_string(), index),
-            ("stats".to_string(), None),
         ]
     );
     assert_eq!((filtered.len(), unfiltered.len()), (1, 10));

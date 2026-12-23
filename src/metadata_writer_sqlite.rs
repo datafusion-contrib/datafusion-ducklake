@@ -577,8 +577,8 @@ CREATE TABLE IF NOT EXISTS ducklake_table_stats (
 -- pruning: min/max are the DuckDB-canonical VARCHAR encoding of the bounds,
 -- value_count is the non-null count, null_count the null count. Column set
 -- mirrors the official extension exactly (no PK, matching upstream). A brand-
--- new table for pre-existing catalogs: `CREATE TABLE IF NOT EXISTS` (re-run by
--- initialize_schema on every open) creates it, which is also what lets DuckDB
+-- new table for pre-existing catalogs: `CREATE TABLE IF NOT EXISTS` (run again
+-- when `migrate` upgrades a catalog) creates it, which is also what lets DuckDB
 -- attach a catalog we wrote (its global-stats query joins the two stats tables).
 CREATE TABLE IF NOT EXISTS ducklake_file_column_stats (
     data_file_id INTEGER NOT NULL,
