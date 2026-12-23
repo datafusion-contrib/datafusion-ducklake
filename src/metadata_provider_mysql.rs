@@ -1751,8 +1751,15 @@ impl MetadataProvider for MySqlMetadataProvider {
             };
             let value_count = known_count_sql("stats.", StatKind::ValueCount);
             let null_count = known_count_sql("stats.", StatKind::NullCount);
+            // Unfiltered, the id range can hold every file of the table, and MySQL
+            // reads that more slowly through the statistics index than by a scan.
+            // A catalog without the index gets a warning and the same rows.
+            let index_hint = match page_ids {
+                Some(_) => "",
+                None => "/*+ NO_INDEX(stats idx_file_column_stats_table_file_column) */ ",
+            };
             let statistics = match sqlx::query(AssertSqlSafe(format!(
-                "SELECT stats.data_file_id, stats.column_id,
+                "SELECT {index_hint}stats.data_file_id, stats.column_id,
                         stats.column_size_bytes, {value_count}, {null_count},
                         stats.min_value, stats.max_value, stats.contains_nan
                  FROM ducklake_file_column_stats AS stats
