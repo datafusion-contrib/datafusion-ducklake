@@ -2464,6 +2464,10 @@ impl MetadataWriter for PostgresSingleCatalogMetadataWriter {
                     .await?;
                     detect_created_table_conflict(&mut tx, write.table_id, expected).await?;
                 }
+                if write.mode != WriteMode::Replace {
+                    had_data.push((false, false));
+                    continue;
+                }
                 let files: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM ducklake_data_file WHERE table_id = $1 AND end_snapshot IS NULL)").bind(write.table_id).fetch_one(&mut *tx).await?;
                 let mut inline = false;
                 for (name, system) in

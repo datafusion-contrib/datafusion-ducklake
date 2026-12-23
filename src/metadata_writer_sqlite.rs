@@ -3078,7 +3078,12 @@ async fn replaced_storage(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     table_id: i64,
     snapshot_id: i64,
+    mode: WriteMode,
 ) -> Result<(bool, bool)> {
+    // Finding a retired inlined row scans every inlined table of the table
+    if mode != WriteMode::Replace {
+        return Ok((false, false));
+    }
     let replaced: bool = sqlx::query_scalar(
         "SELECT EXISTS(
             SELECT 1 FROM ducklake_data_file
@@ -6514,7 +6519,8 @@ impl MetadataWriter for SqliteMetadataWriter {
             .execute(&mut *tx)
             .await?;
 
-            let replaced_existing_data = replaced_storage(&mut tx, table_id, snapshot_id).await?;
+            let replaced_existing_data =
+                replaced_storage(&mut tx, table_id, snapshot_id, mode).await?;
             let changes_made = table_write_changes(table_id, mode, false, replaced_existing_data);
             record_snapshot_changes(&mut tx, snapshot_id, &changes_made, commit_metadata).await?;
 
@@ -6693,7 +6699,8 @@ impl MetadataWriter for SqliteMetadataWriter {
             .bind(table_id)
             .execute(&mut *tx)
             .await?;
-            let replaced_existing_data = replaced_storage(&mut tx, table_id, snapshot_id).await?;
+            let replaced_existing_data =
+                replaced_storage(&mut tx, table_id, snapshot_id, mode).await?;
             let changes_made = table_write_changes(table_id, mode, false, replaced_existing_data);
             record_snapshot_changes(&mut tx, snapshot_id, &changes_made, commit_metadata).await?;
             let schema_id: i64 =
@@ -6913,13 +6920,9 @@ impl MetadataWriter for SqliteMetadataWriter {
             // it, and record a Replace over prior data — Parquet or inlined — as
             // delete + insert, the same semantics the Parquet path records.
             let (replaced_files, replaced_inlined) =
-                replaced_storage(&mut tx, table_id, snapshot_id).await?;
-            let changes_made = table_storage_changes(
-                table_id,
-                Some(true),
-                mode == WriteMode::Replace && replaced_files,
-                mode == WriteMode::Replace && replaced_inlined,
-            );
+                replaced_storage(&mut tx, table_id, snapshot_id, mode).await?;
+            let changes_made =
+                table_storage_changes(table_id, Some(true), replaced_files, replaced_inlined);
             record_snapshot_changes(&mut tx, snapshot_id, &changes_made, commit_metadata).await?;
 
             let schema_id: i64 =
@@ -6981,6 +6984,10 @@ impl MetadataWriter for SqliteMetadataWriter {
             }
             let mut had_live_data = Vec::with_capacity(writes.len());
             for write in writes {
+                if write.mode != WriteMode::Replace {
+                    had_live_data.push((false, false));
+                    continue;
+                }
                 let files: bool = sqlx::query_scalar(
                     "SELECT EXISTS(
                          SELECT 1 FROM ducklake_data_file
@@ -7475,7 +7482,8 @@ impl MetadataWriter for SqliteMetadataWriter {
                 .await?;
             }
 
-            let replaced_existing_data = replaced_storage(&mut tx, table_id, snapshot_id).await?;
+            let replaced_existing_data =
+                replaced_storage(&mut tx, table_id, snapshot_id, mode).await?;
             let changes_made =
                 table_write_changes(table_id, mode, !deletes.is_empty(), replaced_existing_data);
             record_snapshot_changes(&mut tx, snapshot_id, &changes_made, commit_metadata).await?;
@@ -7746,7 +7754,8 @@ impl MetadataWriter for SqliteMetadataWriter {
                 .await?;
             }
 
-            let replaced_existing_data = replaced_storage(&mut tx, table_id, snapshot_id).await?;
+            let replaced_existing_data =
+                replaced_storage(&mut tx, table_id, snapshot_id, mode).await?;
             let changes_made =
                 table_write_changes(table_id, mode, !deletes.is_empty(), replaced_existing_data);
             record_snapshot_changes(&mut tx, snapshot_id, &changes_made, commit_metadata).await?;
@@ -8775,7 +8784,8 @@ impl MetadataWriter for SqliteMetadataWriter {
                 self.reserved_tables.take(table_id),
             )
             .await?;
-            let replaced_existing_data = replaced_storage(&mut tx, table_id, snapshot_id).await?;
+            let replaced_existing_data =
+                replaced_storage(&mut tx, table_id, snapshot_id, mode).await?;
             let changes_made = table_write_changes(table_id, mode, false, replaced_existing_data);
             record_snapshot_changes(
                 &mut tx,

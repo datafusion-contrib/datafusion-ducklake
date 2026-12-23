@@ -111,6 +111,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- An append commit no longer scans its table's stored inlined rows to check whether it removed
+  any.
 - A retried `DELETE`/`UPDATE` that rewrites delete files backs off before re-dating and rewrites
   them concurrently, as official does, so concurrent commits exhaust its retries far less. (#471)
 - PostgreSQL snapshots are stamped when they commit (`clock_timestamp()`), as official stamps them, so

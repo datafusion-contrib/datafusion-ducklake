@@ -6771,7 +6771,10 @@ impl MetadataWriter for MySqlMetadataWriter {
             }
             let mut had_live_data = Vec::with_capacity(writes.len());
             for write in writes {
-                had_live_data.push(has_live_data(&mut tx, write.table_id).await?);
+                had_live_data.push(match write.mode {
+                    WriteMode::Replace => has_live_data(&mut tx, write.table_id).await?,
+                    WriteMode::Append => (false, false),
+                });
             }
             let mut tables = Vec::with_capacity(writes.len());
             for write in writes {

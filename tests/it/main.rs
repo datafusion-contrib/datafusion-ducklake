@@ -15,6 +15,7 @@
 //! Test names gain a module prefix (`write_tests::test_append_semantics`), which
 //! substring filters like `cargo test delete_filter` still match.
 
+mod append_inlined_reads_tests;
 mod append_with_deletes_postgres_tests;
 mod append_with_deletes_tests;
 mod catalog_read_memo_tests;
