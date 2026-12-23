@@ -65,6 +65,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+SQLite suits local and single-process use. For a catalog that several writers share, use
+PostgreSQL.
+
 ## Backends and feature flags
 
 The default build reads SQLite catalogs. Every other backend, and all write support, is a
