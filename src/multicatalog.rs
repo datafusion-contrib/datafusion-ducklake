@@ -96,16 +96,9 @@ pub(crate) async fn drop_live_table(
     // Falls back to 1 when this is the catalog's first commit ever,
     // mirroring `begin_write_transaction`'s "no prior snapshot ⇒ v1"
     // guard so the schema_version stays monotone-from-1.
-    let prev_max: i64 = sqlx::query(
-        "SELECT COALESCE(MAX(s.schema_version), 0) FROM ducklake_snapshot s
-             JOIN ducklake_catalog_snapshot_map m ON m.snapshot_id = s.snapshot_id
-             WHERE m.catalog_id = $1 AND s.snapshot_id < $2",
-    )
-    .bind(catalog_id)
-    .bind(drop_snapshot)
-    .fetch_one(&mut **tx)
-    .await?
-    .try_get(0)?;
+    let prev_max =
+        crate::metadata_writer_postgres::previous_schema_version(catalog_id, drop_snapshot, tx)
+            .await?;
     let new_schema_version = if prev_max == 0 {
         1
     } else {
