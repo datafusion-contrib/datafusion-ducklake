@@ -79,7 +79,8 @@ struct Fixture {
     /// `{meta}` is the metadata database, `{table_id}` this table's id and
     /// `{file:N}` the `data_file_id` of the table's Nth file.
     doctor: &'static [&'static str],
-    /// Predicates, in SQL both engines read.
+    /// Predicates, in SQL both engines read. `{many}` stands for 10,000 values
+    /// no row holds.
     cases: Vec<String>,
     /// The cases that are not `Same`, by predicate.
     verdicts: &'static [(&'static str, Verdict)],
@@ -350,6 +351,7 @@ fn fixtures() -> Vec<Fixture> {
                 "v IS NOT NULL",
                 "v = 5 OR v IS NULL",
                 "v IN (5, 500)",
+                "v IN (5, 500, {many})",
                 "s = 'a'",
                 "s > 'm'",
                 "s IS NULL",
@@ -360,7 +362,10 @@ fn fixtures() -> Vec<Fixture> {
                 "v = 6 OR id = 9",
             ]),
             verdicts: &[("v < 0", Verdict::Folded(&[]))],
-            backend_verdicts: &[],
+            backend_verdicts: &[
+                // The list is past the branches the SQLite provider renders.
+                ("sqlite", "v IN (5, 500, {many})", Verdict::Looser(&[1, 2])),
+            ],
         },
         Fixture {
             table: "added",
@@ -857,6 +862,11 @@ async fn assert_parity(
     let ctx = SessionContext::new();
     ctx.register_catalog("lake", Arc::new(catalog) as Arc<dyn CatalogProvider>);
 
+    let many = (1_000..11_000)
+        .map(|value| value.to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+
     let mut report = Vec::new();
     let mut failures = Vec::new();
     for fixture in fixtures() {
@@ -871,14 +881,15 @@ async fn assert_parity(
         }
         for sql in &fixture.cases {
             let label = format!("{backend}: {}: `{sql}`", fixture.table);
-            let theirs = match official_answer(official, fixture.table, sql) {
+            let predicate = sql.replace("{many}", &many);
+            let theirs = match official_answer(official, fixture.table, &predicate) {
                 Ok(answer) => answer,
                 Err(error) => {
                     failures.push(format!("{label}: official: {error}"));
                     continue;
                 },
             };
-            let ours = match crate_answer(&ctx, &provider, fixture.table, sql).await {
+            let ours = match crate_answer(&ctx, &provider, fixture.table, &predicate).await {
                 Ok(answer) => answer,
                 Err(error) => {
                     failures.push(format!("{label}: crate: {error}"));
@@ -920,7 +931,7 @@ async fn assert_parity(
                 } else {
                     format!("official {:?} crate {:?}", theirs.ids, ours.ids)
                 },
-                ours.pushed,
+                ours.pushed.replace(&many, "{many}"),
             ));
 
             let official_omits = matches!(verdict, Verdict::OfficialOmits(_));

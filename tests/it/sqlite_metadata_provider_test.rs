@@ -1465,7 +1465,6 @@ async fn filtered_file_page_prunes_by_statistics() {
 /// a listing that ran the filter drops it.
 #[rstest]
 #[case::one(1, false)]
-#[case::one_or_chain(1, true)]
 #[case::short(32, false)]
 #[case::short_or_chain(32, true)]
 #[case::past_the_depth_limit(1_001, false)]
@@ -1508,14 +1507,29 @@ async fn filtered_file_page_prunes_by_a_list_of_values(
     assert_eq!(file_ids(&filtered), vec![1, 3]);
 }
 
-/// A condition too long for the listing statement is left out, and the other
-/// columns still prune. Only the long list on `a` rules out file 3, and `b`
-/// rules out file 2.
+/// A disjunction of more than 10,000 branches is left out, and every other
+/// condition still prunes. `b` rules out file 2, the range on `a` rules out file
+/// 4, and only the list on `a` rules out file 3.
+#[rstest]
+#[case::at_the_limit(10_000, vec![1])]
+#[case::past_the_limit(10_001, vec![1, 3])]
 #[tokio::test(flavor = "multi_thread")]
-async fn filtered_file_page_leaves_out_a_condition_past_the_length_bound() {
+async fn filtered_file_page_leaves_out_a_disjunction_past_the_branch_limit(
+    #[case] values: i32,
+    #[case] kept: Vec<i64>,
+) {
     let provider = create_provider_with_file_stats().await.unwrap();
+    sqlx::query(
+        "INSERT INTO ducklake_data_file
+             (data_file_id, table_id, path, path_is_relative, file_size_bytes,
+              record_count, row_id_start, begin_snapshot)
+         VALUES (4, 1, 'file4.parquet', 0, 1000, 10, 0, 1)",
+    )
+    .execute(&provider.pool)
+    .await
+    .unwrap();
     for (data_file_id, a_min, a_max, b) in
-        [(1, "5", "10", "1"), (2, "5", "10", "2"), (3, "11", "19", "1")]
+        [(1, "5", "10", "1"), (2, "5", "10", "2"), (3, "11", "19", "1"), (4, "2000", "2000", "1")]
     {
         insert_column_stats(&provider, data_file_id, Some(a_min), Some(a_max))
             .await
@@ -1533,14 +1547,42 @@ async fn filtered_file_page_leaves_out_a_condition_past_the_length_bound() {
         DuckLakeTableColumn::new(7, "a".to_string(), "int32".to_string(), true),
         DuckLakeTableColumn::new(8, "b".to_string(), "int32".to_string(), true),
     ];
-    let listed = (1..=20_000).map(|value| lit(value * 10)).collect();
-    let long = in_list(Arc::new(PhysColumn::new("a", 0)), listed, &false, &schema).unwrap();
-    let short = Arc::new(BinaryExpr::new(
-        Arc::new(PhysColumn::new("b", 1)),
-        Operator::Eq,
-        lit(1),
-    ));
-    let predicate = Arc::new(BinaryExpr::new(long, Operator::And, short)) as Arc<dyn PhysicalExpr>;
+    let a = Arc::new(PhysColumn::new("a", 0)) as Arc<dyn PhysicalExpr>;
+    let listed = (1..=values).map(|value| lit(value * 10)).collect();
+    let conjuncts = [
+        in_list(Arc::clone(&a), listed, &false, &schema).unwrap(),
+        Arc::new(BinaryExpr::new(a, Operator::Lt, lit(1_000))),
+        Arc::new(BinaryExpr::new(
+            Arc::new(PhysColumn::new("b", 1)),
+            Operator::Eq,
+            lit(1),
+        )),
+    ];
+    let predicate = datafusion::physical_expr::conjunction(conjuncts);
+    let filter = lower_predicate(&predicate, &schema, &columns).unwrap();
+
+    let filtered = provider
+        .get_table_file_metadata_page_filtered(1, 1, None, 100, Some(&filter))
+        .expect("filtered page");
+    assert_eq!(file_ids(&filtered), kept);
+}
+
+/// The limit counts branches, not bytes: 600 listed strings of 2,000 bytes each,
+/// more than a megabyte of SQL, still prune. File 2 lies between two of them.
+#[tokio::test(flavor = "multi_thread")]
+async fn filtered_file_page_prunes_by_a_list_of_long_strings() {
+    let text = |value: i32| format!("{value:02000}");
+    let provider = create_provider_with_file_stats().await.unwrap();
+    for (data_file_id, min, max) in [(1, 5, 10), (2, 11, 19), (3, 6_000, 6_000)] {
+        insert_column_stats(&provider, data_file_id, Some(&text(min)), Some(&text(max)))
+            .await
+            .unwrap();
+    }
+
+    let schema = Schema::new(vec![Field::new("a", DataType::Utf8, true)]);
+    let columns = vec![DuckLakeTableColumn::new(7, "a".to_string(), "varchar".to_string(), true)];
+    let listed = (1..=600).map(|value| lit(text(value * 10))).collect();
+    let predicate = in_list(Arc::new(PhysColumn::new("a", 0)), listed, &false, &schema).unwrap();
     let filter = lower_predicate(&predicate, &schema, &columns).unwrap();
 
     let filtered = provider

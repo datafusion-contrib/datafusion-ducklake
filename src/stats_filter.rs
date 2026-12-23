@@ -524,6 +524,12 @@ pub trait StatsSqlDialect {
         ""
     }
 
+    /// The most branches a disjunction may have. A longer one is not rendered,
+    /// like a branch the dialect declines. The default sets no limit.
+    fn max_or_branches(&self) -> usize {
+        usize::MAX
+    }
+
     /// SQL true only of text that is an integer spelled the one way
     /// [`crate::stats_encode`] spells one — `0`, or a sign-optional run of
     /// digits with no leading zero. `None` declines, which drops the partition
@@ -1101,6 +1107,9 @@ fn render_expr(expr: &StatsExpr, ctx: &RenderContext<'_>) -> Option<String> {
             (!parts.is_empty()).then(|| parts.join(" AND "))
         },
         StatsExpr::Or(children) => {
+            if children.len() > ctx.dialect.max_or_branches() {
+                return None;
+            }
             let mut parts = Vec::with_capacity(children.len());
             for child in children {
                 parts.push(format!("({})", render_expr(child, ctx)?));
@@ -3990,6 +3999,37 @@ mod tests {
                 between(3),
                 between(4),
                 between(5),
+            )
+        );
+    }
+
+    #[test]
+    fn a_chain_of_ors_renders_as_a_balanced_tree() {
+        let table = ints();
+        let a = table.column("a");
+        let predicate = (1..=6)
+            .map(|value: i32| bin(Arc::clone(&a), Operator::Eq, lit(value)))
+            .reduce(|left, right| bin(left, Operator::Or, right))
+            .unwrap();
+        let between = |value: i32| {
+            format!(
+                "{value} BETWEEN TRY_CAST(col_1_stats.min_value AS INTEGER) AND \
+                 TRY_CAST(col_1_stats.max_value AS INTEGER)"
+            )
+        };
+        assert_eq!(
+            table.sql(&predicate),
+            format!(
+                "((col_1_stats.data_file_id IS NULL OR \
+                 ((col_1_stats.value_count IS NULL OR col_1_stats.value_count > 0) AND \
+                 (col_1_stats.min_value IS NULL OR col_1_stats.max_value IS NULL OR \
+                 ((({})) OR (({}) OR ({}))) OR ((({})) OR (({}) OR ({}))))))) IS NOT FALSE",
+                between(1),
+                between(2),
+                between(3),
+                between(4),
+                between(5),
+                between(6),
             )
         );
     }

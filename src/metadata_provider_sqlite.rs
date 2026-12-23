@@ -850,6 +850,12 @@ struct SqliteStatsDialect {
 }
 
 impl StatsSqlDialect for SqliteStatsDialect {
+    /// The time to prepare a statement grows faster than linearly with the
+    /// branches of a disjunction, such as an `IN` list.
+    fn max_or_branches(&self) -> usize {
+        10_000
+    }
+
     /// `AS MATERIALIZED` arrived in SQLite 3.35, and it is what stops the
     /// round-trip guard below being re-run once per comparison per file: a CTE
     /// referenced once is otherwise flattened into the join.
@@ -1100,10 +1106,6 @@ struct StatsFilterSql {
     conditions: String,
 }
 
-/// Longest condition one column may add to the listing statement, about 10,000
-/// listed values. The time to prepare it grows faster than linearly with a list.
-const SQLITE_MAX_CONDITION_BYTES: usize = 1_000_000;
-
 /// Render `filter` for SQLite, or `None` when it contributes nothing.
 ///
 /// Adds no bind parameters: [`crate::stats_filter`] inlines every literal, and
@@ -1117,11 +1119,7 @@ fn stats_filter_sql(
     let dialect = SqliteStatsDialect {
         materialized_cte,
     };
-    let mut rendered = filter?.render(&dialect)?;
-    rendered.retain(|column| column.condition.len() <= SQLITE_MAX_CONDITION_BYTES);
-    if rendered.is_empty() {
-        return None;
-    }
+    let rendered = filter?.render(&dialect)?;
     // See the PostgreSQL provider's `stats_filter_sql` for why the partition
     // conjunct is applied inside the CTE body as well as on the outer `WHERE`.
     let partitions = filter
