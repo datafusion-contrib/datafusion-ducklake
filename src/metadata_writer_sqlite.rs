@@ -592,6 +592,14 @@ CREATE TABLE IF NOT EXISTS ducklake_file_column_stats (
     contains_nan BOOLEAN,
     extra_stats VARCHAR
 );
+-- A filtered listing reads one column of one table, then every statistic of the
+-- files it returned. Both indexes are needed: with only the first, SQLite reads
+-- a page's statistics through it by `table_id` alone, which is slower than a
+-- scan.
+CREATE INDEX IF NOT EXISTS idx_file_column_stats_table_column
+    ON ducklake_file_column_stats (table_id, column_id);
+CREATE INDEX IF NOT EXISTS idx_file_column_stats_table_file_column
+    ON ducklake_file_column_stats (table_id, data_file_id, column_id);
 
 -- Table-wide per-column roll-up (DuckLake spec). Feeds the query optimizer
 -- (cardinality/column bounds), not file pruning. `contains_null` is a boolean

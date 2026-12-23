@@ -10,22 +10,31 @@
 // 3.14 etc. below are deliberate float test data, not approximations of π.
 #![allow(clippy::approx_constant)]
 
-use std::sync::Arc;
+use std::str::FromStr;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use arrow::array::{
-    BooleanArray, Date32Array, Decimal128Array, FixedSizeBinaryArray, Float64Array, Int32Array,
-    Int64Array, StringArray, TimestampMicrosecondArray,
+    ArrayRef, BooleanArray, Date32Array, Decimal128Array, FixedSizeBinaryArray, Float64Array,
+    Int32Array, Int64Array, StringArray, TimestampMicrosecondArray,
 };
 use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
 use arrow::record_batch::RecordBatch;
+use datafusion::logical_expr::Operator;
+use datafusion::physical_expr::PhysicalExpr;
+use datafusion::physical_expr::expressions::{BinaryExpr, Column, lit};
 use datafusion::prelude::SessionContext;
+use datafusion_ducklake::stats_filter::lower_predicate;
 use datafusion_ducklake::{
-    DuckLakeCatalog, DuckLakeTableWriter, MetadataWriter, SqliteMetadataProvider,
+    DuckLakeCatalog, DuckLakeTableWriter, MetadataProvider, MetadataWriter, SqliteMetadataProvider,
     SqliteMetadataWriter,
 };
 use object_store::local::LocalFileSystem;
-use sqlx::{Row, SqlitePool};
+use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+use sqlx::{AssertSqlSafe, ConnectOptions, Row, SqlitePool};
 use tempfile::TempDir;
+use tracing::field::{Field as EventField, Visit};
+use tracing::span;
 
 /// (min_value, max_value, null_count, value_count) per column, ordered by
 /// column_id (i.e. by declared column order).
@@ -1383,4 +1392,140 @@ fn struct_score_batch(scores: Vec<i32>) -> RecordBatch {
         vec![Arc::new(values)],
     )
     .unwrap()
+}
+
+/// A filtered listing reads file statistics through an index, both in the
+/// listing query and in the read of the page's statistics. The plans are those
+/// of the statements the provider runs, on a catalog with no `ANALYZE`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_filtered_listing_reads_file_statistics_through_indexes() {
+    let temp = TempDir::new().unwrap();
+    let data_path = temp.path().join("data");
+    std::fs::create_dir_all(&data_path).unwrap();
+    let conn_str = format!("sqlite:{}?mode=rwc", temp.path().join("stats.db").display());
+    let writer = SqliteMetadataWriter::new_with_init(&conn_str)
+        .await
+        .unwrap()
+        .with_data_inlining_row_limit(0);
+    writer.set_data_path(data_path.to_str().unwrap()).unwrap();
+    let ids: ArrayRef = Arc::new(Int32Array::from(vec![1, 2, 3]));
+    let batch = RecordBatch::try_from_iter([("id", ids)]).unwrap();
+    DuckLakeTableWriter::new(Arc::new(writer), Arc::new(LocalFileSystem::new()))
+        .unwrap()
+        .write_table("main", "t", std::slice::from_ref(&batch))
+        .await
+        .unwrap();
+
+    // sqlx logs each statement on the connection's own thread, which only a
+    // global subscriber hears. No other pool logs at the error level.
+    tracing::subscriber::set_global_default(StatementLog).unwrap();
+    let error = "error".parse().unwrap();
+    let options = SqliteConnectOptions::from_str(&conn_str)
+        .unwrap()
+        .log_statements(error)
+        .log_slow_statements(error, Duration::from_secs(1));
+    let pool = SqlitePoolOptions::new()
+        .connect_with(options)
+        .await
+        .unwrap();
+    let provider = SqliteMetadataProvider::from_pool(pool.clone());
+    let snapshot = provider.get_current_snapshot().unwrap();
+    let schema = provider
+        .get_schema_by_name("main", snapshot)
+        .unwrap()
+        .unwrap();
+    let table = provider
+        .get_table_by_name(schema.schema_id, "t", snapshot)
+        .unwrap()
+        .unwrap();
+    let columns = provider
+        .get_table_structure(table.table_id, snapshot)
+        .unwrap();
+    let predicate = Arc::new(BinaryExpr::new(
+        Arc::new(Column::new("id", 0)),
+        Operator::Eq,
+        lit(2i32),
+    )) as Arc<dyn PhysicalExpr>;
+    let filter = lower_predicate(&predicate, &batch.schema(), &columns).unwrap();
+
+    let files = provider
+        .get_table_file_metadata_page_filtered(table.table_id, snapshot, None, 10, Some(&filter))
+        .unwrap();
+    assert_eq!(files.len(), 1);
+
+    let statements: Vec<String> = STATEMENTS
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|sql| sql.contains("FROM ducklake_file_column_stats"))
+        .cloned()
+        .collect();
+    let mut reads = Vec::new();
+    for statement in statements {
+        // Unbound parameters are NULL, and the plan does not depend on them.
+        let plan = sqlx::raw_sql(AssertSqlSafe(format!("EXPLAIN QUERY PLAN {statement}")))
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        reads.extend(
+            plan.iter()
+                .map(|row| row.get::<String, _>("detail"))
+                .filter(|step| {
+                    matches!(
+                        step.split(' ').nth(1),
+                        Some("ducklake_file_column_stats" | "stats")
+                    )
+                }),
+        );
+    }
+    assert_eq!(
+        reads,
+        [
+            "SEARCH ducklake_file_column_stats USING INDEX idx_file_column_stats_table_column \
+             (table_id=? AND column_id=?)",
+            "SEARCH stats USING INDEX idx_file_column_stats_table_file_column \
+             (table_id=? AND data_file_id=?)",
+        ]
+    );
+}
+
+/// The text of each statement [`StatementLog`] heard.
+static STATEMENTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// A subscriber that records the statements sqlx logs at the error level.
+struct StatementLog;
+
+impl tracing::Subscriber for StatementLog {
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        metadata.target() == "sqlx::query" && *metadata.level() == tracing::Level::ERROR
+    }
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        event.record(&mut StatementField);
+    }
+
+    fn new_span(&self, _span: &span::Attributes<'_>) -> span::Id {
+        span::Id::from_u64(1)
+    }
+
+    fn record(&self, _span: &span::Id, _values: &span::Record<'_>) {}
+
+    fn record_follows_from(&self, _span: &span::Id, _follows: &span::Id) {}
+
+    fn enter(&self, _span: &span::Id) {}
+
+    fn exit(&self, _span: &span::Id) {}
+}
+
+/// Records the `db.statement` field of a statement's log event.
+struct StatementField;
+
+impl Visit for StatementField {
+    fn record_str(&mut self, field: &EventField, value: &str) {
+        if field.name() == "db.statement" {
+            STATEMENTS.lock().unwrap().push(value.to_string());
+        }
+    }
+
+    fn record_debug(&mut self, _field: &EventField, _value: &dyn std::fmt::Debug) {}
 }
