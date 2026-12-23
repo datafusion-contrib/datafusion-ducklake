@@ -254,4 +254,32 @@ async fn cumulative_delete_file_windows_per_row() {
     // ducklake_table_changes windows the same way (pure deletes).
     assert_eq!(feed_rows(&ctx, &chg(s_del1, s_del1)).await, vec![d1]);
     assert_eq!(feed_rows(&ctx, &chg(s_del2, head)).await, vec![d2]);
+
+    // A window past every deletion the file records does not open it: with the
+    // file gone, the feeds still answer. The catalog stops listing it there.
+    let later = s_del2 + 1;
+    sqlx::query("INSERT INTO ducklake_snapshot (snapshot_id, schema_version) VALUES (?, 0)")
+        .bind(later)
+        .execute(&wpool)
+        .await
+        .unwrap();
+    std::fs::remove_file(table_dir.join(delete_name)).unwrap();
+    let provider = SqliteMetadataProvider::new(&ro_url(&temp)).await.unwrap();
+    let listed = |start: i64| {
+        provider
+            .get_delete_files_added_between_snapshots(table_id, start, later)
+            .unwrap()
+            .len()
+    };
+    assert_eq!((listed(s_del1), listed(s_del2), listed(later)), (1, 1, 0));
+    assert!(feed_rows(&ctx, &del(later, later)).await.is_empty());
+    assert!(feed_rows(&ctx, &chg(later, later)).await.is_empty());
+
+    // Without `partial_max` the catalog cannot say when the file's deletions
+    // end, so it is listed for every later window.
+    sqlx::query("UPDATE ducklake_delete_file SET partial_max = NULL")
+        .execute(&wpool)
+        .await
+        .unwrap();
+    assert_eq!(listed(later), 1);
 }

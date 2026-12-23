@@ -3723,7 +3723,17 @@ impl MetadataProvider for SqliteMetadataProvider {
             // in-window deletions though it begins before the window. The feed
             // windows its rows per row; a delete file without that column adds
             // nothing before its own begin_snapshot.
-            let rows = sqlx::query(
+            // `partial_max` is the latest deletion a file records, so one before
+            // the window leaves nothing for the feed to open the file for.
+            //
+            // The window's start is bound either way, so both forms take the
+            // same binds.
+            let ended = if self.schema_capabilities().await?.delete_file_partial_max {
+                "AND (cd.partial_max IS NULL OR cd.partial_max >= ?)"
+            } else {
+                "AND ? IS NOT NULL"
+            };
+            let rows = sqlx::query(AssertSqlSafe(format!(
                 r#"
 -- Part 1: Incremental deletes (delete file added)
 SELECT
@@ -3768,6 +3778,7 @@ FROM ducklake_delete_file cd
 JOIN ducklake_data_file data ON data.data_file_id = cd.data_file_id
 WHERE cd.table_id = ?
   AND cd.begin_snapshot <= ?
+  {ended}
   AND data.table_id = ?
 
 UNION ALL
@@ -3815,16 +3826,17 @@ FROM ducklake_data_file data
 WHERE data.table_id = ?
   AND data.end_snapshot >= ?
   AND data.end_snapshot <= ?
-"#,
-            )
+"#
+            )))
             // Part 1 bindings: 4x table_id for prev subqueries, table_id for cd,
-            // end, table_id for data
+            // end, start, table_id for data
             .bind(table_id)
             .bind(table_id)
             .bind(table_id)
             .bind(table_id)
             .bind(table_id)
             .bind(end_snapshot)
+            .bind(start_snapshot)
             .bind(table_id)
             // Part 2 bindings: 4x table_id for prev subqueries, table_id for data, start, end
             .bind(table_id)

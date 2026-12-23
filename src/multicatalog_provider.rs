@@ -125,6 +125,8 @@ const DEFAULT_MAX_CONNECTIONS: u32 = 5;
 struct SchemaCapabilities {
     /// `ducklake_data_file.partial_max` exists.
     data_file_partial_max: bool,
+    /// `ducklake_delete_file.partial_max` exists.
+    delete_file_partial_max: bool,
     /// The `ducklake_schema_versions` table exists.
     schema_versions: bool,
     /// `ducklake_schema_versions.table_id` exists.
@@ -197,6 +199,8 @@ impl SchemaCapabilities {
         "to_regclass('ducklake_catalog_column_tag') IS NOT NULL",
         "to_regprocedure('pg_input_is_valid(text,text)') IS NOT NULL",
         "current_setting('server_version_num')::int >= 120000",
+        "EXISTS (SELECT 1 FROM information_schema.columns
+                 WHERE table_name = 'ducklake_delete_file' AND column_name = 'partial_max')",
     ];
 
     /// The bits of the capabilities a listing page reads: column statistics
@@ -224,6 +228,7 @@ impl SchemaCapabilities {
             column_tags: has(13),
             soft_input_validation: has(14),
             materialized_cte: has(15),
+            delete_file_partial_max: has(16),
         }
     }
 
@@ -3306,9 +3311,16 @@ impl MetadataProvider for MulticatalogProvider {
             // hold in-window deletions though it begins before the window. The
             // feed windows its rows per row; a delete file without that column
             // adds nothing before its own begin_snapshot.
+            // `partial_max` is the latest deletion a file records, so one before
+            // the window leaves nothing for the feed to open the file for.
+            let ended = if self.schema_capabilities().await?.delete_file_partial_max {
+                "AND (ddf.partial_max IS NULL OR ddf.partial_max >= $2)"
+            } else {
+                ""
+            };
             let rows = self
                 .read_all(
-                    sqlx::query(
+                    sqlx::query(AssertSqlSafe(format!(
                         r#"
 WITH current_delete AS (
     SELECT
@@ -3322,6 +3334,7 @@ WITH current_delete AS (
     FROM ducklake_delete_file ddf
     WHERE ddf.table_id = $1
       AND ddf.begin_snapshot <= $3
+      {ended}
 ),
 data_files AS (
     SELECT df.*
@@ -3366,8 +3379,8 @@ LEFT JOIN LATERAL (
 WHERE data.table_id = $1
   AND data.end_snapshot >= $2
   AND data.end_snapshot <= $3
-"#,
-                    )
+"#
+                    )))
                     .bind(table_id)
                     .bind(start_snapshot)
                     .bind(end_snapshot),

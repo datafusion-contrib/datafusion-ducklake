@@ -53,6 +53,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- The change and deletion feeds no longer open a delete file whose latest deletion (`partial_max`) is
+  before the window. They opened every delete file the table had recorded, so each read of a small
+  window took longer as the table's history grew. The rows returned are the same.
 - **BREAKING** (API): `MergeOptions` and `RewriteOptions` have a new public field, `sort`. A struct
   literal that names every field needs `sort: None` or `..Default::default()`.
 - **BREAKING** (behaviour): a merge or delete rewrite of a sorted table writes its rows unsorted only

@@ -2895,7 +2895,17 @@ impl MetadataProvider for MySqlMetadataProvider {
             // hold in-window deletions though it begins before the window. The
             // feed windows its rows per row; a delete file without that column
             // adds nothing before its own begin_snapshot.
-            let rows = sqlx::query(
+            // `partial_max` is the latest deletion a file records, so one before
+            // the window leaves nothing for the feed to open the file for.
+            //
+            // The window's start is bound either way, so both forms take the
+            // same binds.
+            let ended = if self.schema_capabilities().await?.delete_file_partial_max {
+                "AND (ddf.partial_max IS NULL OR ddf.partial_max >= ?)"
+            } else {
+                "AND ? IS NOT NULL"
+            };
+            let rows = sqlx::query(AssertSqlSafe(format!(
                 r#"
 WITH current_delete AS (
     SELECT
@@ -2909,6 +2919,7 @@ WITH current_delete AS (
     FROM ducklake_delete_file ddf
     WHERE ddf.table_id = ?
       AND ddf.begin_snapshot <= ?
+      {ended}
 ),
 
 data_files AS (
@@ -2990,12 +3001,13 @@ LEFT JOIN LATERAL (
 WHERE data.table_id = ?
   AND data.end_snapshot >= ?
   AND data.end_snapshot <= ?
-"#,
-            )
-            // Part 1 bindings: table_id (current_delete), end, table_id
+"#
+            )))
+            // Part 1 bindings: table_id (current_delete), end, start, table_id
             // (data_files), table_id (prev lateral)
             .bind(table_id)
             .bind(end_snapshot)
+            .bind(start_snapshot)
             .bind(table_id)
             .bind(table_id)
             // Part 2 bindings: table_id (prev lateral), table_id (data), start_snapshot, end_snapshot
