@@ -36,7 +36,8 @@ use datafusion_ducklake::{
     DuckLakeCatalog, SqliteMetadataProvider, metadata_provider::MetadataProvider,
 };
 use rstest::rstest;
-use sqlx::SqlitePool;
+use sqlx::sqlite::SqlitePoolOptions;
+use sqlx::{Connection, SqlitePool};
 use std::sync::Arc;
 #[cfg(feature = "metadata-duckdb")]
 use tempfile::TempDir;
@@ -1589,6 +1590,54 @@ async fn filtered_file_page_prunes_by_a_list_of_long_strings() {
         .get_table_file_metadata_page_filtered(1, 1, None, 100, Some(&filter))
         .expect("filtered page");
     assert_eq!(file_ids(&filtered), vec![1, 3]);
+}
+
+/// A filtered listing writes the filter's values into its SQL, so a new filter
+/// adds nothing to the connection's statement cache. The unfiltered listing
+/// adds its page, statistics, and partition value statements.
+#[tokio::test(flavor = "multi_thread")]
+async fn filtered_file_page_leaves_the_statement_cache_alone() {
+    let provider = create_provider_with_file_stats().await.unwrap();
+    for (data_file_id, min, max) in [(1, "0", "10"), (2, "100", "200"), (3, "300", "400")] {
+        insert_column_stats(&provider, data_file_id, Some(min), Some(max))
+            .await
+            .unwrap();
+    }
+    let options = provider.pool.connect_options().as_ref().clone();
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(options)
+        .await
+        .unwrap();
+    let provider = SqliteMetadataProvider::from_pool(pool);
+    let listed = |filter: Option<StatsFilter>| {
+        file_ids(
+            &provider
+                .get_table_file_metadata_page_filtered(1, 1, None, 100, filter.as_ref())
+                .expect("file page"),
+        )
+    };
+    let cached = async || {
+        provider
+            .pool
+            .acquire()
+            .await
+            .unwrap()
+            .cached_statements_size()
+    };
+
+    let first = listed(Some(int32_filter(Operator::Gt, 50)));
+    let warm = cached().await;
+    let second = listed(Some(int32_filter(Operator::Gt, 250)));
+    let after_filtered = cached().await;
+    let unfiltered = listed(None);
+    let after_unfiltered = cached().await;
+
+    assert_eq!(first, vec![2, 3]);
+    assert_eq!(second, vec![3]);
+    assert_eq!(unfiltered, vec![1, 2, 3]);
+    assert_eq!(after_filtered, warm);
+    assert_eq!(after_unfiltered, warm + 3);
 }
 
 /// The pruning happens inside the query, before `LIMIT`. A page whose first
