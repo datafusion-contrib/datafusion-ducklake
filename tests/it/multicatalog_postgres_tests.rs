@@ -7736,9 +7736,10 @@ async fn purge_removes_orphans_and_leaves_live_rows_alone() {
     .await
     .unwrap();
 
-    datafusion_ducklake::maintenance::purge_orphaned_metadata_postgres(&pool)
+    let removed = datafusion_ducklake::maintenance::purge_orphaned_metadata_postgres(&pool)
         .await
         .unwrap();
+    assert_eq!(removed, 2, "the purge reports the rows it deleted");
 
     let orphans: i64 = sqlx::query(
         "SELECT COUNT(*) FROM ducklake_file_column_stats s
@@ -7778,7 +7779,174 @@ async fn purge_removes_orphans_and_leaves_live_rows_alone() {
         "the purge deleted stats belonging to a live file — only unreachable rows may go"
     );
 
+    let again = datafusion_ducklake::maintenance::purge_orphaned_metadata_postgres(&pool)
+        .await
+        .unwrap();
+    assert_eq!(again, 0, "a purge that finds nothing reports 0");
+
     let _ = cat;
+}
+
+/// The count is the sum over all four tables, and a backlog larger than one
+/// call's cap drains over later calls (#296). The limits are small here: the
+/// production cap is 200,000 rows for each table.
+#[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(all(feature = "skip-tests-with-docker", target_os = "macos"), ignore)]
+async fn purge_counts_every_table_and_drains_a_backlog_over_calls() {
+    use datafusion_ducklake::metadata_writer::DataFileInfo;
+    use datafusion_ducklake::metadata_writer_postgres::purge_orphaned_metadata_with_limits;
+    use std::num::{NonZeroU32, NonZeroUsize};
+
+    /// Rows in each of the four tables the purge deletes from.
+    async fn rows(pool: &PgPool) -> [i64; 4] {
+        let mut counts = [0; 4];
+        for (count, table) in counts.iter_mut().zip([
+            "ducklake_file_column_stats",
+            "ducklake_file_partition_value",
+            "ducklake_catalog_data_file_reference",
+            "ducklake_catalog_delete_file_reference",
+        ]) {
+            *count = sqlx::query_scalar(AssertSqlSafe(format!("SELECT COUNT(*) FROM {table}")))
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        }
+        counts
+    }
+
+    let (pool, _c) = spin_up_postgres().await.unwrap();
+    let mgr = MulticatalogManager::new(pool.clone());
+    let cat = mgr.create_catalog("pg_prod").await.unwrap();
+    let w = PostgresMetadataWriter::with_pool(pool.clone(), cat)
+        .await
+        .unwrap();
+    w.set_data_path("/data").unwrap();
+    let s = w
+        .begin_write_transaction("public", "t", &cols(), WriteMode::Replace)
+        .unwrap();
+    w.register_data_file(
+        s.table_id,
+        "public",
+        "t",
+        s.snapshot_id,
+        &DataFileInfo::new("f1.parquet", 100, 5).with_column_stats(file_stats(&s.column_ids)),
+        WriteMode::Replace,
+        s.base_snapshot_id,
+        &cols(),
+        &s.column_ids,
+    )
+    .unwrap();
+
+    // Live rows in every table: each belongs to a data or delete file that
+    // exists, so the purge must keep it.
+    let data_file_id: i64 = sqlx::query_scalar(
+        "SELECT data_file_id FROM ducklake_data_file WHERE table_id = $1 AND end_snapshot IS NULL",
+    )
+    .bind(s.table_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let delete_file_id: i64 = sqlx::query_scalar(
+        "INSERT INTO ducklake_delete_file
+             (data_file_id, table_id, path, file_size_bytes, begin_snapshot)
+         VALUES ($1, $2, 'd1.parquet', 10, $3)
+         RETURNING delete_file_id",
+    )
+    .bind(data_file_id)
+    .bind(s.table_id)
+    .bind(s.snapshot_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO ducklake_file_partition_value
+             (data_file_id, table_id, partition_key_index, partition_value)
+         VALUES ($1, $2, 0, 'x')",
+    )
+    .bind(data_file_id)
+    .bind(s.table_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO ducklake_catalog_data_file_reference (data_file_id, owner_catalog_id)
+         VALUES ($1, $2) ON CONFLICT DO NOTHING",
+    )
+    .bind(data_file_id)
+    .bind(cat)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO ducklake_catalog_delete_file_reference (delete_file_id, owner_catalog_id)
+         VALUES ($1, $2)",
+    )
+    .bind(delete_file_id)
+    .bind(cat)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let live = rows(&pool).await;
+    assert!(live.iter().all(|n| *n > 0), "no live rows in {live:?}");
+
+    // Orphans: no data or delete file has an id from 900000 up. 7, 3, 2 and 1
+    // rows, so with 2 batches of 2 the first table is over the cap of 4.
+    sqlx::query(
+        "INSERT INTO ducklake_file_column_stats (data_file_id, table_id, column_id)
+         SELECT 900000 + n, 1, 1 FROM generate_series(1, 7) AS n",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO ducklake_file_partition_value
+             (data_file_id, table_id, partition_key_index, partition_value)
+         SELECT 900000 + n, 1, 0, 'x' FROM generate_series(1, 3) AS n",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO ducklake_catalog_data_file_reference (data_file_id, owner_catalog_id)
+         SELECT 900000 + n, $1 FROM generate_series(1, 2) AS n",
+    )
+    .bind(cat)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO ducklake_catalog_delete_file_reference (delete_file_id, owner_catalog_id)
+         VALUES (900001, $1)",
+    )
+    .bind(cat)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let two = NonZeroU32::new(2).unwrap();
+    let twice = NonZeroUsize::new(2).unwrap();
+
+    // 4 of the 7, then all of the 3, the 2 and the 1.
+    let first = purge_orphaned_metadata_with_limits(&pool, two, twice)
+        .await
+        .unwrap();
+    assert_eq!(first, 4 + 3 + 2 + 1, "the sum over all four tables");
+    assert_eq!(
+        rows(&pool).await,
+        [live[0] + 3, live[1], live[2], live[3]],
+        "3 orphans of the first table are left for the next call",
+    );
+    // The rest of the first table's backlog.
+    let second = purge_orphaned_metadata_with_limits(&pool, two, twice)
+        .await
+        .unwrap();
+    assert_eq!(second, 3, "a later call continues a backlog over the cap");
+    let third = purge_orphaned_metadata_with_limits(&pool, two, twice)
+        .await
+        .unwrap();
+    assert_eq!(third, 0, "a drained store reports 0");
+
+    assert_eq!(rows(&pool).await, live, "only orphaned rows may go");
 }
 
 /// A sweep of expire then purge keeps the expired snapshots' change rows, so

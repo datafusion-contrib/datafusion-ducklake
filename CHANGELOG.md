@@ -53,6 +53,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **BREAKING** (API): `purge_orphaned_metadata_postgres` and `purge_orphaned_metadata` return the
+  rows they deleted (`Result<u64>`). A caller that forwards `Result<()>` adds `.map(|_| ())`. (#296)
 - **BREAKING** (API): `MergeOptions` and `RewriteOptions` have a new public field, `sort`. A struct
   literal that names every field needs `sort: None` or `..Default::default()`.
 - **BREAKING** (behaviour): a merge or delete rewrite of a sorted table writes its rows unsorted only

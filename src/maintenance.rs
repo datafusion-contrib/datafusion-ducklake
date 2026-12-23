@@ -957,8 +957,12 @@ async fn retain_unreferenced(
 /// unreachable -- every read joins through the owner -- and owner and children are
 /// written in one transaction, so no snapshot sees a child whose owner has not
 /// landed.
+///
+/// Returns the number of rows this call deleted; see
+/// [`purge_orphaned_metadata`](crate::metadata_writer_postgres::purge_orphaned_metadata)
+/// for what `0` and a failure mean.
 #[cfg(feature = "write-postgres")]
-pub async fn purge_orphaned_metadata_postgres(pool: &sqlx::PgPool) -> Result<()> {
+pub async fn purge_orphaned_metadata_postgres(pool: &sqlx::PgPool) -> Result<u64> {
     crate::metadata_writer_postgres::purge_orphaned_metadata(pool).await
 }
 
