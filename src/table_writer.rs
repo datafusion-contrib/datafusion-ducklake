@@ -2393,15 +2393,25 @@ impl DuckLakeTableWriter {
         deletions: &[(i64, i64)],
         written: &mut Vec<ObjectPath>,
     ) -> Result<DeleteFileInfo> {
-        self.refuse_encrypted_parquet("write a delete file")?;
-        let table_key = self.table_key(schema_name, table_name)?;
+        let table_key = self.delete_file_table_key(schema_name, table_name)?;
         self.write_delete_file_with_snapshots_at(&table_key, data_file_path, deletions, written)
             .await
     }
 
+    /// The table directory [`Self::write_delete_file_with_snapshots_at`] takes.
+    /// Refuses an encrypted catalog, as that write reads no catalog metadata.
+    pub(crate) fn delete_file_table_key(
+        &self,
+        schema_name: &str,
+        table_name: &str,
+    ) -> Result<String> {
+        self.refuse_encrypted_parquet("write a delete file")?;
+        self.table_key(schema_name, table_name)
+    }
+
     /// [`Self::write_delete_file_with_snapshots`] in the table directory
     /// `table_key` ([`Self::table_key`]), reading no catalog metadata.
-    async fn write_delete_file_with_snapshots_at(
+    pub(crate) async fn write_delete_file_with_snapshots_at(
         &self,
         table_key: &str,
         data_file_path: &str,
