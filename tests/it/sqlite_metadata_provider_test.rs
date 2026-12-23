@@ -1385,12 +1385,23 @@ async fn insert_column_stats(
     min_value: Option<&str>,
     max_value: Option<&str>,
 ) -> anyhow::Result<()> {
+    insert_stats_for_column(provider, 7, data_file_id, min_value, max_value).await
+}
+
+async fn insert_stats_for_column(
+    provider: &SqliteMetadataProvider,
+    column_id: i64,
+    data_file_id: i64,
+    min_value: Option<&str>,
+    max_value: Option<&str>,
+) -> anyhow::Result<()> {
     sqlx::query(
         "INSERT INTO ducklake_file_column_stats
              (data_file_id, table_id, column_id, value_count, null_count, min_value, max_value)
-         VALUES (?, 1, 7, 10, 0, ?, ?)",
+         VALUES (?, 1, ?, 10, 0, ?, ?)",
     )
     .bind(data_file_id)
+    .bind(column_id)
     .bind(min_value)
     .bind(max_value)
     .execute(&provider.pool)
@@ -1453,14 +1464,17 @@ async fn filtered_file_page_prunes_by_statistics() {
 /// then falls back to every file. File 2 lies between two listed values, so only
 /// a listing that ran the filter drops it.
 #[rstest]
-#[case::one(1)]
-#[case::short(32)]
-#[case::past_the_depth_limit(1_001)]
-#[case::long(5_000)]
+#[case::one(1, false)]
+#[case::one_or_chain(1, true)]
+#[case::short(32, false)]
+#[case::short_or_chain(32, true)]
+#[case::past_the_depth_limit(1_001, false)]
+#[case::past_the_depth_limit_or_chain(1_001, true)]
+#[case::long(5_000, false)]
 #[tokio::test(flavor = "multi_thread")]
 async fn filtered_file_page_prunes_by_a_list_of_values(
     #[case] values: i32,
-    #[values(false, true)] or_chain: bool,
+    #[case] or_chain: bool,
 ) {
     let provider = create_provider_with_file_stats().await.unwrap();
     let last = (values * 10).to_string();
@@ -1490,6 +1504,47 @@ async fn filtered_file_page_prunes_by_a_list_of_values(
 
     let filtered = provider
         .get_table_file_metadata_page_filtered(1, 1, None, 100, Some(&lower_int32(&predicate)))
+        .expect("filtered page");
+    assert_eq!(file_ids(&filtered), vec![1, 3]);
+}
+
+/// A condition too long for the listing statement is left out, and the other
+/// columns still prune. Only the long list on `a` rules out file 3, and `b`
+/// rules out file 2.
+#[tokio::test(flavor = "multi_thread")]
+async fn filtered_file_page_leaves_out_a_condition_past_the_length_bound() {
+    let provider = create_provider_with_file_stats().await.unwrap();
+    for (data_file_id, a_min, a_max, b) in
+        [(1, "5", "10", "1"), (2, "5", "10", "2"), (3, "11", "19", "1")]
+    {
+        insert_column_stats(&provider, data_file_id, Some(a_min), Some(a_max))
+            .await
+            .unwrap();
+        insert_stats_for_column(&provider, 8, data_file_id, Some(b), Some(b))
+            .await
+            .unwrap();
+    }
+
+    let schema = Schema::new(vec![
+        Field::new("a", DataType::Int32, true),
+        Field::new("b", DataType::Int32, true),
+    ]);
+    let columns = vec![
+        DuckLakeTableColumn::new(7, "a".to_string(), "int32".to_string(), true),
+        DuckLakeTableColumn::new(8, "b".to_string(), "int32".to_string(), true),
+    ];
+    let listed = (1..=20_000).map(|value| lit(value * 10)).collect();
+    let long = in_list(Arc::new(PhysColumn::new("a", 0)), listed, &false, &schema).unwrap();
+    let short = Arc::new(BinaryExpr::new(
+        Arc::new(PhysColumn::new("b", 1)),
+        Operator::Eq,
+        lit(1),
+    ));
+    let predicate = Arc::new(BinaryExpr::new(long, Operator::And, short)) as Arc<dyn PhysicalExpr>;
+    let filter = lower_predicate(&predicate, &schema, &columns).unwrap();
+
+    let filtered = provider
+        .get_table_file_metadata_page_filtered(1, 1, None, 100, Some(&filter))
         .expect("filtered page");
     assert_eq!(file_ids(&filtered), vec![1, 3]);
 }

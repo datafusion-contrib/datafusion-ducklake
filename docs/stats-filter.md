@@ -246,8 +246,10 @@ one.** See the next section. *Same files.*
 
 **15. A disjunction of more than two branches is rendered as a balanced tree of `OR`s.**
 Official joins the branches in one flat chain. SQLite parses a flat chain one level deeper per
-branch and refuses an expression deeper than 1,000 levels, so an `IN` list of 1,001 values would
-fall back to listing every file. *Same files.*
+branch and refuses an expression deeper than 1,000 levels, so an `IN` list of about 1,000 values
+would fall back to listing every file. The SQLite provider leaves out a column whose condition is
+longer than 1,000,000 bytes, about 10,000 listed values, because preparing the statement grows
+faster than linearly with the list. *Same files, except that a column left out keeps more.*
 
 ## Why the statistics CTE is materialized
 
