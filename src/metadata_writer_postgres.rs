@@ -51,6 +51,7 @@ use sqlx::AssertSqlSafe;
 use sqlx::QueryBuilder;
 use sqlx::Row;
 use sqlx::postgres::{PgPool, PgPoolOptions, Postgres};
+use std::num::{NonZeroU32, NonZeroUsize};
 use std::sync::Arc;
 
 pub(crate) const SQL_CREATE_INLINED_DATA_TABLES: &str =
@@ -1583,8 +1584,8 @@ pub(crate) async fn migrate_directory_paths(conn: &mut sqlx::PgConnection) -> Re
 /// batches a single call will run. Bounded on purpose, so no single statement
 /// may run long and no single call may run away. A backlog larger than the cap
 /// drains over later maintenance sweeps.
-const ORPHAN_PURGE_BATCH: i64 = 20_000;
-const ORPHAN_PURGE_MAX_BATCHES: usize = 10;
+const ORPHAN_PURGE_BATCH: NonZeroU32 = NonZeroU32::new(20_000).unwrap();
+const ORPHAN_PURGE_MAX_BATCHES: NonZeroUsize = NonZeroUsize::new(10).unwrap();
 
 /// Delete per-file metadata rows whose data or delete file row is already gone.
 ///
@@ -1610,7 +1611,28 @@ const ORPHAN_PURGE_MAX_BATCHES: usize = 10;
 /// construction, and owners and dependants are written in one transaction, so
 /// no snapshot sees a dependant before its owner. Batched by `ctid` so each
 /// statement touches a bounded number of rows.
-pub async fn purge_orphaned_metadata(pool: &PgPool) -> Result<()> {
+///
+/// Returns the number of rows this call deleted, across all four tables. More
+/// than `0` is progress: a backlog larger than the per-call cap may remain, so
+/// a later sweep continues it. `0` means this call deleted no rows. That means
+/// those tables hold no orphans only when no other purge ran at the same time:
+/// two purges can pick the same batch, and the one that deletes none of it
+/// stops early. Each batch commits on its own, so a call that fails keeps what
+/// it deleted and returns the error without the count.
+pub async fn purge_orphaned_metadata(pool: &PgPool) -> Result<u64> {
+    purge_orphaned_metadata_with_limits(pool, ORPHAN_PURGE_BATCH, ORPHAN_PURGE_MAX_BATCHES).await
+}
+
+/// [`purge_orphaned_metadata`] with its limits as arguments: at most
+/// `max_batches` statements for each table, each deleting at most `batch` rows.
+/// For tests, which cannot seed a backlog larger than the production cap.
+#[doc(hidden)]
+pub async fn purge_orphaned_metadata_with_limits(
+    pool: &PgPool,
+    batch: NonZeroU32,
+    max_batches: NonZeroUsize,
+) -> Result<u64> {
+    let batch = i64::from(batch.get());
     // (dependant table, owning table, shared key)
     const TARGETS: &[(&str, &str, &str)] = &[
         (
@@ -1637,9 +1659,10 @@ pub async fn purge_orphaned_metadata(pool: &PgPool) -> Result<()> {
         ),
     ];
 
+    let mut total: u64 = 0;
     for (child, owner, key) in TARGETS {
         let mut removed: u64 = 0;
-        for _ in 0..ORPHAN_PURGE_MAX_BATCHES {
+        for _ in 0..max_batches.get() {
             let affected = sqlx::query(AssertSqlSafe(format!(
                 "DELETE FROM {child} WHERE ctid IN (
                      SELECT c.ctid FROM {child} c
@@ -1649,16 +1672,17 @@ pub async fn purge_orphaned_metadata(pool: &PgPool) -> Result<()> {
                      LIMIT $1
                  )"
             )))
-            .bind(ORPHAN_PURGE_BATCH)
+            .bind(batch)
             .execute(pool)
             .await?
             .rows_affected();
 
             removed += affected;
-            if affected < ORPHAN_PURGE_BATCH as u64 {
+            if affected < batch as u64 {
                 break;
             }
         }
+        total += removed;
         if removed > 0 {
             tracing::info!(
                 table = child,
@@ -1667,7 +1691,7 @@ pub async fn purge_orphaned_metadata(pool: &PgPool) -> Result<()> {
             );
         }
     }
-    Ok(())
+    Ok(total)
 }
 
 /// The error a [`PostgresCommitGuard`] returns to refuse a commit.
