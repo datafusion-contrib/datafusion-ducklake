@@ -2113,20 +2113,12 @@ impl PostgresMetadataWriter {
             }
 
             if tags_changed {
-                let previous: Option<i64> = sqlx::query_scalar(
-                    "SELECT MAX(s.schema_version) FROM ducklake_snapshot s
-                     JOIN ducklake_catalog_snapshot_map m ON m.snapshot_id = s.snapshot_id
-                     WHERE m.catalog_id = $1 AND s.snapshot_id < $2",
-                )
-                .bind(self.catalog_id)
-                .bind(snapshot_id)
-                .fetch_one(&mut *tx)
-                .await?;
+                let previous = previous_schema_version(self.catalog_id, snapshot_id, &mut tx).await?;
                 sqlx::query(
                     "UPDATE ducklake_snapshot SET schema_version = $1
                      WHERE snapshot_id = $2 AND schema_version <= $1",
                 )
-                .bind(previous.unwrap_or(0) + 1)
+                .bind(previous + 1)
                 .bind(snapshot_id)
                 .execute(&mut *tx)
                 .await?;
@@ -2962,16 +2954,7 @@ async fn insert_metadata_snapshot(
     .execute(&mut **tx)
     .await?;
     // Carry the live schema_version forward; the sort change's caller bumps it.
-    let carried: i64 = sqlx::query(
-        "SELECT COALESCE(MAX(s.schema_version), 0) FROM ducklake_snapshot s
-         JOIN ducklake_catalog_snapshot_map m ON m.snapshot_id = s.snapshot_id
-         WHERE m.catalog_id = $1 AND s.snapshot_id <> $2",
-    )
-    .bind(catalog_id)
-    .bind(snapshot_id)
-    .fetch_one(&mut **tx)
-    .await?
-    .try_get(0)?;
+    let carried: i64 = previous_schema_version(catalog_id, snapshot_id, tx).await?;
     sqlx::query("UPDATE ducklake_snapshot SET schema_version = $1 WHERE snapshot_id = $2")
         .bind(carried)
         .bind(snapshot_id)
@@ -3280,6 +3263,34 @@ async fn retire_prior_generation(
     Ok(())
 }
 
+/// The `schema_version` of the catalog's snapshot before `snapshot_id`, or 0
+/// when it has none: the version a commit at `snapshot_id` carries forward, or
+/// bumps when it changes the schema.
+///
+/// This is the catalog's highest version, read from one row. A commit draws its
+/// id and sets its version in one transaction under the catalog lock, and never
+/// sets one below the version before it, so versions never fall as ids rise.
+/// Official DuckLake likewise reads it from the latest snapshot. A bare
+/// [`MetadataWriter::create_snapshot`] leaves its snapshot at version 0, which
+/// is no version, so those are passed over.
+pub(crate) async fn previous_schema_version(
+    catalog_id: i64,
+    snapshot_id: i64,
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+) -> Result<i64> {
+    let previous: Option<i64> = sqlx::query_scalar(
+        "SELECT s.schema_version FROM ducklake_catalog_snapshot_map m
+         JOIN ducklake_snapshot s ON s.snapshot_id = m.snapshot_id
+         WHERE m.catalog_id = $1 AND m.snapshot_id < $2 AND s.schema_version > 0
+         ORDER BY m.snapshot_id DESC LIMIT 1",
+    )
+    .bind(catalog_id)
+    .bind(snapshot_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    Ok(previous.unwrap_or(0))
+}
+
 /// Publish `snapshot_id` as the catalog head by mapping it to the catalog.
 /// Idempotent (the write path calls it once, but a retried/multi-file commit
 /// must not fail on the PK).
@@ -3436,15 +3447,7 @@ async fn record_schema_version_bump(
     if already.is_some() {
         return Ok(());
     }
-    let prev_max: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(MAX(s.schema_version), 0) FROM ducklake_snapshot s
-         JOIN ducklake_catalog_snapshot_map m ON m.snapshot_id = s.snapshot_id
-         WHERE m.catalog_id = $1 AND s.snapshot_id <> $2",
-    )
-    .bind(catalog_id)
-    .bind(snapshot_id)
-    .fetch_one(&mut **tx)
-    .await?;
+    let prev_max: i64 = previous_schema_version(catalog_id, snapshot_id, tx).await?;
     let new_schema_version = prev_max + 1;
     sqlx::query("UPDATE ducklake_snapshot SET schema_version = $1 WHERE snapshot_id = $2")
         .bind(new_schema_version)
@@ -4364,18 +4367,9 @@ async fn finalize_table_snapshot(
         .await?;
     }
 
-    // No `< S` window: ids are commit-ordered, so MAX over mapped predecessors is
-    // the immediately-preceding version. DDL bumps; DML carries forward (with a v1
-    // floor for the very first write to the catalog).
-    let prev_max: i64 = sqlx::query(
-        "SELECT COALESCE(MAX(s.schema_version), 0) FROM ducklake_snapshot s
-         JOIN ducklake_catalog_snapshot_map m ON m.snapshot_id = s.snapshot_id
-         WHERE m.catalog_id = $1",
-    )
-    .bind(catalog_id)
-    .fetch_one(&mut **tx)
-    .await?
-    .try_get(0)?;
+    // DDL bumps the preceding version; DML carries it forward (with a v1 floor for
+    // the very first write to the catalog).
+    let prev_max: i64 = previous_schema_version(catalog_id, snapshot_id, tx).await?;
     if *schema_version == 0 {
         *schema_version = prev_max.max(1);
     }
@@ -5296,17 +5290,7 @@ async fn inlined_insert_table(
     .fetch_one(&mut **tx)
     .await?;
     let previous_schema_version: i64 = match catalog_id {
-        Some(catalog_id) => {
-            sqlx::query_scalar(
-                "SELECT COALESCE(MAX(s.schema_version), 0) FROM ducklake_snapshot s
-                 JOIN ducklake_catalog_snapshot_map m ON m.snapshot_id = s.snapshot_id
-                 WHERE m.catalog_id = $1 AND s.snapshot_id <> $2",
-            )
-            .bind(catalog_id)
-            .bind(snapshot_id)
-            .fetch_one(&mut **tx)
-            .await?
-        },
+        Some(catalog_id) => previous_schema_version(catalog_id, snapshot_id, tx).await?,
         None => {
             sqlx::query_scalar(
                 "SELECT COALESCE(MAX(schema_version), 0) FROM ducklake_snapshot
@@ -6622,16 +6606,7 @@ impl MetadataWriter for PostgresMetadataWriter {
 
             // A promote IS schema evolution → bump schema_version (per-catalog dense)
             // and record the ledger row (same model as a DDL data-write commit).
-            let prev_max: i64 = sqlx::query(
-                "SELECT COALESCE(MAX(s.schema_version), 0) FROM ducklake_snapshot s
-                 JOIN ducklake_catalog_snapshot_map m ON m.snapshot_id = s.snapshot_id
-                 WHERE m.catalog_id = $1 AND s.snapshot_id <> $2",
-            )
-            .bind(self.catalog_id)
-            .bind(snapshot_id)
-            .fetch_one(&mut *tx)
-            .await?
-            .try_get(0)?;
+            let prev_max: i64 = previous_schema_version(self.catalog_id, snapshot_id, &mut tx).await?;
             let new_schema_version = prev_max + 1;
             sqlx::query("UPDATE ducklake_snapshot SET schema_version = $1 WHERE snapshot_id = $2")
                 .bind(new_schema_version)
@@ -7748,16 +7723,7 @@ impl MetadataWriter for PostgresMetadataWriter {
             .bind(snapshot_id)
             .execute(&mut *tx)
             .await?;
-            let prev_max: i64 = sqlx::query(
-                "SELECT COALESCE(MAX(s.schema_version), 0) FROM ducklake_snapshot s
-                 JOIN ducklake_catalog_snapshot_map m ON m.snapshot_id = s.snapshot_id
-                 WHERE m.catalog_id = $1 AND s.snapshot_id <> $2",
-            )
-            .bind(self.catalog_id)
-            .bind(snapshot_id)
-            .fetch_one(&mut *tx)
-            .await?
-            .try_get(0)?;
+            let prev_max: i64 = previous_schema_version(self.catalog_id, snapshot_id, &mut tx).await?;
             let new_schema_version = prev_max + 1;
             sqlx::query("UPDATE ducklake_snapshot SET schema_version = $1 WHERE snapshot_id = $2")
                 .bind(new_schema_version)
@@ -8058,15 +8024,8 @@ impl MetadataWriter for PostgresMetadataWriter {
             .fetch_one(&mut *tx)
             .await?
             .try_get(0)?;
-            let prev_max: i64 = sqlx::query(
-                "SELECT COALESCE(MAX(s.schema_version), 0) FROM ducklake_snapshot s
-                 JOIN ducklake_catalog_snapshot_map m ON m.snapshot_id = s.snapshot_id
-                 WHERE m.catalog_id = $1",
-            )
-            .bind(self.catalog_id)
-            .fetch_one(&mut *tx)
-            .await?
-            .try_get(0)?;
+            let prev_max: i64 =
+                previous_schema_version(self.catalog_id, snapshot_id, &mut tx).await?;
             sqlx::query("UPDATE ducklake_snapshot SET schema_version = $1 WHERE snapshot_id = $2")
                 .bind(prev_max.max(1))
                 .bind(snapshot_id)
@@ -8695,15 +8654,7 @@ impl MetadataWriter for PostgresMetadataWriter {
             .fetch_one(&mut *tx)
             .await?
             .try_get(0)?;
-            let prev_max: i64 = sqlx::query(
-                "SELECT COALESCE(MAX(s.schema_version), 0) FROM ducklake_snapshot s
-                 JOIN ducklake_catalog_snapshot_map m ON m.snapshot_id = s.snapshot_id
-                 WHERE m.catalog_id = $1",
-            )
-            .bind(self.catalog_id)
-            .fetch_one(&mut *tx)
-            .await?
-            .try_get(0)?;
+            let prev_max: i64 = previous_schema_version(self.catalog_id, snapshot_id, &mut tx).await?;
             sqlx::query("UPDATE ducklake_snapshot SET schema_version = $1 WHERE snapshot_id = $2")
                 .bind(prev_max.max(1))
                 .bind(snapshot_id)
@@ -8838,14 +8789,8 @@ impl MetadataWriter for PostgresMetadataWriter {
             .fetch_one(&mut *tx)
             .await?
             .try_get(0)?;
-            let schema_version: i64 = sqlx::query_scalar(
-                "SELECT COALESCE(MAX(s.schema_version), 0) FROM ducklake_snapshot s
-                 JOIN ducklake_catalog_snapshot_map m ON m.snapshot_id = s.snapshot_id
-                 WHERE m.catalog_id = $1",
-            )
-            .bind(self.catalog_id)
-            .fetch_one(&mut *tx)
-            .await?;
+            let schema_version: i64 =
+                previous_schema_version(self.catalog_id, snapshot_id, &mut tx).await?;
             sqlx::query("UPDATE ducklake_snapshot SET schema_version = $1 WHERE snapshot_id = $2")
                 .bind(schema_version.max(1))
                 .bind(snapshot_id)
@@ -8923,14 +8868,8 @@ impl MetadataWriter for PostgresMetadataWriter {
             .fetch_one(&mut *tx)
             .await?
             .try_get(0)?;
-            let schema_version: i64 = sqlx::query_scalar(
-                "SELECT COALESCE(MAX(s.schema_version), 0) FROM ducklake_snapshot s
-                 JOIN ducklake_catalog_snapshot_map m ON m.snapshot_id = s.snapshot_id
-                 WHERE m.catalog_id = $1",
-            )
-            .bind(self.catalog_id)
-            .fetch_one(&mut *tx)
-            .await?;
+            let schema_version: i64 =
+                previous_schema_version(self.catalog_id, snapshot_id, &mut tx).await?;
             sqlx::query("UPDATE ducklake_snapshot SET schema_version = $1 WHERE snapshot_id = $2")
                 .bind(schema_version.max(1))
                 .bind(snapshot_id)
@@ -9051,15 +8990,8 @@ impl MetadataWriter for PostgresMetadataWriter {
             .await?
             .try_get(0)?;
             // A flush is not DDL: carry this catalog's schema_version forward.
-            let prev_max: i64 = sqlx::query(
-                "SELECT COALESCE(MAX(s.schema_version), 0) FROM ducklake_snapshot s
-                 JOIN ducklake_catalog_snapshot_map m ON m.snapshot_id = s.snapshot_id
-                 WHERE m.catalog_id = $1",
-            )
-            .bind(self.catalog_id)
-            .fetch_one(&mut *tx)
-            .await?
-            .try_get(0)?;
+            let prev_max: i64 =
+                previous_schema_version(self.catalog_id, snapshot_id, &mut tx).await?;
             sqlx::query("UPDATE ducklake_snapshot SET schema_version = $1 WHERE snapshot_id = $2")
                 .bind(prev_max.max(1))
                 .bind(snapshot_id)
@@ -9134,15 +9066,7 @@ impl MetadataWriter for PostgresMetadataWriter {
             .fetch_one(&mut *tx)
             .await?
             .try_get(0)?;
-            let prev_max: i64 = sqlx::query(
-                "SELECT COALESCE(MAX(s.schema_version), 0) FROM ducklake_snapshot s
-                 JOIN ducklake_catalog_snapshot_map m ON m.snapshot_id = s.snapshot_id
-                 WHERE m.catalog_id = $1",
-            )
-            .bind(self.catalog_id)
-            .fetch_one(&mut *tx)
-            .await?
-            .try_get(0)?;
+            let prev_max: i64 = previous_schema_version(self.catalog_id, snapshot_id, &mut tx).await?;
             sqlx::query("UPDATE ducklake_snapshot SET schema_version = $1 WHERE snapshot_id = $2")
                 .bind(prev_max.max(1))
                 .bind(snapshot_id)
@@ -9423,15 +9347,7 @@ impl MetadataWriter for PostgresMetadataWriter {
             .fetch_one(&mut *tx)
             .await?
             .try_get(0)?;
-            let prev_max: i64 = sqlx::query(
-                "SELECT COALESCE(MAX(s.schema_version), 0) FROM ducklake_snapshot s
-                 JOIN ducklake_catalog_snapshot_map m ON m.snapshot_id = s.snapshot_id
-                 WHERE m.catalog_id = $1",
-            )
-            .bind(self.catalog_id)
-            .fetch_one(&mut *tx)
-            .await?
-            .try_get(0)?;
+            let prev_max: i64 = previous_schema_version(self.catalog_id, snapshot_id, &mut tx).await?;
             sqlx::query("UPDATE ducklake_snapshot SET schema_version = $1 WHERE snapshot_id = $2")
                 .bind(prev_max.max(1))
                 .bind(snapshot_id)
@@ -9670,15 +9586,8 @@ impl MetadataWriter for PostgresMetadataWriter {
             .fetch_one(&mut *tx)
             .await?
             .try_get(0)?;
-            let prev_max: i64 = sqlx::query(
-                "SELECT COALESCE(MAX(s.schema_version), 0) FROM ducklake_snapshot s
-                 JOIN ducklake_catalog_snapshot_map m ON m.snapshot_id = s.snapshot_id
-                 WHERE m.catalog_id = $1",
-            )
-            .bind(self.catalog_id)
-            .fetch_one(&mut *tx)
-            .await?
-            .try_get(0)?;
+            let prev_max: i64 =
+                previous_schema_version(self.catalog_id, snapshot_id, &mut tx).await?;
             sqlx::query("UPDATE ducklake_snapshot SET schema_version = $1 WHERE snapshot_id = $2")
                 .bind(prev_max.max(1))
                 .bind(snapshot_id)

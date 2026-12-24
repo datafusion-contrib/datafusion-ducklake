@@ -2265,6 +2265,77 @@ async fn schema_version_is_per_catalog_dense_under_interleaving() {
     assert_eq!(get_v(b2_snap).await, 1, "cat_b DML carries v1");
 }
 
+/// A commit reads the version it carries forward from the snapshot before it, so
+/// the snapshots a bare `create_snapshot` leaves at version 0 must not reset it,
+/// and another catalog's higher version must not leak into it.
+#[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(all(feature = "skip-tests-with-docker", target_os = "macos"), ignore)]
+async fn schema_version_passes_over_bare_snapshots() {
+    let (pool, _c) = spin_up_postgres().await.unwrap();
+    let mgr = MulticatalogManager::new(pool.clone());
+    let cat = mgr.create_catalog("bare").await.unwrap();
+    let other = mgr.create_catalog("other").await.unwrap();
+    let writer = PostgresMetadataWriter::with_pool(pool.clone(), cat)
+        .await
+        .unwrap();
+    let other_writer = PostgresMetadataWriter::with_pool(pool.clone(), other)
+        .await
+        .unwrap();
+    writer.set_data_path("/data").unwrap();
+    let publish = |writer: &PostgresMetadataWriter, table: &str, columns: &[ColumnDef]| {
+        let setup = writer
+            .begin_write_transaction("public", table, columns, WriteMode::Replace)
+            .unwrap();
+        writer
+            .publish_snapshot(
+                setup.table_id,
+                "public",
+                table,
+                setup.snapshot_id,
+                WriteMode::Replace,
+                setup.base_snapshot_id,
+                columns,
+                &setup.column_ids,
+            )
+            .unwrap();
+        setup.table_id
+    };
+
+    let table_id = publish(&writer, "a", &cols()); // version 1
+    publish(&writer, "b", &cols()); // version 2
+    for table in ["o1", "o2", "o3", "o4"] {
+        publish(&other_writer, table, &cols()); // the other catalog reaches 4
+    }
+    writer.create_snapshot().unwrap();
+    writer.create_snapshot().unwrap();
+    publish(&writer, "a", &cols()); // carried: 2
+    writer.create_snapshot().unwrap();
+    writer
+        .set_tag(
+            TagTarget::Object {
+                object_type: TagObjectType::Table,
+                object_id: table_id,
+            },
+            "comment",
+            Some("bumps"),
+        )
+        .unwrap(); // version 3
+    mgr.drop_table_in_catalog("bare", "public", "b")
+        .await
+        .unwrap(); // version 4
+
+    let versions: Vec<i64> = sqlx::query_scalar(
+        "SELECT s.schema_version FROM ducklake_snapshot s
+         JOIN ducklake_catalog_snapshot_map m ON m.snapshot_id = s.snapshot_id
+         WHERE m.catalog_id = $1 ORDER BY s.snapshot_id",
+    )
+    .bind(cat)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(versions, [1, 2, 0, 0, 2, 0, 3, 4]);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[cfg_attr(all(feature = "skip-tests-with-docker", target_os = "macos"), ignore)]
 async fn no_orphan_mapping_rows() {
