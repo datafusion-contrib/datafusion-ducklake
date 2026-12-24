@@ -1032,3 +1032,161 @@ async fn adjacent_merge_keeps_row_id_start_postgres() {
         vec![(1, 0), (2, 1), (3, 2), (5, 4), (6, 5)]
     );
 }
+
+/// A compaction commit runs as many statements for thirty source files as for
+/// three, whether it retires them (a rewrite) or removes and schedules them (a
+/// merge): it holds the catalog's lock while it runs them.
+#[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(all(feature = "skip-tests-with-docker", target_os = "macos"), ignore)]
+async fn a_compaction_commits_statements_do_not_grow_with_its_sources() {
+    use datafusion_ducklake::{CompactionSourceFile, DuckLakeError, SourceRetirement};
+    use testcontainers::ImageExt;
+
+    let container = Postgres::default()
+        .with_cmd(["-c", "fsync=off", "-c", "shared_preload_libraries=pg_stat_statements"])
+        .start()
+        .await
+        .unwrap();
+    let port = container.get_host_port_ipv4(5432).await.unwrap();
+    let pool = PgPool::connect(&format!(
+        "postgresql://postgres:postgres@127.0.0.1:{port}/postgres"
+    ))
+    .await
+    .unwrap();
+    datafusion_ducklake::initialize_multicatalog_schema(&pool)
+        .await
+        .unwrap();
+    sqlx::query("CREATE EXTENSION pg_stat_statements")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let tmp = TempDir::new().unwrap();
+    let cat = MulticatalogManager::new(pool.clone())
+        .create_catalog("cat")
+        .await
+        .unwrap();
+    let writer = writer_for(&pool, cat, tmp.path()).await;
+    let os: ObjStore = Arc::new(LocalFileSystem::new());
+    let table_id = DuckLakeTableWriter::new(writer.clone(), os)
+        .unwrap()
+        .write_table("public", "t", &[batch(vec![1], vec![10])])
+        .await
+        .unwrap()
+        .table_id;
+    let head = async || {
+        MulticatalogProvider::with_pool(pool.clone(), "cat")
+            .await
+            .unwrap()
+            .get_current_snapshot()
+            .unwrap()
+    };
+    // Catalog rows of live files, each with a live delete file: the commit
+    // reads the catalog alone.
+    let add_files = async |count: i64| -> Vec<CompactionSourceFile> {
+        let rows: Vec<(i64, i64)> = sqlx::query_as(
+            "WITH data AS (
+                 INSERT INTO ducklake_data_file
+                     (table_id, path, path_is_relative, file_size_bytes, record_count,
+                      begin_snapshot)
+                 SELECT $1, 'f' || n, TRUE, 100, 10, $2 FROM generate_series(1, $3) AS n
+                 RETURNING data_file_id)
+             INSERT INTO ducklake_delete_file
+                 (data_file_id, table_id, path, path_is_relative, file_size_bytes, delete_count,
+                  begin_snapshot)
+             SELECT data_file_id, $1, 'd' || data_file_id, TRUE, 10, 1, $2 FROM data
+             RETURNING data_file_id, delete_file_id",
+        )
+        .bind(table_id)
+        .bind(head().await)
+        .bind(count)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        rows.into_iter()
+            .map(|(data_file_id, delete_file_id)| CompactionSourceFile {
+                data_file_id,
+                delete_file_id: Some(delete_file_id),
+            })
+            .collect()
+    };
+
+    for retirement in [SourceRetirement::Retire, SourceRetirement::Remove] {
+        let mut statements = Vec::new();
+        for count in [3, 30] {
+            let sources = add_files(count).await;
+            let base = head().await;
+
+            // One stale source among the good ones refuses the whole commit.
+            for stale in [
+                CompactionSourceFile {
+                    delete_file_id: None,
+                    ..sources[1]
+                },
+                CompactionSourceFile {
+                    data_file_id: i64::from(i32::MAX),
+                    ..sources[1]
+                },
+            ] {
+                let mut refused = sources.clone();
+                refused[1] = stale;
+                let error = writer
+                    .commit_compaction(table_id, base, &refused, &[], retirement)
+                    .unwrap_err();
+                assert!(matches!(error, DuckLakeError::Conflict(_)), "{error:?}");
+            }
+            assert_eq!(head().await, base, "a refused commit changes nothing");
+
+            sqlx::query("SELECT pg_stat_statements_reset()")
+                .execute(&pool)
+                .await
+                .unwrap();
+            writer
+                .commit_compaction(table_id, base, &sources, &[], retirement)
+                .unwrap();
+            let sent: i64 = sqlx::query_scalar(
+                "SELECT SUM(calls)::BIGINT FROM pg_stat_statements
+                 WHERE query NOT LIKE '%pg_stat_statements%'",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            statements.push(sent);
+
+            let ids: Vec<i64> = sources.iter().map(|source| source.data_file_id).collect();
+            let live: i64 = sqlx::query_scalar(
+                "SELECT (SELECT COUNT(*) FROM ducklake_data_file
+                         WHERE data_file_id = ANY($1) AND end_snapshot IS NULL)
+                      + (SELECT COUNT(*) FROM ducklake_delete_file
+                         WHERE data_file_id = ANY($1) AND end_snapshot IS NULL)",
+            )
+            .bind(&ids)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(live, 0);
+        }
+        assert_eq!(statements[0], statements[1], "{retirement:?}");
+    }
+
+    // The merges scheduled each data and delete file once, under its own path.
+    let scheduled: Vec<(String, bool)> = sqlx::query_as(
+        "SELECT path, path_is_relative FROM ducklake_files_scheduled_for_deletion
+         WHERE catalog_id = $1 AND scheduled_by_owner ORDER BY path",
+    )
+    .bind(cat)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(scheduled.len(), 66);
+    assert!(scheduled.iter().all(|(_, relative)| *relative));
+    for (kind, files) in [("/f", 33), ("/d", 33)] {
+        assert_eq!(
+            scheduled
+                .iter()
+                .filter(|(path, _)| path.contains(kind))
+                .count(),
+            files,
+            "{scheduled:?}"
+        );
+    }
+}

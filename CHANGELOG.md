@@ -53,6 +53,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- A compaction commit checks all its source files in two queries, not two per file, and on the
+  PostgreSQL multicatalog layout schedules the files a merge removes in one insert. It holds the
+  catalog's lock while it does both.
+- `ducklake_delete_file` is indexed by `data_file_id` (`idx_ducklake_delete_file_data_file`), except on
+  DuckDB. Layout version 4 (minimum still 3): run `migrate` on every backend. On PostgreSQL it
+  blocks writes to that table while it indexes; create the index first with
+  `CREATE INDEX CONCURRENTLY` to avoid that.
 - **BREAKING** (API): `MergeOptions` and `RewriteOptions` have a new public field, `sort`. A struct
   literal that names every field needs `sort: None` or `..Default::default()`.
 - **BREAKING** (behaviour): a merge or delete rewrite of a sorted table writes its rows unsorted only

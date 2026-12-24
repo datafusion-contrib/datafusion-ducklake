@@ -2155,3 +2155,48 @@ async fn mysql_inline_commit_reads_after_snapshot_lock(#[case] concurrent: &str)
         );
     }
 }
+
+/// The index on `ducklake_delete_file (data_file_id)` is on a new catalog, and
+/// `migrate` adds it to a layout version 3 one.
+#[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(all(feature = "skip-tests-with-docker", target_os = "macos"), ignore)]
+async fn mysql_migrate_adds_the_delete_file_index() {
+    let (container, writer, pool) = start_writer().await;
+    drop(writer);
+    let port = container.get_host_port_ipv4(3306).await.unwrap();
+    let url = format!("mysql://root@127.0.0.1:{port}/test");
+    let indexed = async || -> i64 {
+        sqlx::query_scalar(
+            "SELECT COUNT(*) FROM information_schema.statistics
+             WHERE table_schema = DATABASE() AND table_name = 'ducklake_delete_file'
+               AND index_name = 'idx_ducklake_delete_file_data_file'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+    };
+    let created = indexed().await;
+    sqlx::query("DROP INDEX idx_ducklake_delete_file_data_file ON ducklake_delete_file")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE ducklake_metadata SET `value` = '3' WHERE `key` = 'datafusion_ducklake_version'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let opened = MySqlMetadataWriter::new(&url).await;
+    MySqlMetadataWriter::migrate(&url).await.unwrap();
+
+    assert!(
+        matches!(
+            opened,
+            Err(datafusion_ducklake::DuckLakeError::MigrationRequired(_))
+        ),
+        "the catalog needs migrating"
+    );
+    assert_eq!((created, indexed().await), (1, 1));
+    MySqlMetadataWriter::new(&url).await.unwrap();
+}

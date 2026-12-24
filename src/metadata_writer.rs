@@ -1251,6 +1251,45 @@ pub(crate) fn log_migration_finished(
     );
 }
 
+/// Refuse a compaction of `table_id` unless every source is still a live data
+/// file and its live delete file is still the one the caller read its rows
+/// against, so a retired or deleted row can never be resurrected into an
+/// output. `live` holds the sources that are live data files of the table, and
+/// `live_deletes` the `(data_file_id, delete_file_id)` of their live delete
+/// files: each read in one query for all sources, so that the statements a
+/// commit runs do not grow with the files it compacts.
+pub(crate) fn check_compaction_sources(
+    table_id: i64,
+    base_snapshot: i64,
+    sources: &[CompactionSourceFile],
+    live: &[i64],
+    live_deletes: &[(i64, i64)],
+) -> Result<()> {
+    let live: std::collections::HashSet<i64> = live.iter().copied().collect();
+    let live_deletes: std::collections::HashMap<i64, i64> = live_deletes.iter().copied().collect();
+    for source in sources {
+        if !live.contains(&source.data_file_id) {
+            return Err(crate::DuckLakeError::Conflict(format!(
+                "compaction of table {table_id} could not commit: source data file {} is no \
+                 longer live (retired by a concurrent Replace/compaction since snapshot \
+                 {base_snapshot}). Re-open the catalog at the latest snapshot and re-plan.",
+                source.data_file_id
+            )));
+        }
+        let current = live_deletes.get(&source.data_file_id).copied();
+        if current != source.delete_file_id {
+            return Err(crate::DuckLakeError::Conflict(format!(
+                "compaction of table {table_id} could not commit: the live delete file of source \
+                 data file {} changed from {:?} to {current:?} since snapshot {base_snapshot} (a \
+                 concurrent DELETE/UPDATE). Re-open the catalog at the latest snapshot and \
+                 re-plan.",
+                source.data_file_id, source.delete_file_id
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// The `changes_made` token official records for a compaction of `table_id`:
 /// `merge_adjacent` for `merge_adjacent_files`, whose sources are removed,
 /// `rewrite_delete` for `rewrite_data_files`, whose sources are retired.

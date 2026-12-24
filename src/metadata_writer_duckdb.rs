@@ -5760,45 +5760,33 @@ impl MetadataWriter for DuckdbMetadataWriter {
             TableChanges::compaction(),
             &FileChanges::of_compaction(sources),
         )?;
-        for source in sources {
-            let live: Option<i64> = tx
-                .query_row(
-                    "SELECT 1 FROM ducklake_data_file
-                     WHERE data_file_id = ? AND table_id = ? AND end_snapshot IS NULL",
-                    params![source.data_file_id, table_id],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            if live.is_none() {
-                return Err(crate::DuckLakeError::Conflict(format!(
-                    "compaction of table {table_id} could not commit: source data file {} is no \
-                     longer live since snapshot {base_snapshot}; re-open the catalog and re-plan",
-                    source.data_file_id
-                )));
-            }
-            let current_delete: Option<i64> = tx
-                .query_row(
-                    "SELECT delete_file_id FROM ducklake_delete_file
-                     WHERE data_file_id = ? AND end_snapshot IS NULL",
-                    params![source.data_file_id],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            if current_delete != source.delete_file_id {
-                return Err(crate::DuckLakeError::Conflict(format!(
-                    "compaction of table {table_id} could not commit: the live delete file of \
-                     source data file {} changed from {:?} to {current_delete:?} since snapshot \
-                     {base_snapshot}; re-open the catalog and re-plan",
-                    source.data_file_id, source.delete_file_id
-                )));
-            }
-        }
-
         let source_ids = sources
             .iter()
             .map(|source| source.data_file_id)
             .collect::<Vec<_>>();
         let source_ids = id_list(&source_ids);
+        let live = tx
+            .prepare(&format!(
+                "SELECT data_file_id FROM ducklake_data_file
+                 WHERE table_id = ? AND end_snapshot IS NULL AND data_file_id IN ({source_ids})"
+            ))?
+            .query_map(params![table_id], |row| row.get(0))?
+            .collect::<std::result::Result<Vec<i64>, _>>()?;
+        let live_deletes = tx
+            .prepare(&format!(
+                "SELECT data_file_id, delete_file_id FROM ducklake_delete_file
+                 WHERE end_snapshot IS NULL AND data_file_id IN ({source_ids})"
+            ))?
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<std::result::Result<Vec<(i64, i64)>, _>>()?;
+        crate::metadata_writer::check_compaction_sources(
+            table_id,
+            base_snapshot,
+            sources,
+            &live,
+            &live_deletes,
+        )?;
+
         match retirement {
             SourceRetirement::Remove => {
                 tx.execute_batch(&format!(

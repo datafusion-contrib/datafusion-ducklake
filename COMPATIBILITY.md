@@ -1351,6 +1351,17 @@ catalog or stored in Parquet; each handles both as official DuckLake's SQL does.
   unbounded text, and indexing it would put a value's length between a
   partitioned `INSERT` and success.
 
+- **`ducklake_delete_file` carries an index this crate creates, except on DuckDB.**
+  `idx_ducklake_delete_file_data_file (data_file_id)` finds a data file's delete files, which
+  every delete, compaction and flush of inlined deletions does before it commits. Schema bootstrap
+  adds it, and `migrate` adds it to an existing catalog (layout version 4, minimum still 3, so an
+  older release at version 3 keeps reading and writing the catalog). On PostgreSQL `migrate`
+  builds it inside its transaction and so blocks writes to the table until it commits; to avoid
+  that on a large catalog, create it first under the same name with `CREATE INDEX CONCURRENTLY`.
+  A DuckDB-file catalog has none: DuckDB refuses to rename a table with an index, or to drop or
+  retype its columns. Official creates none and reads a catalog with it as it is. With 500,000
+  delete files, PostgreSQL 16 took 15 ms to find one file's without the index and 0.06 ms with it.
+
 - **`ducklake_file_column_stats` carries indexes this crate creates on PostgreSQL.**
   `idx_file_column_stats_table_file_column (table_id, data_file_id, column_id)`
   serves the paged statistics reads, and

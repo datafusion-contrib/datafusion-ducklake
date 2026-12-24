@@ -750,6 +750,13 @@ CREATE TABLE IF NOT EXISTS ducklake_macro_parameters (
 );
 "#;
 
+/// Every commit that deletes from or compacts a data file, and every flush of
+/// inlined deletions, finds the file's delete files by `data_file_id`;
+/// unindexed, each reads the delete files of every table in the catalog.
+const SQL_CREATE_DELETE_FILE_INDEX: &str =
+    "CREATE INDEX IF NOT EXISTS idx_ducklake_delete_file_data_file
+    ON ducklake_delete_file (data_file_id)";
+
 /// The catalog tables official DuckDB inserts into by position, with their
 /// columns, keys and order as official has them. `ducklake_table` has no key:
 /// official keeps one row per version of a table, a rename's included. A
@@ -1376,6 +1383,9 @@ async fn upgrade_and_stamp(pool: &SqlitePool, create: Option<DuckLakeFormat>) ->
             .execute(pool)
             .await?;
     }
+    sqlx::query(SQL_CREATE_DELETE_FILE_INDEX)
+        .execute(pool)
+        .await?;
     sqlx::query(SQL_CREATE_INLINED_DATA_TABLES)
         .execute(pool)
         .await?;
@@ -2363,6 +2373,16 @@ async fn order_positional_tables(pool: &SqlitePool) -> Result<()> {
         sqlx::query(AssertSqlSafe(positional_table_ddl(&ordered, columns)))
             .execute(&mut *tx)
             .await?;
+        // Dropping the table drops its indexes; the rebuilt one gets them back.
+        // Read after the transaction's first write: one that reads first cannot
+        // take the write lock once another writer has committed.
+        let indexes: Vec<String> = sqlx::query_scalar(
+            "SELECT sql FROM sqlite_master
+             WHERE type = 'index' AND tbl_name = ? AND sql IS NOT NULL",
+        )
+        .bind(table)
+        .fetch_all(&mut *tx)
+        .await?;
         sqlx::query(AssertSqlSafe(format!(
             "INSERT INTO {ordered} ({names}) SELECT {names} FROM {table}"
         )))
@@ -2376,6 +2396,9 @@ async fn order_positional_tables(pool: &SqlitePool) -> Result<()> {
         )))
         .execute(&mut *tx)
         .await?;
+        for index in indexes {
+            sqlx::query(AssertSqlSafe(index)).execute(&mut *tx).await?;
+        }
         if let Some((uuid, _)) = expected
             .iter()
             .find(|(column, _)| column.ends_with("_uuid"))
@@ -8051,46 +8074,31 @@ impl MetadataWriter for SqliteMetadataWriter {
             )
             .await?;
 
-            // Guard per source behind that check: the data file must still be
+            // Guard the sources behind that check: each data file must still be
             // live, and its live delete file must still match what the caller
             // read the source's rows against, so a retired or deleted row can
             // never be resurrected into an output.
-            for src in sources {
-                let target_live: Option<i64> = sqlx::query_scalar(
-                    "SELECT 1 FROM ducklake_data_file
-                     WHERE data_file_id = ? AND table_id = ? AND end_snapshot IS NULL",
-                )
-                .bind(src.data_file_id)
-                .bind(table_id)
-                .fetch_optional(&mut *tx)
-                .await?;
-                if target_live.is_none() {
-                    return Err(crate::DuckLakeError::Conflict(format!(
-                        "compaction of table {table_id} could not commit: source data file {} is \
-                         no longer live (retired by a concurrent Replace/compaction since \
-                         snapshot {base_snapshot}). Re-open the catalog at the latest snapshot \
-                         and re-plan.",
-                        src.data_file_id
-                    )));
-                }
-
-                let current_delete: Option<i64> = sqlx::query_scalar(
-                    "SELECT delete_file_id FROM ducklake_delete_file
-                     WHERE data_file_id = ? AND end_snapshot IS NULL",
-                )
-                .bind(src.data_file_id)
-                .fetch_optional(&mut *tx)
-                .await?;
-                if current_delete != src.delete_file_id {
-                    return Err(crate::DuckLakeError::Conflict(format!(
-                        "compaction of table {table_id} could not commit: the live delete file of \
-                         source data file {} changed from {:?} to {current_delete:?} since \
-                         snapshot {base_snapshot} (a concurrent DELETE/UPDATE). Re-open the \
-                         catalog at the latest snapshot and re-plan.",
-                        src.data_file_id, src.delete_file_id
-                    )));
-                }
-            }
+            let source_ids = id_list(&source_data_ids);
+            let live: Vec<i64> = sqlx::query_scalar(AssertSqlSafe(format!(
+                "SELECT data_file_id FROM ducklake_data_file
+                 WHERE table_id = ? AND end_snapshot IS NULL AND data_file_id IN ({source_ids})"
+            )))
+            .bind(table_id)
+            .fetch_all(&mut *tx)
+            .await?;
+            let live_deletes: Vec<(i64, i64)> = sqlx::query_as(AssertSqlSafe(format!(
+                "SELECT data_file_id, delete_file_id FROM ducklake_delete_file
+                 WHERE end_snapshot IS NULL AND data_file_id IN ({source_ids})"
+            )))
+            .fetch_all(&mut *tx)
+            .await?;
+            crate::metadata_writer::check_compaction_sources(
+                table_id,
+                base_snapshot,
+                sources,
+                &live,
+                &live_deletes,
+            )?;
 
             match retirement {
                 SourceRetirement::Remove => {
@@ -8106,7 +8114,7 @@ impl MetadataWriter for SqliteMetadataWriter {
                          JOIN ducklake_table t ON t.table_id = df.table_id
                          JOIN ducklake_schema s ON s.schema_id = t.schema_id
                          WHERE df.data_file_id IN ({})",
-                        id_list(&source_data_ids)
+                        source_ids
                     )))
                     .fetch_all(&mut *tx)
                     .await?;
@@ -8118,7 +8126,7 @@ impl MetadataWriter for SqliteMetadataWriter {
                          JOIN ducklake_table t ON t.table_id = df.table_id
                          JOIN ducklake_schema s ON s.schema_id = t.schema_id
                          WHERE df.data_file_id IN ({})",
-                        id_list(&source_data_ids)
+                        source_ids
                     )))
                     .fetch_all(&mut *tx)
                     .await?;
@@ -8126,13 +8134,13 @@ impl MetadataWriter for SqliteMetadataWriter {
 
                     sqlx::query(AssertSqlSafe(format!(
                         "DELETE FROM ducklake_delete_file WHERE data_file_id IN ({})",
-                        id_list(&source_data_ids)
+                        source_ids
                     )))
                     .execute(&mut *tx)
                     .await?;
                     sqlx::query(AssertSqlSafe(format!(
                         "DELETE FROM ducklake_data_file WHERE data_file_id IN ({})",
-                        id_list(&source_data_ids)
+                        source_ids
                     )))
                     .execute(&mut *tx)
                     .await?;
@@ -8140,14 +8148,14 @@ impl MetadataWriter for SqliteMetadataWriter {
                     // official DuckLake does on merge (otherwise they orphan).
                     sqlx::query(AssertSqlSafe(format!(
                         "DELETE FROM ducklake_file_column_stats WHERE data_file_id IN ({})",
-                        id_list(&source_data_ids)
+                        source_ids
                     )))
                     .execute(&mut *tx)
                     .await?;
                     // Likewise the removed sources' per-file partition values.
                     sqlx::query(AssertSqlSafe(format!(
                         "DELETE FROM ducklake_file_partition_value WHERE data_file_id IN ({})",
-                        id_list(&source_data_ids)
+                        source_ids
                     )))
                     .execute(&mut *tx)
                     .await?;
@@ -8161,7 +8169,7 @@ impl MetadataWriter for SqliteMetadataWriter {
                     sqlx::query(AssertSqlSafe(format!(
                         "UPDATE ducklake_data_file SET end_snapshot = ?
                          WHERE data_file_id IN ({}) AND end_snapshot IS NULL",
-                        id_list(&source_data_ids)
+                        source_ids
                     )))
                     .bind(snapshot_id)
                     .execute(&mut *tx)
@@ -8169,7 +8177,7 @@ impl MetadataWriter for SqliteMetadataWriter {
                     sqlx::query(AssertSqlSafe(format!(
                         "UPDATE ducklake_delete_file SET end_snapshot = ?
                          WHERE data_file_id IN ({}) AND end_snapshot IS NULL",
-                        id_list(&source_data_ids)
+                        source_ids
                     )))
                     .bind(snapshot_id)
                     .execute(&mut *tx)
