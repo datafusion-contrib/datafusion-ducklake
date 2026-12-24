@@ -53,6 +53,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- The change and deletion feeds no longer open a delete file whose latest deletion (`partial_max`) is
+  before the window. They opened every delete file the table had recorded, so each read of a small
+  window took longer as the table's history grew. The rows returned are the same.
 - A compaction commit checks all its source files in two queries, not two per file, and on the
   PostgreSQL multicatalog layout schedules the files a merge removes in one insert. It holds the
   catalog's lock while it does both.

@@ -3051,7 +3051,19 @@ impl MetadataProvider for DuckdbMetadataProvider {
     ) -> crate::Result<Vec<DeleteFileChange>> {
         let conn = self.connection()?;
 
-        let mut stmt = conn.prepare(SQL_GET_DELETE_FILES_ADDED_BETWEEN_SNAPSHOTS)?;
+        // `partial_max` is the latest deletion a file records, so one before the
+        // window leaves nothing for the feed to open the file for.
+        let sql = if self.schema_capabilities(&conn)?.delete_file_partial_max {
+            SQL_GET_DELETE_FILES_ADDED_BETWEEN_SNAPSHOTS.replacen(
+                "df.begin_snapshot <= p.finish_snapshot",
+                "df.begin_snapshot <= p.finish_snapshot
+      AND (df.partial_max IS NULL OR df.partial_max >= p.start_snapshot)",
+                1,
+            )
+        } else {
+            SQL_GET_DELETE_FILES_ADDED_BETWEEN_SNAPSHOTS.to_string()
+        };
+        let mut stmt = conn.prepare(&sql)?;
 
         let files = stmt
             .query_map(params![table_id, start_snapshot, end_snapshot], |row| {
