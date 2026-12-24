@@ -12,11 +12,11 @@
 //!    `_ducklake_internal_snapshot_id` and records `partial_max`, so time
 //!    travel and change feeds still attribute each row to its origin. A partial
 //!    file can itself be merged again, keeping each row's origin.
-//! 2. [`DuckLakeTable::rewrite_data_files`] rewrites a data file whose deleted
-//!    fraction (inlined deletions included) reaches a threshold (DuckDB's
-//!    default is 0.95): it writes the file's live rows to a new file,
-//!    preserving rowids, and retires both the old data file and its delete
-//!    file.
+//! 2. [`DuckLakeTable::rewrite_data_files`] rewrites the data files whose
+//!    deleted fraction (inlined deletions included) reaches a threshold
+//!    (DuckDB's default is 0.95): it packs their live rows into new files of up
+//!    to a target size, preserving rowids, and retires both the old data files
+//!    and their delete files.
 //!
 //! Both commit in one snapshot via `MetadataWriter::commit_compaction`: outputs
 //! are registered, sources (and a rewrite's delete files) are retired and
@@ -66,8 +66,8 @@ use crate::partition::PartitionSpec;
 use crate::row_id::EMBEDDED_SNAPSHOT_ID_COLUMN_NAME;
 use crate::sort::SortSpec;
 use crate::table::{
-    DuckLakeTable, MergeSourceFacts, RewrittenBatch, UpdateSourceScan, rewrite_output_schema,
-    rewrite_scanned_batch,
+    DuckLakeTable, MergeSourceFacts, RewriteDeletes, RewrittenBatch, UpdateSourceScan,
+    rewrite_output_schema, rewrite_scanned_batch,
 };
 use crate::table_writer::DuckLakeTableWriter;
 use crate::{DuckLakeError, Result};
@@ -107,8 +107,7 @@ pub struct MergeOptions {
     /// grows with the window: merging files of 4 KiB rows in 16 MiB row
     /// groups held about 130 MiB at 2 and 245 MiB at 8.
     ///
-    /// A delete rewrite takes no options: it reads its file's ranges the same
-    /// way, always 2 ahead.
+    /// A delete rewrite reads its files the same way, always 2 ahead.
     pub read_ahead_partitions: usize,
     /// Where a merge of a sorted table sorts: `None` sorts in the session's
     /// pool, as any DataFusion sort does. See [`SortOptions`].
@@ -172,9 +171,15 @@ pub struct RewriteOptions {
     /// their delete fraction. This supports explicit physical maintenance such
     /// as re-applying a table sort order without changing logical rows.
     pub data_file_ids: Option<Vec<i64>>,
-    /// Where a rewrite of a sorted table's file sorts: `None` sorts in the
-    /// session's pool. See [`SortOptions`].
+    /// Where a rewrite of a sorted table sorts: `None` sorts in the session's
+    /// pool. See [`SortOptions`].
     pub sort: Option<SortOptions>,
+    /// Pack the live rows of the rewritten files into files of about this many
+    /// bytes, as official does; `None` is the table's `target_file_size`
+    /// option, or 512 MiB where it sets none. Only files of one schema version
+    /// and one partition are packed together, each counted at its size times
+    /// its live fraction. `Some(0)` writes one file per rewritten file.
+    pub target_file_size: Option<u64>,
 }
 
 impl Default for RewriteOptions {
@@ -183,6 +188,7 @@ impl Default for RewriteOptions {
             delete_threshold: 0.95,
             data_file_ids: None,
             sort: None,
+            target_file_size: None,
         }
     }
 }
@@ -336,10 +342,20 @@ struct CompactionSourceExec {
     /// `partial_max` — so rows would be served at snapshots before they
     /// existed, with the sources retired in the same commit.
     observed_max_origin: Arc<AtomicI64>,
+    /// The file's deletes, for a rewrite: read when a partition starts and
+    /// masked here, so a plan over many files holds only those of the files
+    /// being read. `None` when the file has none, as a merge source.
+    deletes: Option<Arc<RewriteDeletes>>,
     properties: Arc<PlanProperties>,
 }
 
 impl CompactionSourceExec {
+    /// Mask the source's rows with `deletes`.
+    fn with_deletes(mut self, deletes: Option<Arc<RewriteDeletes>>) -> Self {
+        self.deletes = deletes;
+        self
+    }
+
     fn new(
         scan: Arc<UpdateSourceScan>,
         physical_schema: SchemaRef,
@@ -368,6 +384,7 @@ impl CompactionSourceExec {
             schema,
             origin,
             observed_max_origin,
+            deletes: None,
             properties,
         }
     }
@@ -422,12 +439,15 @@ impl ExecutionPlan for CompactionSourceExec {
         })?;
         let mut scan = UpdateSourceScan::clone(&self.scan);
         scan.scan = child;
-        Ok(Arc::new(CompactionSourceExec::new(
-            Arc::new(scan),
-            Arc::clone(&self.physical_schema),
-            self.origin,
-            Arc::clone(&self.observed_max_origin),
-        )))
+        Ok(Arc::new(
+            CompactionSourceExec::new(
+                Arc::new(scan),
+                Arc::clone(&self.physical_schema),
+                self.origin,
+                Arc::clone(&self.observed_max_origin),
+            )
+            .with_deletes(self.deletes.clone()),
+        ))
     }
 
     fn execute(
@@ -435,7 +455,11 @@ impl ExecutionPlan for CompactionSourceExec {
         partition: usize,
         context: Arc<TaskContext>,
     ) -> DataFusionResult<SendableRecordBatchStream> {
-        let input = self.scan.scan.execute(partition, context)?;
+        let input = self.scan.scan.execute(partition, Arc::clone(&context))?;
+        let input = match &self.deletes {
+            None => input,
+            Some(deletes) => live_rows(input, Arc::clone(deletes), self.scan.pos_index, context),
+        };
         let scan = Arc::clone(&self.scan);
         let physical_schema = Arc::clone(&self.physical_schema);
         let rewrite_schema = Arc::clone(&self.rewrite_schema);
@@ -501,6 +525,23 @@ impl ExecutionPlan for CompactionSourceExec {
             stream,
         )))
     }
+}
+
+/// The rows of `input`, a scan of one data file, that `deletes` leaves live.
+/// The deletes are read at the first poll and held until the stream ends.
+fn live_rows(
+    input: SendableRecordBatchStream,
+    deletes: Arc<RewriteDeletes>,
+    pos_index: usize,
+    context: Arc<TaskContext>,
+) -> SendableRecordBatchStream {
+    let schema = input.schema();
+    let rows = futures::stream::once(async move {
+        let deleted = deletes.positions(&context).await?;
+        Ok::<_, DataFusionError>(input.map(move |batch| deleted.live_rows(batch?, pos_index)))
+    })
+    .try_flatten();
+    Box::pin(RecordBatchStreamAdapter::new(schema, rows))
 }
 
 /// Pull from `stream` until the first batch that carries rows, then hand back
@@ -573,6 +614,57 @@ fn partition_key(file: &DuckLakeTableFile) -> (Option<i64>, Vec<Option<String>>)
         file.partition_id,
         values.into_iter().map(|(_, value)| value).collect(),
     )
+}
+
+/// Group the files of a rewrite into the files it writes, as official does for
+/// one (`GenerateCompactions`, `ducklake_compaction_functions.cpp`): files of
+/// one schema version and one partition, in the order of `begin_snapshot`,
+/// `row_id_start` (`NULL` last) and `data_file_id`, each counted at its size
+/// times its live fraction. A group ends before the file that would leave it no
+/// closer to `target` than it is.
+///
+/// `live_fraction` is the share of a file's rows that are not deleted. A file
+/// of unknown schema version, and with a `target` of 0 every file, is a group
+/// of its own.
+fn rewrite_bins(
+    mut files: Vec<&DuckLakeTableFile>,
+    target: u64,
+    live_fraction: impl Fn(&DuckLakeTableFile) -> f64,
+) -> Vec<Vec<&DuckLakeTableFile>> {
+    files.sort_by_key(|f| {
+        (
+            f.schema_version,
+            partition_key(f),
+            f.begin_snapshot,
+            f.row_id_start.is_none(),
+            f.row_id_start,
+            f.data_file_id,
+        )
+    });
+    let mut bins: Vec<Vec<&DuckLakeTableFile>> = Vec::new();
+    let mut packed: u64 = 0;
+    for file in files {
+        let live = (file.file.file_size_bytes.max(0) as f64 * live_fraction(file)) as u64;
+        let joins = target > 0
+            && file.schema_version.is_some()
+            && bins.last().is_some_and(|bin| {
+                bin[0].schema_version == file.schema_version
+                    && partition_key(bin[0]) == partition_key(file)
+            })
+            && (packed == 0
+                || packed.saturating_add(live).abs_diff(target) < packed.abs_diff(target));
+        match bins.last_mut() {
+            Some(bin) if joins => {
+                bin.push(file);
+                packed = packed.saturating_add(live);
+            },
+            _ => {
+                bins.push(vec![file]);
+                packed = live;
+            },
+        }
+    }
+    bins
 }
 
 /// Re-key normalized partition values back to the `(partition_key_index, value)`
@@ -1792,11 +1884,12 @@ impl DuckLakeTable {
     /// Rewrite data files whose deleted fraction is at least
     /// `opts.delete_threshold`, dropping their deleted rows, in ONE snapshot.
     ///
-    /// For each live file with a delete file masking at least that fraction of
-    /// its rows, the file's LIVE rows are read (delete-aware) and written to a
-    /// new file that preserves each row's original rowid; the old data file AND
-    /// its delete file are retired and scheduled for deletion. A file whose rows
-    /// are entirely deleted is retired with no replacement.
+    /// The LIVE rows of the files with at least that fraction of their rows
+    /// deleted are read (delete-aware) and packed into new files of up to about
+    /// [`RewriteOptions::target_file_size`], files of one schema version and one
+    /// partition together, as official packs them. Each row keeps its original
+    /// rowid; the old data files AND their delete files are retired. Files whose
+    /// rows are all deleted are retired with no replacement.
     ///
     /// Returns no-op metrics (and commits no snapshot) when no file exceeds the
     /// threshold. Errors if the table is read-only or `delete_threshold` is
@@ -2019,20 +2112,23 @@ impl DuckLakeTable {
             .map(|ids| ids.into_iter().collect::<HashSet<_>>());
         // Read in one consistent read of the catalog, so that a flush of
         // inlined deletions meanwhile cannot show a file without its deletions.
-        let (table_files, inlined_deletes) = self.read_consistently(|table| {
+        let (table_files, mut inlined_deletes) = self.read_consistently(|table| {
             Ok::<_, DuckLakeError>((table.files()?, table.inlined_deletes_by_file()?))
         })?;
+        // A file's deleted rows, Parquet and inlined deletes both.
+        let delete_count = |tf: &DuckLakeTableFile| {
+            tf.delete_count.unwrap_or(0)
+                + inlined_deletes
+                    .get(&tf.data_file_id)
+                    .map_or(0, |positions| positions.len() as i64)
+        };
         let candidates: Vec<&DuckLakeTableFile> = table_files
             .iter()
             .filter(|tf| match &selected_ids {
                 Some(selected_ids) => selected_ids.contains(&tf.data_file_id),
-                // Automatic selection counts both Parquet and inlined deletes.
                 None => {
                     let record_count = tf.max_row_count.unwrap_or(0);
-                    let inlined_count = inlined_deletes
-                        .get(&tf.data_file_id)
-                        .map_or(0, |positions| positions.len() as i64);
-                    let delete_count = tf.delete_count.unwrap_or(0) + inlined_count;
+                    let delete_count = delete_count(tf);
                     delete_count > 0
                         && record_count > 0
                         && delete_count as f64 / record_count as f64 >= opts.delete_threshold
@@ -2042,15 +2138,27 @@ impl DuckLakeTable {
         if candidates.is_empty() {
             return Ok(CompactionResult::empty());
         }
+        let target_file_size = opts.target_file_size.unwrap_or_else(|| {
+            self.write_options()
+                .target_file_size
+                .unwrap_or(crate::table_writer::DEFAULT_TARGET_FILE_SIZE) as u64
+        });
+        let bins = rewrite_bins(candidates, target_file_size, |tf| {
+            let records = tf.max_row_count.unwrap_or(0);
+            if records <= 0 {
+                return 1.0;
+            }
+            (1.0 - delete_count(tf) as f64 / records as f64).clamp(0.0, 1.0)
+        });
 
-        // Re-apply the table's live sort order to each rewritten file so its rows
+        // Re-apply the table's live sort order to each file written so its rows
         // stay ordered (tight min/max) after the delete-driven rewrite.
         let sort_spec = self.live_sort_spec()?;
         // Tagged, as a merge's (`first_nonempty_sorted`).
         let ordering = compaction_ordering(physical_schema.as_ref(), sort_spec.as_ref())?
             .map(|ordering| crate::sort::tag_key_failures(&ordering));
         // Only for naming the output's Hive directory (see `partition_path_names`);
-        // a rewritten file inherits its partition identity from the file it replaces.
+        // a file written inherits its partition identity from the files it replaces.
         let live_partition_spec = self.live_partition_spec()?;
 
         let mut sources: Vec<CompactionSourceFile> = Vec::new();
@@ -2058,24 +2166,35 @@ impl DuckLakeTable {
         let mut files_processed = 0usize;
         let mut rows_written = 0i64;
 
-        for tf in candidates {
-            // A rewrite replaces ONE source file, so its scan is already the
-            // whole set; `build_update_scan` splits it across partitions itself,
-            // since this plan is executed directly and never reaches the
-            // optimizer's repartition rule. Rowid lineage rides out of the scan
-            // as a column, so the sort and the parquet write consume the plan
-            // directly instead of a fully collected `Vec<RecordBatch>`.
-            let scan = self
-                .build_update_scan(state, tf, inlined_deletes.get(&tf.data_file_id))
-                .await?;
-            let source: Arc<dyn ExecutionPlan> = Arc::new(CompactionSourceExec::new(
-                Arc::new(scan),
-                Arc::clone(&physical_schema),
-                // A delete-rewrite emits no origin column, so nothing raises
-                // this and nothing reads it.
-                None,
-                Arc::new(AtomicI64::new(i64::MIN)),
-            ));
+        for bin in bins {
+            // Every source of the bin is a leaf of one plan, as in a merge, so
+            // it is read a few files at a time however many it packs. The scan
+            // of a file splits it across partitions itself, since this plan is
+            // executed directly and never reaches the optimizer's repartition
+            // rule. Rowid lineage rides out of the scan as a column.
+            let mut leaves: Vec<Arc<dyn ExecutionPlan>> = Vec::with_capacity(bin.len());
+            for tf in &bin {
+                let (scan, deletes) = self
+                    .build_rewrite_scan(state, tf, inlined_deletes.remove(&tf.data_file_id))
+                    .await?;
+                leaves.push(Arc::new(
+                    CompactionSourceExec::new(
+                        Arc::new(scan),
+                        Arc::clone(&physical_schema),
+                        // A delete-rewrite emits no origin column, so nothing
+                        // raises this and nothing reads it.
+                        None,
+                        Arc::new(AtomicI64::new(i64::MIN)),
+                    )
+                    .with_deletes(deletes),
+                ));
+                sources.push(CompactionSourceFile {
+                    data_file_id: tf.data_file_id,
+                    delete_file_id: tf.delete_file_id,
+                });
+                files_processed += 1;
+            }
+            let source = UnionExec::try_new(leaves)?;
             // Fresh plan state, as for a merge: the sorted run drained the
             // scan's shared file queue.
             let unsorted = || {
@@ -2101,21 +2220,14 @@ impl DuckLakeTable {
                 },
             };
 
-            files_processed += 1;
-            sources.push(CompactionSourceFile {
-                data_file_id: tf.data_file_id,
-                delete_file_id: tf.delete_file_id,
-            });
-
-            // Every row deleted: the source is retired with no replacement.
+            // Every row deleted: the sources are retired with no replacement.
             let Some(sorted) = sorted else {
                 continue;
             };
 
-            // The rewrite drops deleted rows from ONE source file, so the output
-            // holds a subset of that file's rows and therefore its exact
-            // partition: inherit the identity and the Hive directory.
-            let (partition_id, partition_values) = partition_key(tf);
+            // Every source of a bin is of one partition, and the output holds a
+            // subset of their rows: inherit the identity and the Hive directory.
+            let (partition_id, partition_values) = partition_key(bin[0]);
             let subpath = partition_id
                 .filter(|_| self.write_options().hive_file_pattern.unwrap_or(true))
                 .map(|pid| {
@@ -2124,7 +2236,7 @@ impl DuckLakeTable {
                         pid,
                         &partition_values,
                         &top_level_column_ids,
-                        tf,
+                        bin[0],
                     )
                 });
             let file = table_writer
@@ -2334,8 +2446,7 @@ impl crate::DuckLakeCatalog {
                             .get_schema_by_name(&schema, provider.get_current_snapshot()?)?
                             .map(|meta| meta.schema_id),
                     )?,
-                    data_file_ids: None,
-                    sort: None,
+                    ..RewriteOptions::default()
                 };
                 let rewritten = handle.rewrite_data_files(state, options).await?;
                 if rewritten.did_work() {

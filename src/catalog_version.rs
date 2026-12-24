@@ -56,10 +56,14 @@ pub const MULTICATALOG_LAYOUT_VERSION_KEY: &str = "datafusion_ducklake_multicata
 ///   `ducklake_schema_versions`, which official's table does not have;
 /// - recomputes the table statistics of inlined rows.
 ///
+/// Version 4 adds the `ducklake_delete_file (data_file_id)` index, on every
+/// backend but DuckDB, whose `ALTER TABLE` refuses most changes to a table with
+/// an index. An older release can ignore it, so it leaves [`MIN_VERSION`].
+///
 /// A release at version 2 declares an inlined `timestamptz` column
 /// `TIMESTAMP`, and writes and compares the two time columns without an
 /// offset, so [`MIN_VERSION`] is 3.
-pub const LAYOUT_VERSION: u64 = 3;
+pub const LAYOUT_VERSION: u64 = 4;
 
 /// The multicatalog layout version this release writes. Version 2 adds the
 /// `(table_id, column_id)` file-statistics index (#403). Version 3 gives the
@@ -76,13 +80,16 @@ pub const LAYOUT_VERSION: u64 = 3;
 /// - `ducklake_snapshot.next_file_id`, each snapshot's data file id
 ///   watermark.
 ///
+/// Version 4 adds the `ducklake_delete_file (data_file_id)` index, which an
+/// older release can ignore.
+///
 /// A release at version 2 expires snapshots by comparing `snapshot_time` with
 /// a cutoff that has no offset, which PostgreSQL then reads in the session's
 /// time zone, and cannot list a `TIMESTAMPTZ` snapshot time, so
 /// [`MULTICATALOG_MIN_VERSION`] is 3. Release 0.9.0 and earlier check no
 /// version: they name the inlined system columns `row_id`, `begin_snapshot`
 /// and `end_snapshot`, and must be stopped before the store is migrated.
-pub const MULTICATALOG_LAYOUT_VERSION: u64 = 3;
+pub const MULTICATALOG_LAYOUT_VERSION: u64 = 4;
 
 /// The `ducklake_metadata` key under which official DuckDB records a
 /// catalog's DuckLake format. The format is not the layout version: a catalog

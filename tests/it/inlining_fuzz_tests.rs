@@ -1655,6 +1655,7 @@ impl Lake {
                             delete_threshold: 0.0,
                             data_file_ids: None,
                             sort: None,
+                            target_file_size: None,
                         },
                     )
                     .await
@@ -2392,22 +2393,6 @@ mod known {
         }
     }
 
-    /// datafusion-contrib/datafusion-ducklake#377 (a difference of this
-    /// crate, not an upstream bug): `rewrite_data_files` writes one file per
-    /// rewritten file where official packs the surviving rows into fewer
-    /// files. Whether a rewrite wrote the same rows here into more files than
-    /// official did, from each side's `(files, rows)` of
-    /// [`rewrite_outputs`]. From then on a later delete can be inlined
-    /// against one of this crate's small files where official records it in
-    /// a delete file that ends its larger file (or the reverse), so a side
-    /// can keep a live file with no live row the other has ended. Only the
-    /// layout of the files holding no live row may then differ
-    /// ([`live_layout`]); rows, row ids, feeds and statistics compare as
-    /// before.
-    pub(super) fn rewrite_grouping(official: (i64, i64), ours: (i64, i64)) -> bool {
-        official.0 >= 1 && ours.0 > official.0 && ours.1 == official.1
-    }
-
     /// The data files of table `t`, and their rows, that a rewrite
     /// (`rewrite_delete` in the snapshot's changes) committed in a snapshot
     /// after `from` up to `to`, in the metadata attached raw on `connection`.
@@ -2429,28 +2414,6 @@ mod known {
         )
         .unwrap();
         (rows.1[0][0].parse().unwrap(), rows.1[0][1].parse().unwrap())
-    }
-
-    /// [`super::Run::layout_rows`] of only the live data files that hold a
-    /// live row, as DuckDB reads the table `t` of the DuckLake catalog
-    /// attached as `lake` on `connection` (its `filename` names the file each
-    /// row came from; file names are unique UUIDs).
-    pub(super) fn live_layout(connection: &duckdb::Connection) -> Rows {
-        Official::rows(
-            connection,
-            "WITH live AS (SELECT DISTINCT regexp_extract(filename, '[^/]*$') AS name \
-                FROM lake.main.t) \
-             SELECT DISTINCT regexp_replace(f.path, '[^/]*$', '') AS dir, \
-                pv.partition_key_index, pv.partition_value \
-             FROM __ducklake_metadata_lake.ducklake_data_file f \
-             JOIN __ducklake_metadata_lake.ducklake_table t USING (table_id) \
-             LEFT JOIN __ducklake_metadata_lake.ducklake_file_partition_value pv \
-               USING (data_file_id) \
-             WHERE t.table_name = 't' AND t.end_snapshot IS NULL \
-               AND f.end_snapshot IS NULL AND f.path_is_relative \
-               AND regexp_extract(f.path, '[^/]*$') IN (SELECT name FROM live) \
-             ORDER BY ALL",
-        )
     }
 }
 
@@ -2522,10 +2485,6 @@ struct Run<'a> {
     /// Columns without bounds when an official rewrite committed: official
     /// sets none for them afterwards (see [`Run::note_rewrite_recompute`]).
     bounds_unset_for_good: std::collections::BTreeSet<String>,
-    /// The step of a rewrite that wrote the same rows into more files here
-    /// than official ([`known::rewrite_grouping`], #377): the layouts of the
-    /// files holding live rows still compare.
-    rewrite_grouped: Option<usize>,
     /// Each comparison this run made and each it skipped, as
     /// `comparison|ran` or `comparison|skipped: reason`, whether or not it is
     /// [`Self::record`]ed in [`coverage`].
@@ -2554,86 +2513,15 @@ impl Run<'_> {
     }
 
     /// Compare the Hive layouts of the live files of official's catalog and
-    /// of this crate's (its metadata `ours`, read raw for `ours_layout`).
-    /// After a rewrite official packed into fewer files
-    /// ([`known::rewrite_grouping`]), layouts that differ compare again over
-    /// only the files that hold a live row ([`known::live_layout`]).
-    fn compare_layout(
-        &self,
-        step: usize,
-        ours: &Metadata,
-        ours_layout: Rows,
-    ) -> Result<(), Mismatch> {
-        let official_layout = self.official_layout();
-        let full = compare("partition_layout", step, &official_layout, &ours_layout);
-        if full.is_err()
-            && let Some(rewrite) = self.rewrite_grouped
-        {
-            let official_live = Self::crate_spelling(known::live_layout(&self.official.connection));
-            if let Metadata::Mysql {
-                ..
-            } = ours
-            {
-                // DuckDB cannot attach this crate's MySQL catalogs, so which of
-                // its files hold live rows is unread: each directory where
-                // official holds a live row must still hold a live file here.
-                let (Ok((_, theirs)), Ok((_, all))) = (&official_live, &ours_layout) else {
-                    return full;
-                };
-                if let Some(missing) = theirs.iter().find(|row| !all.contains(row)) {
-                    return Err(Mismatch {
-                        kind: "partition_layout",
-                        step,
-                        detail: format!(
-                            "official holds live rows in {missing:?}, where this crate's MySQL \
-                             catalog has no live file (after the rewrite at step {rewrite}, #377)"
-                        ),
-                    });
-                }
-                self.skip(
-                    "partition_layout",
-                    "#377 rewrite grouping: MySQL, official's live directories compared",
-                );
-                return Ok(());
-            }
-            let reader = duckdb_session();
-            let load = match ours {
-                Metadata::Postgres(_) => "postgres",
-                _ => "sqlite",
-            };
-            crate::common::ensure_extension_installed(load);
-            reader
-                .execute_batch(&format!(
-                    "LOAD {load}; ATTACH '{}' AS lake (DATA_PATH '{}/', READ_ONLY{})",
-                    ours.ducklake_uri(),
-                    self.lake.data.display(),
-                    ours.ducklake_attach_options()
-                ))
-                .map_err(|e| Mismatch {
-                    kind: "duckdb_attach",
-                    step,
-                    detail: e.to_string(),
-                })?;
-            let ours_live = known::live_layout(&reader);
-            compare("partition_layout", step, &official_live, &ours_live).map_err(|m| {
-                Mismatch {
-                    detail: format!(
-                        "{}\n(live files only, after the rewrite at step {rewrite} that \
-                     wrote more files than official's, #377; all live files:\n{})",
-                        m.detail,
-                        full.as_ref().unwrap_err().detail
-                    ),
-                    ..m
-                }
-            })?;
-            self.skip(
-                "partition_layout",
-                "#377 rewrite grouping: files with live rows compared",
-            );
-            return Ok(());
-        }
+    /// of this crate's, read raw as `ours_layout`.
+    fn compare_layout(&self, step: usize, ours_layout: Rows) -> Result<(), Mismatch> {
         self.ran("partition_layout");
-        full
+        compare(
+            "partition_layout",
+            step,
+            &self.official_layout(),
+            &ours_layout,
+        )
     }
 
     /// The float columns at heads index `at` whose zeros compare without
@@ -3519,7 +3407,7 @@ impl Run<'_> {
                     self.skip("partition_layout", "MySQL fallback to Parquet");
                     return Ok(());
                 }
-                self.compare_layout(step, &remote, Self::layout_rows(&remote))?;
+                self.compare_layout(step, Self::layout_rows(&remote))?;
             }
             return Ok(());
         };
@@ -3721,7 +3609,7 @@ impl Run<'_> {
         // `[A-Za-z0-9-_.:]` as `_` where official percent-encodes it (see
         // COMPATIBILITY.md), so official's directories are compared in that
         // spelling.
-        self.compare_layout(step, &copy, Self::layout_rows(&copy))
+        self.compare_layout(step, Self::layout_rows(&copy))
     }
 
     /// Restore this crate's table to a random earlier step's snapshot, after
@@ -4112,9 +4000,9 @@ impl Run<'_> {
             .collect()
     }
 
-    /// Note a rewrite at `step` (or a checkpoint's) that wrote the same rows
-    /// into more files here than official ([`known::rewrite_grouping`]).
-    async fn note_rewrite_grouping(&mut self, step: usize) {
+    /// Compare the files, and their rows, that a rewrite at `step` (or a
+    /// checkpoint's) wrote: both pack the rewritten files' live rows alike.
+    async fn compare_rewrite_outputs(&self, step: usize) -> Result<(), Mismatch> {
         let outputs = |metadata: &Metadata, heads: &[i64]| {
             let connection = duckdb_session();
             metadata.attach_raw(&connection);
@@ -4128,13 +4016,22 @@ impl Run<'_> {
             Some(copy) => copy,
             None => match &self.lake.remote {
                 Some(remote) => remote.clone(),
-                None => return,
+                None => {
+                    self.skip("rewrite outputs", "the catalog is not readable raw");
+                    return Ok(());
+                },
             },
         };
         let ours = outputs(&ours, &self.heads.ours);
-        if known::rewrite_grouping(official, ours) {
-            self.rewrite_grouped = Some(step);
+        self.ran("rewrite outputs");
+        if official != ours {
+            return Err(Mismatch {
+                kind: "rewrite_outputs",
+                step,
+                detail: format!("(files, rows): official {official:?}, crate {ours:?}"),
+            });
         }
+        Ok(())
     }
 
     /// Official's [`Self::layout_rows`], its directories in this crate's
@@ -4372,7 +4269,6 @@ async fn run_history_tallied(
         stats_diverged: Default::default(),
         table_stats_diverged: None,
         bounds_unset_for_good: Default::default(),
-        rewrite_grouped: None,
         tally: Default::default(),
     };
     for step in 0..history.steps.len() {
@@ -4436,7 +4332,7 @@ async fn run_history_tallied(
         run.heads.official.push(run.official.head());
         run.heads.ours.push(run.lake.head().await);
         if rewrite && official_result.is_ok() && ours.is_ok() {
-            run.note_rewrite_grouping(step).await;
+            run.compare_rewrite_outputs(step).await?;
         }
         if matches!(history.steps[step], Step::Expire | Step::Checkpoint) {
             run.readable_from = step + 1;
@@ -5448,16 +5344,11 @@ async fn regression_rewrite_after_a_column_added_over_inlined_rows() {
     check(&history, Kind::Sqlite).await;
 }
 
-/// #377: this crate's rewrite writes a file per rewritten file where
-/// official packs the survivors into one (shrunk from SQLite soak seed
-/// 6100005). The `DELETE` of every row that follows ends each file on both
-/// sides, so the layouts compare in full, and so does every row-level
-/// comparison; nor does a rewrite of one file, which official also writes to
-/// one file, fire the model.
+/// A rewrite of two files packs their live rows into one, as official's does
+/// (#377, shrunk from SQLite soak seed 6100005), and a rewrite of one file
+/// writes one.
 #[tokio::test(flavor = "multi_thread")]
-async fn regression_rewrite_grouping_compares_live_files() {
-    const GROUPING: &str =
-        "partition_layout|skipped: #377 rewrite grouping: files with live rows compared";
+async fn regression_rewrite_packs_as_official() {
     let grouped = History {
         columns: vec![Col {
             name: "c0".into(),
@@ -5516,7 +5407,7 @@ async fn regression_rewrite_grouping_compares_live_files() {
             .await
             .unwrap_or_else(|m| panic!("{kind:?}: {} at step {}: {}", m.kind, m.step, m.detail));
         let count = |entry: &str| tally.iter().filter(|e| *e == entry).count();
-        assert_eq!(count(GROUPING), 0, "{kind:?}: {tally:#?}");
+        assert_eq!(count("rewrite outputs|ran"), 1, "{kind:?}: {tally:#?}");
         assert_eq!(
             count("partition_layout|ran"),
             grouped.steps.len(),
@@ -5539,19 +5430,10 @@ async fn regression_rewrite_grouping_compares_live_files() {
                 "{kind:?}: {tally:#?}"
             );
         }
-        let tally = run_history_tallied(&single, &backend, 0, true, false)
+        run_history_tallied(&single, &backend, 0, true, false)
             .await
             .unwrap_or_else(|m| panic!("{kind:?}: {} at step {}: {}", m.kind, m.step, m.detail));
-        assert!(
-            !tally.iter().any(|e| e.contains("#377")),
-            "{kind:?}: {tally:#?}"
-        );
     }
-    // The model's own shape: more files here than official's, the same rows.
-    assert!(known::rewrite_grouping((1, 11), (2, 11)));
-    assert!(!known::rewrite_grouping((2, 11), (2, 11)));
-    assert!(!known::rewrite_grouping((1, 11), (2, 10)));
-    assert!(!known::rewrite_grouping((0, 0), (1, 0)));
 }
 
 /// Every upstream divergence the harness models, each on its upstream shape,

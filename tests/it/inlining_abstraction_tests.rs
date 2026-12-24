@@ -2513,6 +2513,7 @@ pub(crate) async fn maintenance_flushes_inlined_data(make: MakeLake) {
                 delete_threshold: 0.5,
                 data_file_ids: None,
                 sort: None,
+                target_file_size: None,
             },
         )
         .await
@@ -2527,6 +2528,7 @@ pub(crate) async fn maintenance_flushes_inlined_data(make: MakeLake) {
                 delete_threshold: 0.5,
                 data_file_ids: None,
                 sort: None,
+                target_file_size: None,
             },
         )
         .await
@@ -3086,6 +3088,7 @@ async fn flush_triggers_skip_deletions_a_flush_leaves_inlined() {
                 delete_threshold: 0.0,
                 data_file_ids: None,
                 sort: None,
+                target_file_size: None,
             },
         )
         .await

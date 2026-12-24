@@ -716,9 +716,12 @@ option is read where its phase uses it, so an empty `delete_older_than` fails at
 cleanup phase. The merge and rewrite phases record `merge_adjacent:<id>` and
 `rewrite_delete:<id>` with no commit message, as official's do. Difference from
 official: they commit one snapshot per table, where official commits one for the
-whole phase. `rewrite_data_files` writes one file per rewritten file where official packs
-the surviving rows into fewer files up to `target_file_size`, so the rows match but the
-file layout differs (datafusion-contrib/datafusion-ducklake#377). On an encrypted
+whole phase. `rewrite_data_files` packs the surviving rows of the files it rewrites into
+files up to `target_file_size` by official's rule: files of one schema version and one
+partition together, each counted at its size times its live fraction. Difference from
+official: each group is written as one file, where official starts a new file once its
+output passes `target_file_size`, so rewriting a file larger than the target leaves one
+file here and several there. On an encrypted
 catalog `checkpoint` skips the phases that write Parquet (flush, merge, rewrite) and
 runs expiry and cleanup. Interval options parse as official parses them, with DuckDB's
 `Interval::FromString`: fractions (`'1.5 months'` is one month and 15 days), signed
@@ -1350,6 +1353,17 @@ catalog or stored in Parquet; each handles both as official DuckLake's SQL does.
   Both indexed columns are fixed-width deliberately — `partition_value` is
   unbounded text, and indexing it would put a value's length between a
   partitioned `INSERT` and success.
+
+- **`ducklake_delete_file` carries an index this crate creates, except on DuckDB.**
+  `idx_ducklake_delete_file_data_file (data_file_id)` finds a data file's delete files, which
+  every delete, compaction and flush of inlined deletions does before it commits. Schema bootstrap
+  adds it, and `migrate` adds it to an existing catalog (layout version 4, minimum still 3, so an
+  older release at version 3 keeps reading and writing the catalog). On PostgreSQL `migrate`
+  builds it inside its transaction and so blocks writes to the table until it commits; to avoid
+  that on a large catalog, create it first under the same name with `CREATE INDEX CONCURRENTLY`.
+  A DuckDB-file catalog has none: DuckDB refuses to rename a table with an index, or to drop or
+  retype its columns. Official creates none and reads a catalog with it as it is. With 500,000
+  delete files, PostgreSQL 16 took 15 ms to find one file's without the index and 0.06 ms with it.
 
 - **`ducklake_file_column_stats` carries indexes this crate creates on PostgreSQL.**
   `idx_file_column_stats_table_file_column (table_id, data_file_id, column_id)`

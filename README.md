@@ -382,8 +382,9 @@ into a better physical layout without changing its logical rows:
   origin snapshots is written as a DuckLake *partial data file* (preserving each
   row's original rowid and origin snapshot), so time travel and change feeds are
   unaffected.
-- `rewrite_data_files(state, RewriteOptions)` rewrites a file whose deleted fraction
-  exceeds a threshold (default `0.95`), dropping its deleted rows.
+- `rewrite_data_files(state, RewriteOptions)` rewrites the files whose deleted fraction
+  reaches a threshold (default `0.95`), dropping their deleted rows and packing the live
+  ones into files up to a target size.
 
 Both commit atomically in one snapshot and coexist with concurrent appends; superseded
 files are scheduled for deletion and reclaimed later by `cleanup_old_files`. See

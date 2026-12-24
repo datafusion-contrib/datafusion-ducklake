@@ -10091,6 +10091,7 @@ async fn compact_bound_or_not(
                     delete_threshold: 0.5,
                     data_file_ids: None,
                     sort: None,
+                    target_file_size: None,
                 },
             )
             .await

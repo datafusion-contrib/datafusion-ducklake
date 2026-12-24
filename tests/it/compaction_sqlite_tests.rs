@@ -907,6 +907,7 @@ async fn rewrite_preserves_partition_assignment() {
             delete_threshold: 0.5,
             data_file_ids: None,
             sort: None,
+            target_file_size: None,
         },
     )
     .await;
@@ -4272,4 +4273,474 @@ async fn nested_invalid_default_does_not_publish_update() {
         .await
         .unwrap();
     assert_eq!(lines(&rows, false), vec!["1"]);
+}
+
+/// Run `sql` against `main.t`, with every deletion written to a delete file.
+async fn mutate(temp: &TempDir, sql: &str) {
+    let writer = SqliteMetadataWriter::new(&db_url(temp))
+        .await
+        .unwrap()
+        .with_data_inlining_row_limit(0);
+    let provider = SqliteMetadataProvider::new(&db_url(temp)).await.unwrap();
+    let catalog = DuckLakeCatalog::with_writer(Arc::new(provider), Arc::new(writer)).unwrap();
+    let ctx = SessionContext::new();
+    ctx.register_catalog("ducklake", Arc::new(catalog));
+    ctx.sql(sql).await.unwrap().collect().await.unwrap();
+}
+
+/// `main.t` as `files` files of ten rows, ids from 0 with `val = 10 * id`, of
+/// which the ids ending in 0 and 1 are live.
+async fn seed_mostly_deleted(temp: &TempDir, files: i32) {
+    for file in 0..files {
+        let ids: Vec<i32> = (file * 10..file * 10 + 10).collect();
+        let vals = ids.iter().map(|id| id * 10).collect();
+        match file {
+            0 => seed(temp, ids, vals).await,
+            _ => append(temp, ids, vals).await,
+        }
+    }
+    mutate(temp, "DELETE FROM ducklake.main.t WHERE id % 10 > 1").await;
+}
+
+fn packing(target_file_size: Option<u64>) -> RewriteOptions {
+    RewriteOptions {
+        delete_threshold: 0.5,
+        target_file_size,
+        ..RewriteOptions::default()
+    }
+}
+
+/// A rewrite packs the live rows of all the files it rewrites into one file,
+/// in one snapshot, keeping every row's rowid, the rows of every earlier
+/// snapshot and the change feed (#377).
+#[tokio::test(flavor = "multi_thread")]
+async fn rewrite_packs_the_live_rows_of_many_files_into_one() {
+    let temp = TempDir::new().unwrap();
+    seed_mostly_deleted(&temp, 5).await;
+    let p = pool(&temp).await;
+    let head = scalar_i64(&p, "SELECT MAX(snapshot_id) FROM ducklake_snapshot").await;
+    let rows = read_rows(&temp).await;
+    let row_ids = read_id_rowid(&temp).await;
+    let changes = all_changes(&temp).await;
+    assert_eq!(rows.len(), 10);
+
+    let result = run_rewrite(&temp, packing(None)).await;
+
+    assert_eq!(
+        result,
+        CompactionResult {
+            files_processed: 5,
+            files_created: 1,
+            rows_written: 10,
+            inlined_flush_snapshot: None,
+        }
+    );
+    assert_eq!(
+        scalar_i64(&p, "SELECT MAX(snapshot_id) FROM ducklake_snapshot").await,
+        head + 1
+    );
+    let (_, row_id_start, record_count) = live_file(&p).await;
+    assert_eq!(
+        (row_id_start, record_count),
+        (None, 10),
+        "the packed rows' ids are not one range"
+    );
+    assert_eq!(
+        scalar_i64(
+            &p,
+            "SELECT COUNT(*) FROM ducklake_delete_file WHERE end_snapshot IS NULL"
+        )
+        .await,
+        0
+    );
+    assert_eq!(read_rows(&temp).await, rows);
+    assert_eq!(read_id_rowid(&temp).await, row_ids);
+    assert_eq!(read_rows_at(&temp, head).await, rows);
+    assert_eq!(read_rows_at(&temp, head - 1).await.len(), 50);
+    assert_eq!(all_changes(&temp).await, changes);
+
+    // The packed file is mutated and rewritten again like any other.
+    mutate(&temp, "DELETE FROM ducklake.main.t WHERE id >= 10").await;
+    let again = run_rewrite(&temp, packing(None)).await;
+    assert_eq!((again.files_processed, again.files_created), (1, 1));
+    assert_eq!(read_rows(&temp).await, vec![(0, 0), (1, 10)]);
+    assert_eq!(read_id_rowid(&temp).await, vec![(0, 0), (1, 1)]);
+}
+
+/// The files a rewrite writes follow the target: each source counts at its
+/// size times its live fraction, `Some(0)` writes one file per source, and
+/// `None` takes the table's own option.
+#[tokio::test(flavor = "multi_thread")]
+async fn rewrite_packs_up_to_the_target_file_size() {
+    for (name, share, expected) in [
+        ("one per source", Some(0), 6),
+        // A source's live share is a fifth of its size, so two files' worth
+        // of target holds the live rows of ten.
+        ("all in one", Some(200), 1),
+        // Two sources reach 2/5 of a file; a third would pass it by as much.
+        ("two each", Some(40), 3),
+    ] {
+        let temp = TempDir::new().unwrap();
+        seed_mostly_deleted(&temp, 6).await;
+        let p = pool(&temp).await;
+        let size = scalar_i64(&p, "SELECT MAX(file_size_bytes) FROM ducklake_data_file").await;
+        let rows = read_rows(&temp).await;
+        let target = share.map(|percent: u64| size as u64 * percent / 100);
+
+        let result = run_rewrite(&temp, packing(target)).await;
+
+        assert_eq!(
+            (result.files_processed, result.files_created),
+            (6, expected),
+            "{name}"
+        );
+        assert_eq!(read_rows(&temp).await, rows, "{name}");
+    }
+
+    let temp = TempDir::new().unwrap();
+    seed_mostly_deleted(&temp, 6).await;
+    let mut options = datafusion_ducklake::DuckLakeWriteOptions::default();
+    options.target_file_size = Some(1);
+    let result = run_rewrite_with_write_options(&temp, options, packing(None)).await;
+    assert_eq!(result.files_created, 6, "the table's target_file_size");
+}
+
+/// Files of different partitions, and of different schema versions, are never
+/// packed together.
+#[tokio::test(flavor = "multi_thread")]
+async fn rewrite_packs_within_a_partition_and_a_schema_version() {
+    use datafusion_ducklake::partition::PartitionTransform;
+
+    let temp = TempDir::new().unwrap();
+    seed(&temp, vec![-1], vec![0]).await;
+    let p = pool(&temp).await;
+    let table_id = scalar_i64(&p, "SELECT table_id FROM ducklake_table").await;
+    make_writer(&temp)
+        .await
+        .set_partition_spec(
+            table_id,
+            &[("val".to_string(), PartitionTransform::Identity)],
+        )
+        .unwrap();
+    // Two files in each of the partitions `val=1` and `val=2`.
+    for start in [0, 10] {
+        for val in [1, 2] {
+            let first = start + val * 100;
+            append(&temp, (first..first + 10).collect(), vec![val; 10]).await;
+        }
+    }
+    // A new schema version, then one more file in `val=1`.
+    mutate(&temp, "DELETE FROM ducklake.main.t WHERE id = -1").await;
+    let three_col = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new("val", DataType::Int32, false),
+        Field::new("note", DataType::Int32, true),
+    ]));
+    let writer = Arc::new(make_writer(&temp).await);
+    DuckLakeTableWriter::new(writer, object_store())
+        .unwrap()
+        .append_table(
+            "main",
+            "t",
+            &[batch(
+                three_col,
+                vec![
+                    Arc::new(Int32Array::from_iter_values(120..130)),
+                    Arc::new(Int32Array::from(vec![1; 10])),
+                    Arc::new(Int32Array::from(vec![7; 10])),
+                ],
+            )],
+        )
+        .await
+        .unwrap();
+    mutate(&temp, "DELETE FROM ducklake.main.t WHERE id % 10 > 1").await;
+    let rows = read_rows(&temp).await;
+    let row_ids = read_id_rowid(&temp).await;
+
+    let result = run_rewrite(&temp, packing(None)).await;
+
+    assert_eq!((result.files_processed, result.files_created), (5, 3));
+    let files: Vec<(Option<String>, i64)> = sqlx::query_as(
+        "SELECT v.partition_value, f.record_count FROM ducklake_data_file f
+         LEFT JOIN ducklake_file_partition_value v USING (data_file_id)
+         WHERE f.end_snapshot IS NULL ORDER BY 1, 2",
+    )
+    .fetch_all(&p)
+    .await
+    .unwrap();
+    assert_eq!(
+        files,
+        [(Some("1".into()), 2), (Some("1".into()), 4), (Some("2".into()), 4)]
+    );
+    assert_eq!(read_rows(&temp).await, rows);
+    assert_eq!(read_id_rowid(&temp).await, row_ids);
+}
+
+/// A bin holding a file with only inlined deletes, one whose rows are all
+/// deleted, and one with a delete file writes the live rows of each, in the
+/// table's sort order.
+#[tokio::test(flavor = "multi_thread")]
+async fn sorted_rewrite_packs_files_deleted_from_in_every_way() {
+    let temp = TempDir::new().unwrap();
+    seed(&temp, vec![1, 2, 3], vec![10, 20, 30]).await;
+    crate::inlined_delete_fixture::insert_inlined_deletes_for_only_file(
+        &temp.path().join("test.db"),
+        &[0, 1],
+    )
+    .await;
+    append(&temp, vec![4, 5, 6], vec![40, 50, 60]).await;
+    append(&temp, vec![7, 8, 9], vec![70, 80, 90]).await;
+    mutate(&temp, "DELETE FROM ducklake.main.t WHERE id IN (4, 5)").await;
+    let p = pool(&temp).await;
+    let (last, table_id): (i64, i64) = sqlx::query_as(
+        "SELECT data_file_id, table_id FROM ducklake_data_file ORDER BY data_file_id DESC LIMIT 1",
+    )
+    .fetch_one(&p)
+    .await
+    .unwrap();
+    // Deletions of every row of the last file, inlined, leave it live.
+    let inlined: String = sqlx::query_scalar(
+        "SELECT name FROM sqlite_master WHERE name LIKE 'ducklake_inlined_delete_%'",
+    )
+    .fetch_one(&p)
+    .await
+    .unwrap();
+    let head = scalar_i64(&p, "SELECT MAX(snapshot_id) FROM ducklake_snapshot").await;
+    let rw = SqlitePool::connect(&db_url(&temp)).await.unwrap();
+    for position in 0..3i64 {
+        sqlx::query(AssertSqlSafe(format!(
+            "INSERT INTO {inlined} (file_id, row_id, begin_snapshot) VALUES (?, ?, ?)"
+        )))
+        .bind(last)
+        .bind(position)
+        .bind(head)
+        .execute(&rw)
+        .await
+        .unwrap();
+    }
+    make_writer(&temp)
+        .await
+        .set_sort_spec(
+            table_id,
+            &[SortField::column(0, "val", SortDirection::Desc, NullOrder::NullsLast)],
+        )
+        .unwrap();
+    assert_eq!(read_rows(&temp).await, vec![(3, 30), (6, 60)]);
+
+    let result = run_rewrite(&temp, packing(None)).await;
+
+    assert_eq!(result.files_processed, 3);
+    assert_eq!(result.rows_written, 2);
+    assert_eq!(read_rows(&temp).await, vec![(3, 30), (6, 60)]);
+    assert_eq!(read_id_rowid(&temp).await, vec![(3, 2), (6, 5)]);
+    let (path, _, _) = live_file(&p).await;
+    assert_eq!(file_values(&temp, &path), vec![60, 30]);
+}
+
+/// A packed rewrite holds the deleted positions of the files it is reading,
+/// counted in the session's pool, not those of every file it packs.
+#[tokio::test(flavor = "multi_thread")]
+async fn rewrite_holds_the_deletes_of_only_the_files_being_read() {
+    use datafusion::execution::memory_pool::{
+        MemoryLimit, MemoryPool, MemoryReservation, UnboundedMemoryPool,
+    };
+    use std::sync::Mutex;
+
+    /// The bytes `DuckLakeRewriteDeletes` consumers hold, and their peak.
+    #[derive(Debug, Default)]
+    struct Deletes {
+        inner: UnboundedMemoryPool,
+        held: Mutex<(usize, usize)>,
+    }
+    impl Deletes {
+        fn change(&self, reservation: &MemoryReservation, by: isize) {
+            if reservation.consumer().name() == "DuckLakeRewriteDeletes" {
+                let mut held = self.held.lock().unwrap();
+                held.0 = held.0.checked_add_signed(by).unwrap();
+                held.1 = held.1.max(held.0);
+            }
+        }
+    }
+    impl std::fmt::Display for Deletes {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("deletes")
+        }
+    }
+    impl MemoryPool for Deletes {
+        fn name(&self) -> &str {
+            "deletes"
+        }
+        fn grow(&self, reservation: &MemoryReservation, additional: usize) {
+            self.change(reservation, additional as isize);
+            self.inner.grow(reservation, additional);
+        }
+        fn shrink(&self, reservation: &MemoryReservation, shrink: usize) {
+            self.change(reservation, -(shrink as isize));
+            self.inner.shrink(reservation, shrink);
+        }
+        fn try_grow(
+            &self,
+            reservation: &MemoryReservation,
+            additional: usize,
+        ) -> datafusion::error::Result<()> {
+            self.change(reservation, additional as isize);
+            self.inner.try_grow(reservation, additional)
+        }
+        fn reserved(&self) -> usize {
+            self.inner.reserved()
+        }
+        fn memory_limit(&self) -> MemoryLimit {
+            MemoryLimit::Infinite
+        }
+    }
+
+    let mut peaks = Vec::new();
+    for files in [1, 12] {
+        let temp = TempDir::new().unwrap();
+        for file in 0..files {
+            let ids: Vec<i32> = (file * 20_000..(file + 1) * 20_000).collect();
+            match file {
+                0 => seed(&temp, ids.clone(), ids).await,
+                _ => append(&temp, ids.clone(), ids).await,
+            }
+        }
+        mutate(&temp, "DELETE FROM ducklake.main.t WHERE id % 20 > 0").await;
+        let rows = read_rows(&temp).await;
+        let pool = Arc::new(Deletes::default());
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_pool(Arc::clone(&pool) as Arc<dyn MemoryPool>)
+            .build_arc()
+            .unwrap();
+        let ctx = SessionContext::new_with_config_rt(SessionConfig::new(), runtime);
+
+        let result = with_writable_table_context(&temp, ctx, |table, state| async move {
+            table
+                .rewrite_data_files(&state, packing(None))
+                .await
+                .unwrap()
+        })
+        .await;
+
+        assert_eq!(result.files_created, 1);
+        assert_eq!(read_rows(&temp).await, rows);
+        let held = *pool.held.lock().unwrap();
+        assert_eq!(held.0, 0, "every set is given back");
+        peaks.push(held.1);
+    }
+    // At least the 19,000 positions of one file, and at most those of the file
+    // being read and the two read ahead, whatever the number packed.
+    assert!(peaks[0] >= 19_000 * 9, "{peaks:?}");
+    assert!(peaks[1] <= peaks[0] * 4, "{peaks:?}");
+}
+
+/// Official DuckDB and this crate, each rewriting its own copy of one table
+/// official wrote, write the same files: as many, holding as many rows of the
+/// same partition, for a target size that splits the files of a partition
+/// into several groups. Each reads the other's catalog alike (#377).
+#[cfg(feature = "metadata-duckdb")]
+#[tokio::test(flavor = "multi_thread")]
+async fn rewrite_packs_the_files_official_packs() {
+    crate::common::ensure_extension_installed("ducklake");
+    crate::common::ensure_extension_installed("sqlite");
+    let official = |temp: &TempDir, sql: &str| {
+        let conn = duckdb::Connection::open_in_memory().unwrap();
+        conn.execute_batch(&format!(
+            "SET threads = 1; LOAD ducklake; LOAD sqlite;
+             ATTACH 'ducklake:sqlite:{}' AS lake
+                 (DATA_PATH '{}/', DATA_INLINING_ROW_LIMIT 0);
+             {sql}",
+            temp.path().join("test.db").display(),
+            temp.path().join("data").display(),
+        ))
+        .unwrap();
+        conn
+    };
+    let official_rows = |temp: &TempDir| -> Vec<(i32, i32, i64)> {
+        let conn = official(temp, "");
+        let mut statement = conn
+            .prepare("SELECT id, val, rowid FROM lake.t ORDER BY id")
+            .unwrap();
+        statement
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    };
+    // Files of 1,000 to 9,000 rows in two partitions, from 5% to 95% deleted.
+    let mut setup = String::from(
+        "CREATE TABLE lake.t (id INTEGER, val INTEGER);
+         ALTER TABLE lake.t SET PARTITIONED BY (val);",
+    );
+    for file in 0..24 {
+        let rows = 1_000 + (file * 7 % 9) * 1_000;
+        let first = file * 10_000;
+        setup.push_str(&format!(
+            "INSERT INTO lake.t SELECT i, {} FROM range({first}, {}) r(i);",
+            file % 2,
+            first + rows,
+        ));
+    }
+    setup.push_str(
+        "DELETE FROM lake.t
+         WHERE hash(id) % 100 < 5 + (id // 10000) * 13 % 91;",
+    );
+    let (theirs, ours) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    for temp in [&theirs, &ours] {
+        // This crate writes only catalogs it created.
+        let data = temp.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        crate::common::crate_sqlite_catalog(&db_url(temp), &data).await;
+        drop(official(temp, &setup));
+    }
+    let size = {
+        let p = pool(&ours).await;
+        scalar_i64(&p, "SELECT MAX(file_size_bytes) FROM ducklake_data_file").await
+    };
+    let target = format!("CALL lake.set_option('target_file_size', '{size}B', table_name => 't');");
+    let before = official_rows(&ours);
+    assert_eq!(before, official_rows(&theirs));
+
+    drop(official(
+        &theirs,
+        &format!(
+            "{target} CALL ducklake_rewrite_data_files('lake', 't', delete_threshold => 0.05);"
+        ),
+    ));
+    drop(official(&ours, &target));
+    let result = run_rewrite(
+        &ours,
+        RewriteOptions {
+            delete_threshold: 0.05,
+            ..RewriteOptions::default()
+        },
+    )
+    .await;
+
+    let written = async |temp: &TempDir| -> Vec<(String, i64)> {
+        sqlx::query_as(
+            "SELECT v.partition_value, f.record_count FROM ducklake_data_file f
+             JOIN ducklake_file_partition_value v USING (data_file_id)
+             WHERE f.begin_snapshot = (SELECT MAX(snapshot_id) FROM ducklake_snapshot)
+               AND f.row_id_start IS NULL AND f.partial_max IS NULL
+             ORDER BY 1, 2",
+        )
+        .fetch_all(&pool(temp).await)
+        .await
+        .unwrap()
+    };
+    let files = written(&ours).await;
+    assert_eq!(files, written(&theirs).await);
+    assert_eq!(files.len(), result.files_created);
+    assert!(
+        files.len() > 2 && files.len() < result.files_processed,
+        "several groups in each partition: {result:?}"
+    );
+    assert_eq!(official_rows(&ours), before);
+    assert_eq!(official_rows(&theirs), before);
+    let row_ids: Vec<(i32, i64)> = before
+        .iter()
+        .map(|(id, _, row_id)| (*id, *row_id))
+        .collect();
+    assert_eq!(read_id_rowid(&ours).await, row_ids);
+    assert_eq!(read_id_rowid(&theirs).await, row_ids);
 }

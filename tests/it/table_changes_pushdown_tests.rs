@@ -715,6 +715,7 @@ async fn history(lake: &Lake, seed: u64, steps: usize) -> i64 {
                             delete_threshold: 0.0,
                             data_file_ids: None,
                             sort: None,
+                            target_file_size: None,
                         },
                     )
                     .await
