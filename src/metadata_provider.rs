@@ -55,6 +55,15 @@ FROM ducklake_snapshot s
 ORDER BY s.snapshot_id
 "#;
 
+#[cfg(feature = "metadata-duckdb")]
+pub(crate) const SQL_FIRST_SNAPSHOT_FROM: &str = r#"
+SELECT s.snapshot_id, CAST(s.snapshot_time AS VARCHAR) AS timestamp, s.schema_version
+FROM ducklake_snapshot s
+WHERE s.snapshot_id >= ?
+ORDER BY s.snapshot_id
+LIMIT 1
+"#;
+
 pub const SQL_LIST_SCHEMAS: &str =
     "SELECT schema_id, schema_name, path, path_is_relative FROM ducklake_schema
      WHERE ? >= begin_snapshot AND (? < end_snapshot OR end_snapshot IS NULL)";
@@ -2910,6 +2919,20 @@ pub trait MetadataProvider: Send + Sync + std::fmt::Debug {
 
     /// List all snapshots in the catalog
     fn list_snapshots(&self) -> Result<Vec<SnapshotMetadata>>;
+
+    /// The first snapshot of this catalog at or after `snapshot`: that one, or,
+    /// when it has expired, the earliest that survives. `None` past the last.
+    ///
+    /// Default: [`Self::list_snapshots`], searched here. The built-in
+    /// providers read the one row, so a provider that wraps another should
+    /// forward this.
+    fn first_snapshot_from(&self, snapshot: i64) -> Result<Option<SnapshotMetadata>> {
+        Ok(self
+            .list_snapshots()?
+            .into_iter()
+            .filter(|candidate| candidate.snapshot_id >= snapshot)
+            .min_by_key(|candidate| candidate.snapshot_id))
+    }
 
     /// List snapshot change-ledger entries in snapshot order.
     fn list_snapshot_changes(&self) -> Result<Vec<SnapshotChangeMetadata>> {

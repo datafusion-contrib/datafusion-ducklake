@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `MetadataProvider::first_snapshot_from`: the first surviving snapshot at or after an id. A provider
+  that wraps another should forward it: the default lists every snapshot. The age check of
+  `InlinedFlushPolicy::max_inlined_age` uses it, so compacting a table no longer reads every
+  snapshot of the catalog.
 - `PostgresMetadataWriter::with_reserved_retry_snapshots` (opt-in, not DuckLake behaviour): a retried
   delete-file rewrite holds the catalog lock, so it cannot lose its snapshot id to other commits. (#471)
 - `SortOptions` (`MergeOptions::sort`, `RewriteOptions::sort`): a pool and a batch size for the

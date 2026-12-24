@@ -2641,6 +2641,28 @@ pub(crate) async fn catalog_state(pool: &PgPool, layout: &Layout) -> Result<Cata
     }
 }
 
+/// A row of `snapshot_id`, `snapshot_time` and `schema_version`.
+fn snapshot_from_row(row: &sqlx::postgres::PgRow) -> Result<SnapshotMetadata> {
+    let snapshot_id: i64 = row.try_get(0)?;
+    // A catalog before layout version 3 stores a `TIMESTAMP`
+    // (UTC), a later one and official's a `TIMESTAMPTZ`: either
+    // is printed as its UTC instant.
+    let timestamp: Option<NaiveDateTime> = match row.try_get(1) {
+        Ok(timestamp) => timestamp,
+        Err(_) => row
+            .try_get::<Option<chrono::DateTime<chrono::Utc>>, _>(1)?
+            .map(|instant| instant.naive_utc()),
+    };
+    let timestamp_str =
+        timestamp.map(|ts: NaiveDateTime| ts.format("%Y-%m-%d %H:%M:%S%.6f").to_string());
+
+    Ok(SnapshotMetadata {
+        snapshot_id,
+        timestamp: timestamp_str,
+        schema_version: row.try_get(2)?,
+    })
+}
+
 impl MetadataProvider for PostgresMetadataProvider {
     /// One pooled connection inside `BEGIN ISOLATION LEVEL REPEATABLE READ,
     /// READ ONLY`, whose snapshot the first read fixes.
@@ -2775,27 +2797,25 @@ impl MetadataProvider for PostgresMetadataProvider {
             .await?;
 
             rows.into_iter()
-                .map(|row| {
-                    let snapshot_id: i64 = row.try_get(0)?;
-                    // A catalog before layout version 3 stores a `TIMESTAMP`
-                    // (UTC), a later one and official's a `TIMESTAMPTZ`: either
-                    // is printed as its UTC instant.
-                    let timestamp: Option<NaiveDateTime> = match row.try_get(1) {
-                        Ok(timestamp) => timestamp,
-                        Err(_) => row
-                            .try_get::<Option<chrono::DateTime<chrono::Utc>>, _>(1)?
-                            .map(|instant| instant.naive_utc()),
-                    };
-                    let timestamp_str = timestamp
-                        .map(|ts: NaiveDateTime| ts.format("%Y-%m-%d %H:%M:%S%.6f").to_string());
-
-                    Ok(SnapshotMetadata {
-                        snapshot_id,
-                        timestamp: timestamp_str,
-                        schema_version: row.try_get(2)?,
-                    })
-                })
+                .map(|row| snapshot_from_row(&row))
                 .collect()
+        })
+    }
+
+    fn first_snapshot_from(&self, snapshot: i64) -> Result<Option<SnapshotMetadata>> {
+        block_on(async {
+            sqlx::query(
+                "SELECT s.snapshot_id, s.snapshot_time, s.schema_version
+                 FROM ducklake_snapshot s
+                 WHERE s.snapshot_id >= $1
+                 ORDER BY s.snapshot_id
+                 LIMIT 1",
+            )
+            .bind(snapshot)
+            .fetch_optional(&mut *self.connection().await?)
+            .await?
+            .map(|row| snapshot_from_row(&row))
+            .transpose()
         })
     }
 

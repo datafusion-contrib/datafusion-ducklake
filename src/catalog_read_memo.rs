@@ -850,6 +850,10 @@ impl MetadataProvider for MemoizedMetadataProvider {
         self.reader()?.list_snapshots()
     }
 
+    fn first_snapshot_from(&self, snapshot: i64) -> Result<Option<SnapshotMetadata>> {
+        self.reader()?.first_snapshot_from(snapshot)
+    }
+
     fn list_snapshot_changes(&self) -> Result<Vec<SnapshotChangeMetadata>> {
         self.reader()?.list_snapshot_changes()
     }

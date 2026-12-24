@@ -2043,11 +2043,8 @@ impl DuckLakeTable {
     fn snapshot_age(&self, snapshot: i64) -> Result<Option<std::time::Duration>> {
         let Some(timestamp) = self
             .provider()
-            .list_snapshots()?
-            .into_iter()
-            .filter(|candidate| candidate.snapshot_id >= snapshot)
-            .min_by_key(|candidate| candidate.snapshot_id)
-            .and_then(|candidate| candidate.timestamp)
+            .first_snapshot_from(snapshot)?
+            .and_then(|first| first.timestamp)
             .and_then(|raw| crate::metadata_provider::parse_snapshot_timestamp(&raw))
         else {
             return Ok(None);
