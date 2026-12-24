@@ -41,6 +41,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use arrow::array::{
     Array, ArrayRef, Decimal128Array, Int64Array, RecordBatch, StringArray, UInt32Array,
@@ -62,7 +63,8 @@ use datafusion::physical_expr::{EquivalenceProperties, Partitioning, PhysicalExp
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
-use futures::StreamExt;
+use futures::future::BoxFuture;
+use futures::{StreamExt, TryStreamExt};
 use object_store::ObjectStore;
 use object_store::ObjectStoreExt;
 use object_store::path::Path as ObjectPath;
@@ -90,6 +92,11 @@ const DEFAULT_SCHEMA: &str = "main";
 /// Rows per batch the flush feeds its file writer; a file rolls over only at a
 /// batch boundary.
 pub(crate) const FLUSH_BATCH_ROWS: usize = 2048;
+
+/// How many delete files a table's flush reads, or writes, at once. Each is
+/// small and mostly waits on storage. The same number a retried commit rewrites
+/// at once.
+const DELETE_FILE_CONCURRENCY: usize = 16;
 
 /// One row of `ducklake_flush_inlined_data`'s result: a table whose inlined rows
 /// were written to Parquet.
@@ -1040,36 +1047,74 @@ async fn write_file_deletes(
     written: &mut Vec<ObjectPath>,
 ) -> Result<Vec<InlinedFlushFileDelete>> {
     let planned = plan_file_deletes(table, object_store, rows, true).await?;
-    let mut out = Vec::with_capacity(planned.len());
-    for file in planned {
-        let data_path = resolve_path(
-            table.table_path(),
-            &file.data_file.path,
-            file.data_file.path_is_relative,
-        )?;
-        let deletions: Vec<(i64, i64)> = file.deletions.into_iter().collect();
-        let delete = table_writer
-            .write_delete_file_with_snapshots(
-                schema_name,
-                table.table_name(),
-                &data_path,
-                &deletions,
-                written,
-            )
-            .await?;
-        out.push(InlinedFlushFileDelete {
-            data_file_id: file.data_file_id,
-            data_file_end: file.data_file_end,
-            expected_prev_delete_file: file.expected_prev,
-            delete: InlinedFlushDeleteFile {
-                delete,
-                begin_snapshot: file.begin_snapshot,
-                partial_max: file.partial_max,
-                end_snapshot: file.end_snapshot,
-            },
-        });
+    if planned.is_empty() {
+        return Ok(Vec::new());
     }
-    Ok(out)
+    // Read once for the table: writing a file then reads no catalog metadata.
+    let table_key = table_writer.delete_file_table_key(schema_name, table.table_name())?;
+    let table_key = table_key.as_str();
+    // Set once a file fails, so the files not started yet are not written.
+    let failed = &AtomicBool::new(false);
+    // Boxed, so the flush future stays `Send` (see `rowid_lookup::bounded`).
+    let mut pending: Vec<BoxFuture<'_, _>> = Vec::with_capacity(planned.len());
+    for file in planned {
+        pending.push(Box::pin(async move {
+            let mut paths = Vec::new();
+            if failed.load(Ordering::Relaxed) {
+                return (paths, Ok(None));
+            }
+            let outcome = write_file_delete(table_writer, table, table_key, file, &mut paths).await;
+            if outcome.is_err() {
+                failed.store(true, Ordering::Relaxed);
+            }
+            (paths, outcome.map(Some))
+        }));
+    }
+    // In plan order, so the delete files take their ids in data file order. All
+    // the files started finish, so `written` names every object they wrote.
+    let mut writes = futures::stream::iter(pending).buffered(DELETE_FILE_CONCURRENCY);
+    let mut out = Vec::new();
+    let mut failure = None;
+    while let Some((paths, outcome)) = writes.next().await {
+        written.extend(paths);
+        match outcome {
+            Ok(delete) => out.extend(delete),
+            Err(error) => {
+                failure.get_or_insert(error);
+            },
+        }
+    }
+    failure.map_or(Ok(out), Err)
+}
+
+/// Write one planned delete file into the table directory `table_key`.
+async fn write_file_delete(
+    table_writer: &DuckLakeTableWriter,
+    table: &DuckLakeTable,
+    table_key: &str,
+    file: PlannedFileDeletes,
+    written: &mut Vec<ObjectPath>,
+) -> Result<InlinedFlushFileDelete> {
+    let data_path = resolve_path(
+        table.table_path(),
+        &file.data_file.path,
+        file.data_file.path_is_relative,
+    )?;
+    let deletions: Vec<(i64, i64)> = file.deletions.into_iter().collect();
+    let delete = table_writer
+        .write_delete_file_with_snapshots_at(table_key, &data_path, &deletions, written)
+        .await?;
+    Ok(InlinedFlushFileDelete {
+        data_file_id: file.data_file_id,
+        data_file_end: file.data_file_end,
+        expected_prev_delete_file: file.expected_prev,
+        delete: InlinedFlushDeleteFile {
+            delete,
+            begin_snapshot: file.begin_snapshot,
+            partial_max: file.partial_max,
+            end_snapshot: file.end_snapshot,
+        },
+    })
 }
 
 /// One data file's inlined deletions as a flush moves them.
@@ -1105,15 +1150,30 @@ async fn plan_file_deletes(
     for row in rows {
         by_file.entry(row.data_file_id).or_default().push(row);
     }
+    // The delete files the inlined deletions merge with, by data file.
+    let mut reads: Vec<BoxFuture<'_, Result<_>>> = Vec::new();
+    for (data_file_id, rows) in &by_file {
+        let first = &rows[0];
+        let Some((_, file, begin_snapshot)) = &first.existing_delete else {
+            continue;
+        };
+        if is_encrypted(first) || !(merge || first.data_file_end.is_some()) {
+            continue;
+        }
+        let path = resolve_path(table.table_path(), &file.path, file.path_is_relative)?;
+        reads.push(Box::pin(async move {
+            let deletions = read_delete_file(object_store, &path, *begin_snapshot).await?;
+            Ok((*data_file_id, deletions))
+        }));
+    }
+    let mut existing: HashMap<i64, Vec<(i64, i64)>> = futures::stream::iter(reads)
+        .buffer_unordered(DELETE_FILE_CONCURRENCY)
+        .try_collect()
+        .await?;
     let mut out = Vec::with_capacity(by_file.len());
     for (data_file_id, rows) in by_file {
         let first = &rows[0];
-        let encrypted = first.data_file.encryption_key.is_some()
-            || first
-                .existing_delete
-                .as_ref()
-                .is_some_and(|(_, file, _)| file.encryption_key.is_some());
-        if encrypted {
+        if is_encrypted(first) {
             tracing::warn!(
                 data_file_id,
                 "leaving inlined deletions of an encrypted file inlined: writing encrypted \
@@ -1133,23 +1193,13 @@ async fn plan_file_deletes(
         let inlined = deletions.len() as u64;
         let inlined_last = deletions.values().copied().max().unwrap_or_default();
         let retired_with_deletes = first.data_file_end.is_some() && first.existing_delete.is_some();
-        let expected_prev = match &first.existing_delete {
-            Some((delete_file_id, file, begin_snapshot)) => {
-                if merge || retired_with_deletes {
-                    let path = resolve_path(table.table_path(), &file.path, file.path_is_relative)?;
-                    for (position, snapshot) in
-                        read_delete_file(object_store, &path, *begin_snapshot).await?
-                    {
-                        deletions
-                            .entry(position)
-                            .and_modify(|current| *current = (*current).min(snapshot))
-                            .or_insert(snapshot);
-                    }
-                }
-                Some(*delete_file_id)
-            },
-            None => None,
-        };
+        for (position, snapshot) in existing.remove(&data_file_id).unwrap_or_default() {
+            deletions
+                .entry(position)
+                .and_modify(|current| *current = (*current).min(snapshot))
+                .or_insert(snapshot);
+        }
+        let expected_prev = first.existing_delete.as_ref().map(|(id, _, _)| *id);
         let begin_snapshot = deletions.values().copied().min().unwrap_or_default();
         let partial_max = deletions.values().copied().max();
         // The merged file replaces a retired file's latest delete file only
@@ -1187,6 +1237,15 @@ async fn plan_file_deletes(
         });
     }
     Ok(out)
+}
+
+/// Whether a data file with inlined deletions, or its delete file, is encrypted.
+fn is_encrypted(row: &DuckLakeInlinedFileDeleteForFlush) -> bool {
+    row.data_file.encryption_key.is_some()
+        || row
+            .existing_delete
+            .as_ref()
+            .is_some_and(|(_, file, _)| file.encryption_key.is_some())
 }
 
 /// How many of the inlined deletions in `rows` a flush moves (see

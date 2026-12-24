@@ -847,6 +847,7 @@ pub(crate) async fn scenario_partitioned_past_target_file_size(backend: &Backend
 mod sqlite {
     use super::*;
     use datafusion_ducklake::{SqliteMetadataProvider, SqliteMetadataWriter};
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use tempfile::TempDir;
 
     pub(crate) async fn backend(dir: &TempDir) -> Backend {
@@ -1223,6 +1224,229 @@ mod sqlite {
             .to_vec();
         assert_eq!(names, vec!["c", "b", "a"]);
         assert_eq!(row_ids, vec![1, 0, 2]);
+    }
+
+    /// A local store that takes a while over each write, records how many run at
+    /// once, and fails those after the first `succeed`.
+    #[derive(Debug)]
+    struct SlowPuts {
+        inner: LocalFileSystem,
+        succeed: usize,
+        started: AtomicUsize,
+        in_flight: AtomicUsize,
+        most_in_flight: AtomicUsize,
+    }
+
+    impl SlowPuts {
+        fn new(succeed: usize) -> Arc<Self> {
+            Arc::new(Self {
+                inner: LocalFileSystem::new(),
+                succeed,
+                started: AtomicUsize::new(0),
+                in_flight: AtomicUsize::new(0),
+                most_in_flight: AtomicUsize::new(0),
+            })
+        }
+
+        async fn put(&self) -> object_store::Result<()> {
+            let index = self.started.fetch_add(1, Ordering::SeqCst);
+            let running = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            self.most_in_flight.fetch_max(running, Ordering::SeqCst);
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            self.in_flight.fetch_sub(1, Ordering::SeqCst);
+            if index >= self.succeed {
+                return Err(object_store::Error::Generic {
+                    store: "SlowPuts",
+                    source: "refused".into(),
+                });
+            }
+            Ok(())
+        }
+    }
+
+    impl std::fmt::Display for SlowPuts {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "SlowPuts")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for SlowPuts {
+        async fn put_opts(
+            &self,
+            location: &object_store::path::Path,
+            payload: object_store::PutPayload,
+            opts: object_store::PutOptions,
+        ) -> object_store::Result<object_store::PutResult> {
+            self.put().await?;
+            self.inner.put_opts(location, payload, opts).await
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            location: &object_store::path::Path,
+            opts: object_store::PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+            self.put().await?;
+            self.inner.put_multipart_opts(location, opts).await
+        }
+
+        async fn get_opts(
+            &self,
+            location: &object_store::path::Path,
+            options: object_store::GetOptions,
+        ) -> object_store::Result<object_store::GetResult> {
+            self.inner.get_opts(location, options).await
+        }
+
+        fn delete_stream(
+            &self,
+            locations: futures::stream::BoxStream<
+                'static,
+                object_store::Result<object_store::path::Path>,
+            >,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::path::Path>>
+        {
+            self.inner.delete_stream(locations)
+        }
+
+        fn list(
+            &self,
+            prefix: Option<&object_store::path::Path>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+        {
+            self.inner.list(prefix)
+        }
+
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&object_store::path::Path>,
+        ) -> object_store::Result<object_store::ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+
+        async fn copy_opts(
+            &self,
+            from: &object_store::path::Path,
+            to: &object_store::path::Path,
+            options: object_store::CopyOptions,
+        ) -> object_store::Result<()> {
+            self.inner.copy_opts(from, to, options).await
+        }
+    }
+
+    /// The Parquet files under `dir`.
+    fn parquet_files(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+        let mut files = Vec::new();
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                files.extend(parquet_files(&path));
+            } else if path.extension().is_some_and(|e| e == "parquet") {
+                files.push(path);
+            }
+        }
+        files.sort();
+        files
+    }
+
+    /// A flush writes a table's delete files several at a time, and gives each
+    /// data file the deletions of its own rows. When one cannot be written,
+    /// nothing is committed, the files already written are removed, those not
+    /// started are not written, and a later flush succeeds.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn flush_writes_delete_files_concurrently() {
+        const FILES: i32 = 40;
+        let dir = TempDir::new().unwrap();
+        let backend = backend(&dir).await;
+        let parquet_writer = table_writer(&backend, 0);
+        let mut table_id = 0;
+        for file in 0..FILES {
+            let rows = two_columns(&[file * 2, file * 2 + 1], &["kept", "deleted"]);
+            table_id = if file == 0 {
+                parquet_writer.write_table("main", "f", &[rows]).await
+            } else {
+                parquet_writer.append_table("main", "f", &[rows]).await
+            }
+            .unwrap()
+            .table_id;
+        }
+        let head = backend.provider.get_current_snapshot().unwrap();
+        let files = backend
+            .provider
+            .get_table_files_for_select(table_id, head)
+            .unwrap();
+        assert_eq!(files.len(), FILES as usize);
+        let deleted_at = backend.writer.create_snapshot().unwrap();
+        let pool = pool(&dir).await;
+        let inlined = format!("ducklake_inlined_delete_{table_id}");
+        let rows = files
+            .iter()
+            .map(|file| format!("({}, 1, {deleted_at})", file.data_file_id))
+            .collect::<Vec<_>>()
+            .join(", ");
+        for statement in [
+            format!(
+                "CREATE TABLE {inlined} (file_id BIGINT, row_id BIGINT, begin_snapshot BIGINT)"
+            ),
+            format!("INSERT INTO {inlined} VALUES {rows}"),
+        ] {
+            sqlx::query(sqlx::AssertSqlSafe(statement))
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        let query = "SELECT * FROM tt.main.f ORDER BY id";
+        let before = history(&backend, head, query).await;
+        let data = dir.path().join("data");
+        let files_before = parquet_files(&data);
+        let flush_through = |store: Arc<SlowPuts>| {
+            let (ctx, handle) = session(&backend);
+            ctx.runtime_env()
+                .register_object_store(&url::Url::parse("file://").unwrap(), store);
+            async move { handle.flush_inlined_data(&ctx.state(), None, None).await }
+        };
+
+        let failing = SlowPuts::new(5);
+        let error = flush_through(Arc::clone(&failing)).await.unwrap_err();
+        assert!(error.to_string().contains("refused"), "{error}");
+        assert!(
+            failing.started.load(Ordering::SeqCst) < FILES as usize,
+            "the flush kept starting files after one failed"
+        );
+        assert_eq!(parquet_files(&data), files_before);
+        assert_eq!(
+            backend.provider.get_current_snapshot().unwrap(),
+            deleted_at,
+            "the failed flush committed"
+        );
+
+        let store = SlowPuts::new(usize::MAX);
+        flush_through(Arc::clone(&store)).await.unwrap();
+        assert_eq!(store.started.load(Ordering::SeqCst), FILES as usize);
+        let most = store.most_in_flight.load(Ordering::SeqCst);
+        assert!((2..=16).contains(&most), "{most} files written at once");
+        for (snapshot, rows) in &before {
+            assert_eq!(
+                &rows_at(&backend, *snapshot, query).await,
+                rows,
+                "snapshot {snapshot}"
+            );
+        }
+        // Each data file has one delete file, in data file order.
+        let registered: Vec<(i64, i64)> = sqlx::query_as(
+            "SELECT data_file_id, delete_count FROM ducklake_delete_file
+             WHERE end_snapshot IS NULL ORDER BY delete_file_id",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        let mut expected = files
+            .iter()
+            .map(|file| (file.data_file_id, 1))
+            .collect::<Vec<_>>();
+        expected.sort_unstable();
+        assert_eq!(registered, expected);
     }
 
     /// Inlined deletions of Parquet rows move into one delete file per data file,
