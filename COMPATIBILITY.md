@@ -718,7 +718,10 @@ cleanup phase. The merge and rewrite phases record `merge_adjacent:<id>` and
 official: they commit one snapshot per table, where official commits one for the
 whole phase. `rewrite_data_files` packs the surviving rows of the files it rewrites into
 files up to `target_file_size` by official's rule: files of one schema version and one
-partition together, each counted at its size times its live fraction. On an encrypted
+partition together, each counted at its size times its live fraction. Difference from
+official: each group is written as one file, where official starts a new file once its
+output passes `target_file_size`, so rewriting a file larger than the target leaves one
+file here and several there. On an encrypted
 catalog `checkpoint` skips the phases that write Parquet (flush, merge, rewrite) and
 runs expiry and cleanup. Interval options parse as official parses them, with DuckDB's
 `Interval::FromString`: fractions (`'1.5 months'` is one month and 15 days), signed
