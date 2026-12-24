@@ -110,7 +110,7 @@ async fn duckdb_commit_metadata_is_exposed_by_both_snapshot_surfaces() {
 
     let provider = DuckdbMetadataProvider::new(catalog_path.to_string_lossy()).unwrap();
     let snapshots = provider.list_snapshots().unwrap();
-    crate::common::assert_first_snapshot_from_matches_listing(&provider);
+    crate::snapshot_lookup_contract::assert_first_snapshot_from_matches_listing(&provider);
     let snapshot = snapshots.last().unwrap();
     let schema = provider
         .list_schemas(snapshot.snapshot_id)

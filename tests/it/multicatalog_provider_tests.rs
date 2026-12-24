@@ -220,7 +220,7 @@ async fn list_snapshots_is_catalog_scoped() {
 
     // Each catalog's ids have gaps where the other's snapshots are.
     for provider in [&pa, &pb] {
-        crate::common::assert_first_snapshot_from_matches_listing(provider);
+        crate::snapshot_lookup_contract::assert_first_snapshot_from_matches_listing(provider);
     }
 }
 

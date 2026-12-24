@@ -722,12 +722,12 @@ async fn test_list_snapshots() {
         vec![(1, Some(3)), (2, Some(3))]
     );
 
-    crate::common::assert_first_snapshot_from_matches_listing(&provider);
+    crate::snapshot_lookup_contract::assert_first_snapshot_from_matches_listing(&provider);
     sqlx::query("DELETE FROM ducklake_snapshot WHERE snapshot_id = 1")
         .execute(&provider.pool)
         .await
         .unwrap();
-    crate::common::assert_first_snapshot_from_matches_listing(&provider);
+    crate::snapshot_lookup_contract::assert_first_snapshot_from_matches_listing(&provider);
 }
 
 #[tokio::test(flavor = "multi_thread")]
