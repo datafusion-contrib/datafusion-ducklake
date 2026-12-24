@@ -217,6 +217,11 @@ async fn list_snapshots_is_catalog_scoped() {
         vec![(1, Some(10)), (2, Some(20)), (4, Some(40))]
     );
     assert_eq!(snapshots_b, vec![(3, Some(30))]);
+
+    // Each catalog's ids have gaps where the other's snapshots are.
+    for provider in [&pa, &pb] {
+        crate::common::assert_first_snapshot_from_matches_listing(provider);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

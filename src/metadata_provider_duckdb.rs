@@ -13,16 +13,16 @@ use crate::metadata_provider::{
     DuckLakeTableStatistics, DuckLakeTag, FileWithTable, INLINED_DATA_REMEDIATION,
     INLINED_SYSTEM_SELECT_WIDTH, InlinedColumnMapping, InlinedFileDeleteChange, InlinedReadShape,
     InlinedRowSelection, InlinedTableLayout, MetadataProvider, MetadataSetting, ObjectTag,
-    SQL_GET_COLUMN_TAGS, SQL_GET_DATA_FILES, SQL_GET_DATA_FILES_ADDED_BETWEEN_SNAPSHOTS,
-    SQL_GET_DELETE_FILES_ADDED_BETWEEN_SNAPSHOTS, SQL_GET_FILE_COLUMN_STATS,
-    SQL_GET_FILE_PARTITION_VALUES, SQL_GET_LATEST_SNAPSHOT, SQL_GET_NAME_MAPPING,
-    SQL_GET_OBJECT_TAGS, SQL_GET_PARTITION_SPEC, SQL_GET_SORT_SPEC, SQL_GET_TABLE_BY_NAME,
-    SQL_GET_TABLE_COLUMN_STATS, SQL_GET_TABLE_STATS, SQL_GET_VIEW_BY_NAME, SQL_LIST_ALL_FILES,
-    SQL_LIST_ALL_TABLES, SQL_LIST_ALL_VIEWS, SQL_LIST_COLUMN_TAGS, SQL_LIST_OBJECT_TAGS,
-    SQL_LIST_SNAPSHOTS, SQL_LIST_TABLES, SQL_LIST_VIEWS, SQL_TABLE_EXISTS, SchemaMetadata,
-    SchemaVersionLedger, SnapshotChangeMetadata, SnapshotMetadata, TableMetadata, TableWithSchema,
-    TagTarget, ViewMetadata, ViewWithSchema, build_inlined_batch, inlined_delete_table_name,
-    inlined_file_delete_change, inlined_file_deletes_between_sql,
+    SQL_FIRST_SNAPSHOT_FROM, SQL_GET_COLUMN_TAGS, SQL_GET_DATA_FILES,
+    SQL_GET_DATA_FILES_ADDED_BETWEEN_SNAPSHOTS, SQL_GET_DELETE_FILES_ADDED_BETWEEN_SNAPSHOTS,
+    SQL_GET_FILE_COLUMN_STATS, SQL_GET_FILE_PARTITION_VALUES, SQL_GET_LATEST_SNAPSHOT,
+    SQL_GET_NAME_MAPPING, SQL_GET_OBJECT_TAGS, SQL_GET_PARTITION_SPEC, SQL_GET_SORT_SPEC,
+    SQL_GET_TABLE_BY_NAME, SQL_GET_TABLE_COLUMN_STATS, SQL_GET_TABLE_STATS, SQL_GET_VIEW_BY_NAME,
+    SQL_LIST_ALL_FILES, SQL_LIST_ALL_TABLES, SQL_LIST_ALL_VIEWS, SQL_LIST_COLUMN_TAGS,
+    SQL_LIST_OBJECT_TAGS, SQL_LIST_SNAPSHOTS, SQL_LIST_TABLES, SQL_LIST_VIEWS, SQL_TABLE_EXISTS,
+    SchemaMetadata, SchemaVersionLedger, SnapshotChangeMetadata, SnapshotMetadata, TableMetadata,
+    TableWithSchema, TagTarget, ViewMetadata, ViewWithSchema, build_inlined_batch,
+    inlined_delete_table_name, inlined_file_delete_change, inlined_file_deletes_between_sql,
     inlined_file_deletes_for_flush_sql, inlined_missing_scalar, inlined_version_columns_sql,
     inlined_version_snapshot_sql, is_inlined_data_table, reconstruct_columns,
     reconstruct_columns_with_table, resolve_metadata_settings, sql_id_list,
@@ -1479,6 +1479,18 @@ pub(crate) fn catalog_state(conn: &Connection) -> crate::Result<CatalogState> {
     classify(&rows, &SINGLE_CATALOG)
 }
 
+/// A row of `snapshot_id`, `snapshot_time` as text and `schema_version`.
+fn snapshot_from_row(row: &duckdb::Row<'_>) -> duckdb::Result<SnapshotMetadata> {
+    let snapshot_id: i64 = row.get(0)?;
+    // DuckDB prints a `TIMESTAMPTZ` with the session's offset.
+    let timestamp: Option<String> = row.get(1)?;
+    Ok(SnapshotMetadata {
+        snapshot_id,
+        timestamp: timestamp.map(crate::metadata_provider::listed_snapshot_time),
+        schema_version: row.get(2)?,
+    })
+}
+
 impl MetadataProvider for DuckdbMetadataProvider {
     /// A connection of its own to the catalog's database, cloned from the
     /// shared one, inside `BEGIN TRANSACTION`: DuckDB reads a transaction at
@@ -1579,21 +1591,18 @@ impl MetadataProvider for DuckdbMetadataProvider {
     fn list_snapshots(&self) -> crate::Result<Vec<SnapshotMetadata>> {
         let conn = self.connection()?;
         let mut stmt = conn.prepare(SQL_LIST_SNAPSHOTS)?;
-
         let snapshots = stmt
-            .query_map([], |row| {
-                let snapshot_id: i64 = row.get(0)?;
-                // DuckDB prints a `TIMESTAMPTZ` with the session's offset.
-                let timestamp: Option<String> = row.get(1)?;
-                Ok(SnapshotMetadata {
-                    snapshot_id,
-                    timestamp: timestamp.map(crate::metadata_provider::listed_snapshot_time),
-                    schema_version: row.get(2)?,
-                })
-            })?
+            .query_map([], snapshot_from_row)?
             .collect::<Result<Vec<_>, _>>()?;
 
         Ok(snapshots)
+    }
+
+    fn first_snapshot_from(&self, snapshot: i64) -> crate::Result<Option<SnapshotMetadata>> {
+        let conn = self.connection()?;
+        let mut stmt = conn.prepare(SQL_FIRST_SNAPSHOT_FROM)?;
+        let first = stmt.query_map([snapshot], snapshot_from_row)?.next();
+        Ok(first.transpose()?)
     }
 
     fn snapshot_ids_between(

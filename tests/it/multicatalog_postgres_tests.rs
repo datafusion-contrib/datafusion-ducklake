@@ -11126,6 +11126,7 @@ async fn snapshot_times_are_listed_and_expired_as_utc_text() {
             "list_snapshots"
         );
     }
+    crate::common::assert_first_snapshot_from_matches_listing(&provider);
     let changes = provider.list_snapshot_changes().unwrap();
     assert_eq!(changes.len(), listed.len());
     for change in &changes {

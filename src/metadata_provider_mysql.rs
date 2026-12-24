@@ -1042,6 +1042,20 @@ pub(crate) async fn catalog_state(pool: &MySqlPool) -> Result<CatalogState> {
     classify(&rows, &SINGLE_CATALOG)
 }
 
+/// A row of `snapshot_id`, `snapshot_time` and `schema_version`.
+fn snapshot_from_row(row: &sqlx::mysql::MySqlRow) -> Result<SnapshotMetadata> {
+    let snapshot_id: i64 = row.try_get(0)?;
+    let timestamp: Option<NaiveDateTime> = row.try_get(1)?;
+    let timestamp_str =
+        timestamp.map(|ts: NaiveDateTime| ts.format("%Y-%m-%d %H:%M:%S%.6f").to_string());
+
+    Ok(SnapshotMetadata {
+        snapshot_id,
+        timestamp: timestamp_str,
+        schema_version: row.try_get(2)?,
+    })
+}
+
 impl MetadataProvider for MySqlMetadataProvider {
     /// One pooled connection inside `START TRANSACTION READ ONLY` at
     /// `REPEATABLE READ`, whatever the server's default isolation level: InnoDB
@@ -1151,19 +1165,25 @@ impl MetadataProvider for MySqlMetadataProvider {
             .await?;
 
             rows.into_iter()
-                .map(|row| {
-                    let snapshot_id: i64 = row.try_get(0)?;
-                    let timestamp: Option<NaiveDateTime> = row.try_get(1)?;
-                    let timestamp_str = timestamp
-                        .map(|ts: NaiveDateTime| ts.format("%Y-%m-%d %H:%M:%S%.6f").to_string());
-
-                    Ok(SnapshotMetadata {
-                        snapshot_id,
-                        timestamp: timestamp_str,
-                        schema_version: row.try_get(2)?,
-                    })
-                })
+                .map(|row| snapshot_from_row(&row))
                 .collect()
+        })
+    }
+
+    fn first_snapshot_from(&self, snapshot: i64) -> Result<Option<SnapshotMetadata>> {
+        block_on(async {
+            sqlx::query(
+                "SELECT s.snapshot_id, s.snapshot_time, s.schema_version
+                 FROM ducklake_snapshot s
+                 WHERE s.snapshot_id >= ?
+                 ORDER BY s.snapshot_id
+                 LIMIT 1",
+            )
+            .bind(snapshot)
+            .fetch_optional(&mut *self.connection().await?)
+            .await?
+            .map(|row| snapshot_from_row(&row))
+            .transpose()
         })
     }
 

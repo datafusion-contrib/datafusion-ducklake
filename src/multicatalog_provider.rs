@@ -1307,6 +1307,18 @@ fn decode_page_statistics(
         .collect())
 }
 
+/// A row of `snapshot_id`, its UTC `snapshot_time` and `schema_version`.
+fn snapshot_from_row(row: &sqlx::postgres::PgRow) -> Result<SnapshotMetadata> {
+    let snapshot_id: i64 = row.try_get(0)?;
+    let timestamp: Option<NaiveDateTime> = row.try_get(1)?;
+    let timestamp_str = timestamp.map(|ts| ts.format("%Y-%m-%d %H:%M:%S%.6f").to_string());
+    Ok(SnapshotMetadata {
+        snapshot_id,
+        timestamp: timestamp_str,
+        schema_version: row.try_get(2)?,
+    })
+}
+
 impl MetadataProvider for MulticatalogProvider {
     /// A read-only `REPEATABLE READ` transaction, whose snapshot the first read
     /// fixes: on the read session's connection while this provider is bound to
@@ -1529,18 +1541,32 @@ impl MetadataProvider for MulticatalogProvider {
                 .await?;
 
             rows.into_iter()
-                .map(|row| {
-                    let snapshot_id: i64 = row.try_get(0)?;
-                    let timestamp: Option<NaiveDateTime> = row.try_get(1)?;
-                    let timestamp_str =
-                        timestamp.map(|ts| ts.format("%Y-%m-%d %H:%M:%S%.6f").to_string());
-                    Ok(SnapshotMetadata {
-                        snapshot_id,
-                        timestamp: timestamp_str,
-                        schema_version: row.try_get(2)?,
-                    })
-                })
+                .map(|row| snapshot_from_row(&row))
                 .collect()
+        })
+    }
+
+    fn first_snapshot_from(&self, snapshot: i64) -> Result<Option<SnapshotMetadata>> {
+        block_on(async {
+            // Both sides are bounded: with a bound on the map alone, PostgreSQL
+            // can merge from the first row of `ducklake_snapshot`.
+            self.read_all(
+                sqlx::query(
+                    "SELECT s.snapshot_id, s.snapshot_time AT TIME ZONE 'UTC', s.schema_version
+                 FROM ducklake_snapshot s
+                 JOIN ducklake_catalog_snapshot_map m ON m.snapshot_id = s.snapshot_id
+                 WHERE m.catalog_id = $1 AND m.snapshot_id >= $2
+                   AND s.snapshot_id >= $2
+                 ORDER BY s.snapshot_id
+                 LIMIT 1",
+                )
+                .bind(self.catalog_id)
+                .bind(snapshot),
+            )
+            .await?
+            .first()
+            .map(snapshot_from_row)
+            .transpose()
         })
     }
 

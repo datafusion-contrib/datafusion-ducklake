@@ -1550,6 +1550,22 @@ pub(crate) async fn catalog_state(pool: &SqlitePool) -> Result<CatalogState> {
     classify(&rows, &SINGLE_CATALOG)
 }
 
+/// A row of `snapshot_id`, `snapshot_time` and `schema_version`.
+fn snapshot_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<SnapshotMetadata> {
+    let snapshot_id: i64 = row.try_get(0)?;
+    // The stored text carries the UTC offset of the session
+    // that wrote it, or none in a catalog before layout
+    // version 3; either is listed as its UTC time.
+    let stored: Option<String> = row.try_get(1)?;
+    let timestamp_str = stored.map(crate::metadata_provider::listed_snapshot_time);
+
+    Ok(SnapshotMetadata {
+        snapshot_id,
+        timestamp: timestamp_str,
+        schema_version: row.try_get(2)?,
+    })
+}
+
 impl MetadataProvider for SqliteMetadataProvider {
     /// One pooled connection inside `BEGIN`: SQLite fixes a read
     /// transaction's snapshot at its first read. In WAL mode a writer commits
@@ -1739,21 +1755,25 @@ impl MetadataProvider for SqliteMetadataProvider {
             .await?;
 
             rows.into_iter()
-                .map(|row| {
-                    let snapshot_id: i64 = row.try_get(0)?;
-                    // The stored text carries the UTC offset of the session
-                    // that wrote it, or none in a catalog before layout
-                    // version 3; either is listed as its UTC time.
-                    let stored: Option<String> = row.try_get(1)?;
-                    let timestamp_str = stored.map(crate::metadata_provider::listed_snapshot_time);
-
-                    Ok(SnapshotMetadata {
-                        snapshot_id,
-                        timestamp: timestamp_str,
-                        schema_version: row.try_get(2)?,
-                    })
-                })
+                .map(|row| snapshot_from_row(&row))
                 .collect()
+        })
+    }
+
+    fn first_snapshot_from(&self, snapshot: i64) -> Result<Option<SnapshotMetadata>> {
+        block_on(async {
+            sqlx::query(
+                "SELECT s.snapshot_id, CAST(s.snapshot_time AS TEXT), s.schema_version
+                 FROM ducklake_snapshot s
+                 WHERE s.snapshot_id >= ?
+                 ORDER BY s.snapshot_id
+                 LIMIT 1",
+            )
+            .bind(snapshot)
+            .fetch_optional(&mut *self.connection().await?)
+            .await?
+            .map(|row| snapshot_from_row(&row))
+            .transpose()
         })
     }
 
