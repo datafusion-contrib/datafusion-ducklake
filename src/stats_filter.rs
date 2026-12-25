@@ -50,6 +50,8 @@
 //! 13. Only a conjunct on one bare column is lowered; a disjunction over
 //!     several columns and a struct field are left to in-memory pruning.
 //! 14. The dialect decides CTE materialization.
+//! 15. A disjunction is rendered as a balanced tree of `OR`s, and not at all past
+//!     the dialect's branch limit ([`StatsSqlDialect::max_or_branches`]).
 //!
 //! Keep this list and the doc page exhaustive: a missing entry is worse than no
 //! list.
@@ -65,6 +67,7 @@ use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_expr::expressions::{
     BinaryExpr, CastExpr, Column, InListExpr, IsNotNullExpr, IsNullExpr, Literal,
 };
+use datafusion::physical_expr::utils::split_disjunction;
 
 use crate::metadata_provider::DuckLakeTableColumn;
 use crate::stats_encode;
@@ -521,6 +524,12 @@ pub trait StatsSqlDialect {
     /// dialect opts in by naming the spelling its engine accepts.
     fn cte_materialization(&self) -> &'static str {
         ""
+    }
+
+    /// The most branches a disjunction may have. A longer one is not rendered,
+    /// like a branch the dialect declines. The default sets no limit.
+    fn max_or_branches(&self) -> usize {
+        usize::MAX
     }
 
     /// SQL true only of text that is an integer spelled the one way
@@ -1100,11 +1109,14 @@ fn render_expr(expr: &StatsExpr, ctx: &RenderContext<'_>) -> Option<String> {
             (!parts.is_empty()).then(|| parts.join(" AND "))
         },
         StatsExpr::Or(children) => {
+            if children.len() > ctx.dialect.max_or_branches() {
+                return None;
+            }
             let mut parts = Vec::with_capacity(children.len());
             for child in children {
                 parts.push(format!("({})", render_expr(child, ctx)?));
             }
-            (!parts.is_empty()).then(|| parts.join(" OR "))
+            (!parts.is_empty()).then(|| balanced_or(&parts))
         },
         StatsExpr::LiteralWithinBounds(literal) => {
             let min = literal.render_stat(StatKind::MinValue, ctx)?;
@@ -1155,6 +1167,17 @@ fn render_expr(expr: &StatsExpr, ctx: &RenderContext<'_>) -> Option<String> {
                 .boolean_is_not_false(&ctx.qualify(StatKind::ContainsNan)),
         ),
     }
+}
+
+/// Join `parts` with `OR` as a balanced tree. SQLite parses `a OR b OR c` one
+/// level deeper per branch and refuses an expression deeper than 1,000 levels,
+/// which would cost a long `IN` list its whole filter.
+fn balanced_or(parts: &[String]) -> String {
+    if parts.len() <= 2 {
+        return parts.join(" OR ");
+    }
+    let (left, right) = parts.split_at(parts.len() / 2);
+    format!("({}) OR ({})", balanced_or(left), balanced_or(right))
 }
 
 /// One column's contribution while lowering is still in progress.
@@ -1416,10 +1439,11 @@ fn lower_node(
             },
             Operator::Or => {
                 // A missing branch would prune files that branch admits, so the
-                // whole disjunction is abandoned.
+                // whole disjunction is abandoned. A chain is lowered flat, so
+                // its length does not become the depth of the SQL.
                 let mut parts = Vec::new();
                 let mut stats = BTreeSet::new();
-                for child in [binary.left(), binary.right()] {
+                for child in split_disjunction(expr) {
                     let mut child_stats = BTreeSet::new();
                     parts.push(lower_node(
                         child,
@@ -3977,6 +4001,37 @@ mod tests {
                 between(3),
                 between(4),
                 between(5),
+            )
+        );
+    }
+
+    #[test]
+    fn a_chain_of_ors_renders_as_a_balanced_tree() {
+        let table = ints();
+        let a = table.column("a");
+        let predicate = (1..=6)
+            .map(|value: i32| bin(Arc::clone(&a), Operator::Eq, lit(value)))
+            .reduce(|left, right| bin(left, Operator::Or, right))
+            .unwrap();
+        let between = |value: i32| {
+            format!(
+                "{value} BETWEEN TRY_CAST(col_1_stats.min_value AS INTEGER) AND \
+                 TRY_CAST(col_1_stats.max_value AS INTEGER)"
+            )
+        };
+        assert_eq!(
+            table.sql(&predicate),
+            format!(
+                "((col_1_stats.data_file_id IS NULL OR \
+                 ((col_1_stats.value_count IS NULL OR col_1_stats.value_count > 0) AND \
+                 (col_1_stats.min_value IS NULL OR col_1_stats.max_value IS NULL OR \
+                 ((({})) OR (({}) OR ({}))) OR ((({})) OR (({}) OR ({}))))))) IS NOT FALSE",
+                between(1),
+                between(2),
+                between(3),
+                between(4),
+                between(5),
+                between(6),
             )
         );
     }

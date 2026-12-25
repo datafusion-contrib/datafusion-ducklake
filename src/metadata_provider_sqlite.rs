@@ -850,6 +850,12 @@ struct SqliteStatsDialect {
 }
 
 impl StatsSqlDialect for SqliteStatsDialect {
+    /// The time to prepare a statement grows faster than linearly with the
+    /// branches of a disjunction, such as an `IN` list.
+    fn max_or_branches(&self) -> usize {
+        10_000
+    }
+
     /// `AS MATERIALIZED` arrived in SQLite 3.35, and it is what stops the
     /// round-trip guard below being re-run once per comparison per file: a CTE
     /// referenced once is otherwise flattened into the join.
@@ -1516,6 +1522,7 @@ impl SqliteMetadataProvider {
         snapshot_id: i64,
         after_data_file_id: Option<i64>,
         limit: i64,
+        persistent: bool,
     ) -> Result<Vec<SqliteRow>> {
         Ok(sqlx::query(AssertSqlSafe(sql))
             .bind(table_id)
@@ -1526,6 +1533,7 @@ impl SqliteMetadataProvider {
             .bind(snapshot_id)
             .bind(after_data_file_id.unwrap_or(i64::MIN))
             .bind(limit)
+            .persistent(persistent)
             .fetch_all(&mut *self.connection().await?)
             .await?)
     }
@@ -2302,6 +2310,9 @@ impl MetadataProvider for SqliteMetadataProvider {
                     snapshot_id,
                     after_data_file_id,
                     limit,
+                    // A filter's values are written into the SQL: not one for
+                    // the connection's statement cache.
+                    filter_sql.is_none(),
                 )
                 .await
             {
@@ -2319,6 +2330,7 @@ impl MetadataProvider for SqliteMetadataProvider {
                         snapshot_id,
                         after_data_file_id,
                         limit,
+                        true,
                     )
                     .await?
                 },

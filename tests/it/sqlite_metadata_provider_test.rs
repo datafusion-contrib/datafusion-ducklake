@@ -26,7 +26,7 @@ use arrow::datatypes::{DataType, Field, Schema};
 use datafusion::common::ScalarValue;
 use datafusion::logical_expr::Operator;
 use datafusion::physical_expr::PhysicalExpr;
-use datafusion::physical_expr::expressions::{BinaryExpr, Column as PhysColumn, lit};
+use datafusion::physical_expr::expressions::{BinaryExpr, Column as PhysColumn, in_list, lit};
 use datafusion::prelude::*;
 #[cfg(feature = "metadata-duckdb")]
 use datafusion_ducklake::DuckdbMetadataProvider;
@@ -35,7 +35,9 @@ use datafusion_ducklake::stats_filter::{StatsFilter, lower_predicate};
 use datafusion_ducklake::{
     DuckLakeCatalog, SqliteMetadataProvider, metadata_provider::MetadataProvider,
 };
-use sqlx::SqlitePool;
+use rstest::rstest;
+use sqlx::sqlite::SqlitePoolOptions;
+use sqlx::{Connection, SqlitePool};
 use std::sync::Arc;
 #[cfg(feature = "metadata-duckdb")]
 use tempfile::TempDir;
@@ -1384,12 +1386,23 @@ async fn insert_column_stats(
     min_value: Option<&str>,
     max_value: Option<&str>,
 ) -> anyhow::Result<()> {
+    insert_stats_for_column(provider, 7, data_file_id, min_value, max_value).await
+}
+
+async fn insert_stats_for_column(
+    provider: &SqliteMetadataProvider,
+    column_id: i64,
+    data_file_id: i64,
+    min_value: Option<&str>,
+    max_value: Option<&str>,
+) -> anyhow::Result<()> {
     sqlx::query(
         "INSERT INTO ducklake_file_column_stats
              (data_file_id, table_id, column_id, value_count, null_count, min_value, max_value)
-         VALUES (?, 1, 7, 10, 0, ?, ?)",
+         VALUES (?, 1, ?, 10, 0, ?, ?)",
     )
     .bind(data_file_id)
+    .bind(column_id)
     .bind(min_value)
     .bind(max_value)
     .execute(&provider.pool)
@@ -1402,9 +1415,18 @@ fn int32_filter(operator: Operator, value: i32) -> StatsFilter {
     let column = Arc::new(PhysColumn::new("a", 0)) as Arc<dyn PhysicalExpr>;
     let predicate =
         Arc::new(BinaryExpr::new(column, operator, lit(value))) as Arc<dyn PhysicalExpr>;
-    let schema = Schema::new(vec![Field::new("a", DataType::Int32, true)]);
+    lower_int32(&predicate)
+}
+
+/// Lower a predicate on the same column.
+fn lower_int32(predicate: &Arc<dyn PhysicalExpr>) -> StatsFilter {
     let columns = vec![DuckLakeTableColumn::new(7, "a".to_string(), "int32".to_string(), true)];
-    lower_predicate(&predicate, &schema, &columns).expect("predicate lowers to a statistics filter")
+    lower_predicate(predicate, &int32_schema(), &columns)
+        .expect("predicate lowers to a statistics filter")
+}
+
+fn int32_schema() -> Schema {
+    Schema::new(vec![Field::new("a", DataType::Int32, true)])
 }
 
 fn file_ids(files: &[datafusion_ducklake::metadata_provider::DuckLakeFileMetadata]) -> Vec<i64> {
@@ -1437,6 +1459,161 @@ async fn filtered_file_page_prunes_by_statistics() {
         .get_table_file_metadata_page(1, 1, None, 100)
         .expect("unfiltered page");
     assert_eq!(file_ids(&unfiltered), vec![1, 2, 3]);
+}
+
+/// SQLite refuses an expression nested deeper than 1,000 levels, and the listing
+/// then falls back to every file. File 2 lies between two listed values, so only
+/// a listing that ran the filter drops it.
+#[rstest]
+#[case::one(1, false)]
+#[case::short(32, false)]
+#[case::short_or_chain(32, true)]
+#[case::past_the_depth_limit(1_001, false)]
+#[case::past_the_depth_limit_or_chain(1_001, true)]
+#[case::long(5_000, false)]
+#[tokio::test(flavor = "multi_thread")]
+async fn filtered_file_page_prunes_by_a_list_of_values(
+    #[case] values: i32,
+    #[case] or_chain: bool,
+) {
+    let provider = create_provider_with_file_stats().await.unwrap();
+    let last = (values * 10).to_string();
+    insert_column_stats(&provider, 1, Some("5"), Some("10"))
+        .await
+        .unwrap();
+    insert_column_stats(&provider, 2, Some("11"), Some("19"))
+        .await
+        .unwrap();
+    insert_column_stats(&provider, 3, Some(&last), Some(&last))
+        .await
+        .unwrap();
+
+    let column = Arc::new(PhysColumn::new("a", 0)) as Arc<dyn PhysicalExpr>;
+    let listed = (1..=values).map(|value| lit(value * 10));
+    let predicate = if or_chain {
+        listed
+            .map(|value| {
+                Arc::new(BinaryExpr::new(Arc::clone(&column), Operator::Eq, value))
+                    as Arc<dyn PhysicalExpr>
+            })
+            .reduce(|left, right| Arc::new(BinaryExpr::new(left, Operator::Or, right)))
+            .unwrap()
+    } else {
+        in_list(column, listed.collect(), &false, &int32_schema()).unwrap()
+    };
+
+    let filtered = provider
+        .get_table_file_metadata_page_filtered(1, 1, None, 100, Some(&lower_int32(&predicate)))
+        .expect("filtered page");
+    assert_eq!(file_ids(&filtered), vec![1, 3]);
+}
+
+/// A disjunction of more than 10,000 branches is left out, and every other
+/// condition still prunes. `b` rules out file 2, the range on `a` rules out file
+/// 4, and only the list on `a` rules out file 3.
+#[rstest]
+#[case::at_the_limit(10_000, vec![1])]
+#[case::past_the_limit(10_001, vec![1, 3])]
+#[tokio::test(flavor = "multi_thread")]
+async fn filtered_file_page_leaves_out_a_disjunction_past_the_branch_limit(
+    #[case] values: i32,
+    #[case] kept: Vec<i64>,
+) {
+    let provider = create_provider_with_file_stats().await.unwrap();
+    sqlx::query(
+        "INSERT INTO ducklake_data_file
+             (data_file_id, table_id, path, path_is_relative, file_size_bytes,
+              record_count, row_id_start, begin_snapshot)
+         VALUES (4, 1, 'file4.parquet', 0, 1000, 10, 0, 1)",
+    )
+    .execute(&provider.pool)
+    .await
+    .unwrap();
+    for (data_file_id, a_min, a_max, b) in
+        [(1, "5", "10", "1"), (2, "5", "10", "2"), (3, "11", "19", "1"), (4, "2000", "2000", "1")]
+    {
+        insert_column_stats(&provider, data_file_id, Some(a_min), Some(a_max))
+            .await
+            .unwrap();
+        insert_stats_for_column(&provider, 8, data_file_id, Some(b), Some(b))
+            .await
+            .unwrap();
+    }
+
+    let schema = Schema::new(vec![
+        Field::new("a", DataType::Int32, true),
+        Field::new("b", DataType::Int32, true),
+    ]);
+    let columns = vec![
+        DuckLakeTableColumn::new(7, "a".to_string(), "int32".to_string(), true),
+        DuckLakeTableColumn::new(8, "b".to_string(), "int32".to_string(), true),
+    ];
+    let a = Arc::new(PhysColumn::new("a", 0)) as Arc<dyn PhysicalExpr>;
+    let listed = (1..=values).map(|value| lit(value * 10)).collect();
+    let conjuncts = [
+        in_list(Arc::clone(&a), listed, &false, &schema).unwrap(),
+        Arc::new(BinaryExpr::new(a, Operator::Lt, lit(1_000))),
+        Arc::new(BinaryExpr::new(
+            Arc::new(PhysColumn::new("b", 1)),
+            Operator::Eq,
+            lit(1),
+        )),
+    ];
+    let predicate = datafusion::physical_expr::conjunction(conjuncts);
+    let filter = lower_predicate(&predicate, &schema, &columns).unwrap();
+
+    let filtered = provider
+        .get_table_file_metadata_page_filtered(1, 1, None, 100, Some(&filter))
+        .expect("filtered page");
+    assert_eq!(file_ids(&filtered), kept);
+}
+
+/// A filtered listing writes the filter's values into its SQL, so a new filter
+/// adds nothing to the connection's statement cache. The unfiltered listing
+/// adds its page, statistics, and partition value statements.
+#[tokio::test(flavor = "multi_thread")]
+async fn filtered_file_page_leaves_the_statement_cache_alone() {
+    let provider = create_provider_with_file_stats().await.unwrap();
+    for (data_file_id, min, max) in [(1, "0", "10"), (2, "100", "200"), (3, "300", "400")] {
+        insert_column_stats(&provider, data_file_id, Some(min), Some(max))
+            .await
+            .unwrap();
+    }
+    let options = provider.pool.connect_options().as_ref().clone();
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(options)
+        .await
+        .unwrap();
+    let provider = SqliteMetadataProvider::from_pool(pool);
+    let listed = |filter: Option<StatsFilter>| {
+        file_ids(
+            &provider
+                .get_table_file_metadata_page_filtered(1, 1, None, 100, filter.as_ref())
+                .expect("file page"),
+        )
+    };
+    let cached = async || {
+        provider
+            .pool
+            .acquire()
+            .await
+            .unwrap()
+            .cached_statements_size()
+    };
+
+    let first = listed(Some(int32_filter(Operator::Gt, 50)));
+    let warm = cached().await;
+    let second = listed(Some(int32_filter(Operator::Gt, 250)));
+    let after_filtered = cached().await;
+    let unfiltered = listed(None);
+    let after_unfiltered = cached().await;
+
+    assert_eq!(first, vec![2, 3]);
+    assert_eq!(second, vec![3]);
+    assert_eq!(unfiltered, vec![1, 2, 3]);
+    assert_eq!(after_filtered, warm);
+    assert_eq!(after_unfiltered, warm + 3);
 }
 
 /// The pruning happens inside the query, before `LIMIT`. A page whose first
