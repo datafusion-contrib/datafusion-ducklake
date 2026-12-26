@@ -255,7 +255,7 @@ async fn a_new_store_has_the_ducklake_1_1_shape() {
             ("version".to_string(), "1.1".to_string()),
             (
                 "datafusion_ducklake_multicatalog_version".to_string(),
-                "3".to_string()
+                "4".to_string()
             ),
             (
                 "datafusion_ducklake_multicatalog_min_version".to_string(),
@@ -930,7 +930,7 @@ async fn an_interrupted_migration_is_completed_by_the_next() {
     assert_eq!(layouts(&pool).await, (0, total));
     let recorded = version_rows(&pool).await;
     assert_eq!(recorded["version"], "1.1");
-    assert_eq!(recorded["datafusion_ducklake_multicatalog_version"], "3");
+    assert_eq!(recorded["datafusion_ducklake_multicatalog_version"], "4");
     assert_eq!(
         recorded["datafusion_ducklake_multicatalog_min_version"],
         "3"

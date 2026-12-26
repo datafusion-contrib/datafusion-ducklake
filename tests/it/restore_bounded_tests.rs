@@ -326,6 +326,7 @@ async fn histories(options: &RestoreOptions) -> Vec<(String, Lake)> {
                     delete_threshold: 0.0,
                     data_file_ids: None,
                     sort: None,
+                    target_file_size: None,
                 },
             )
             .await

@@ -300,6 +300,13 @@ const SQL_CREATE_TABLES: &[&str] = &[
     )"#,
 ];
 
+/// Every commit that deletes from or compacts a data file, and every flush of
+/// inlined deletions, finds the file's delete files by `data_file_id`;
+/// unindexed, each reads the delete files of every table in the catalog.
+const SQL_CREATE_DELETE_FILE_INDEX: &str =
+    "CREATE INDEX IF NOT EXISTS idx_ducklake_delete_file_data_file
+    ON ducklake_delete_file (data_file_id)";
+
 /// The catalog tables official DuckDB inserts into by position, with their
 /// columns, keys and order as official has them. Schema and table ids default
 /// from an identity sequence, which a release before 0.10 takes them from,
@@ -1098,6 +1105,8 @@ async fn upgrade_and_stamp(pool: &PgPool, create: Option<DuckLakeFormat>) -> Res
                 .await?;
         }
     }
+    // After its table, which the loop above creates.
+    create_missing(&mut tx, SQL_CREATE_DELETE_FILE_INDEX).await?;
     // A catalog created elsewhere may have `changes_made` NOT NULL, but the
     // row is seeded NULL and filled in at commit.
     let changes_not_null: bool = sqlx::query_scalar(
@@ -1265,22 +1274,29 @@ async fn relation_exists(conn: &mut sqlx::PgConnection, name: &str) -> Result<bo
 /// dropped and built again.
 async fn create_missing_tables(conn: &mut sqlx::PgConnection) -> Result<()> {
     for ddl in SQL_CREATE_TABLES {
-        let name = created_name(ddl);
-        let invalid: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM pg_index
-                            WHERE indexrelid = to_regclass($1) AND NOT indisvalid)",
-        )
-        .bind(name)
-        .fetch_one(&mut *conn)
-        .await?;
-        if invalid {
-            sqlx::query(AssertSqlSafe(format!("DROP INDEX {name}")))
-                .execute(&mut *conn)
-                .await?;
-        }
-        if invalid || !relation_exists(conn, name).await? {
-            sqlx::query(*ddl).execute(&mut *conn).await?;
-        }
+        create_missing(conn, ddl).await?;
+    }
+    Ok(())
+}
+
+/// Run `ddl`, one table or index as in [`create_missing_tables`], if the
+/// catalog lacks what it creates or holds it as an invalid index.
+async fn create_missing(conn: &mut sqlx::PgConnection, ddl: &'static str) -> Result<()> {
+    let name = created_name(ddl);
+    let invalid: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM pg_index
+                        WHERE indexrelid = to_regclass($1) AND NOT indisvalid)",
+    )
+    .bind(name)
+    .fetch_one(&mut *conn)
+    .await?;
+    if invalid {
+        sqlx::query(AssertSqlSafe(format!("DROP INDEX {name}")))
+            .execute(&mut *conn)
+            .await?;
+    }
+    if invalid || !relation_exists(conn, name).await? {
+        sqlx::query(ddl).execute(&mut *conn).await?;
     }
     Ok(())
 }

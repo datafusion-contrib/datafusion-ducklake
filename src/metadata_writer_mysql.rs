@@ -1704,6 +1704,43 @@ async fn add_official_columns(pool: &MySqlPool) -> Result<()> {
     add_missing_positional_columns(pool).await
 }
 
+/// Create `index` on `table (columns)` unless the table has it.
+///
+/// Check-then-create races another process running the same bootstrap, and the
+/// loser gets ER_DUP_KEYNAME. Re-probe on failure and accept an index that is
+/// now there, exactly as `create_mysql_physical_indexes` does; a real failure
+/// still surfaces.
+async fn create_index_if_missing(
+    pool: &MySqlPool,
+    table: &str,
+    index: &str,
+    columns: &str,
+) -> Result<()> {
+    let exists = async || -> Result<bool> {
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM information_schema.statistics
+             WHERE table_schema = DATABASE() AND table_name = ? AND index_name = ?",
+        )
+        .bind(table)
+        .bind(index)
+        .fetch_one(pool)
+        .await?;
+        Ok(count > 0)
+    };
+    if exists().await? {
+        return Ok(());
+    }
+    let created = sqlx::query(AssertSqlSafe(format!(
+        "CREATE INDEX {index} ON {table} ({columns})"
+    )))
+    .execute(pool)
+    .await;
+    match created {
+        Err(error) if !exists().await? => Err(error.into()),
+        _ => Ok(()),
+    }
+}
+
 /// Add each of [`POSITIONAL_TABLES`]' columns a catalog that predates it lacks,
 /// last, as a release before 0.10, which names the columns it writes, still
 /// writes the table.
@@ -5950,44 +5987,31 @@ impl MetadataWriter for MySqlMetadataWriter {
                 &FileChanges::of_compaction(sources),
             )
             .await?;
-            for source in sources {
-                let live: Option<i64> = sqlx::query_scalar(
-                    "SELECT 1 FROM ducklake_data_file
-                     WHERE data_file_id = ? AND table_id = ? AND end_snapshot IS NULL",
-                )
-                .bind(source.data_file_id)
-                .bind(table_id)
-                .fetch_optional(&mut *tx)
-                .await?;
-                if live.is_none() {
-                    return Err(crate::DuckLakeError::Conflict(format!(
-                        "compaction of table {table_id} could not commit: source data file {} is \
-                         no longer live since snapshot {base_snapshot}; re-open the catalog and \
-                         re-plan",
-                        source.data_file_id
-                    )));
-                }
-                let current_delete: Option<i64> = sqlx::query_scalar(
-                    "SELECT delete_file_id FROM ducklake_delete_file
-                     WHERE data_file_id = ? AND end_snapshot IS NULL",
-                )
-                .bind(source.data_file_id)
-                .fetch_optional(&mut *tx)
-                .await?;
-                if current_delete != source.delete_file_id {
-                    return Err(crate::DuckLakeError::Conflict(format!(
-                        "compaction of table {table_id} could not commit: the live delete file \
-                         of source data file {} changed from {:?} to {current_delete:?} since \
-                         snapshot {base_snapshot}; re-open the catalog and re-plan",
-                        source.data_file_id, source.delete_file_id
-                    )));
-                }
-            }
             let source_ids = sources
                 .iter()
                 .map(|source| source.data_file_id)
                 .collect::<Vec<_>>();
             let source_ids = id_list(&source_ids);
+            let live: Vec<i64> = sqlx::query_scalar(AssertSqlSafe(format!(
+                "SELECT data_file_id FROM ducklake_data_file
+                 WHERE table_id = ? AND end_snapshot IS NULL AND data_file_id IN ({source_ids})"
+            )))
+            .bind(table_id)
+            .fetch_all(&mut *tx)
+            .await?;
+            let live_deletes: Vec<(i64, i64)> = sqlx::query_as(AssertSqlSafe(format!(
+                "SELECT data_file_id, delete_file_id FROM ducklake_delete_file
+                 WHERE end_snapshot IS NULL AND data_file_id IN ({source_ids})"
+            )))
+            .fetch_all(&mut *tx)
+            .await?;
+            crate::metadata_writer::check_compaction_sources(
+                table_id,
+                base_snapshot,
+                sources,
+                &live,
+                &live_deletes,
+            )?;
             match retirement {
                 SourceRetirement::Remove => {
                     for query in [
@@ -7852,40 +7876,23 @@ async fn upgrade_and_stamp(pool: &MySqlPool, create: Option<DuckLakeFormat>) -> 
     // exactly as the column upgrades above do. Both columns are
     // fixed-width deliberately — `partition_value` is TEXT, which MySQL
     // cannot index without a prefix length at all.
-    let has_partition_value_index: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM information_schema.statistics \
-         WHERE table_schema = DATABASE() \
-           AND table_name = 'ducklake_file_partition_value' \
-           AND index_name = 'idx_file_partition_value_table_key'",
+    create_index_if_missing(
+        pool,
+        "ducklake_file_partition_value",
+        "idx_file_partition_value_table_key",
+        "table_id, partition_key_index",
     )
-    .fetch_one(pool)
     .await?;
-    if has_partition_value_index == 0 {
-        // Check-then-create races another process running the same
-        // bootstrap, and the loser gets ER_DUP_KEYNAME. Re-probe on
-        // failure and accept an index that is now there, exactly as
-        // `create_mysql_physical_indexes` does; a real failure still
-        // surfaces.
-        let created = sqlx::query(
-            "CREATE INDEX idx_file_partition_value_table_key \
-             ON ducklake_file_partition_value (table_id, partition_key_index)",
-        )
-        .execute(pool)
-        .await;
-        if let Err(error) = created {
-            let now_exists: i64 = sqlx::query_scalar(
-                "SELECT COUNT(*) FROM information_schema.statistics \
-                 WHERE table_schema = DATABASE() \
-                   AND table_name = 'ducklake_file_partition_value' \
-                   AND index_name = 'idx_file_partition_value_table_key'",
-            )
-            .fetch_one(pool)
-            .await?;
-            if now_exists == 0 {
-                return Err(error.into());
-            }
-        }
-    }
+    // Every commit that deletes from or compacts a data file, and every flush of
+    // inlined deletions, finds the file's delete files by `data_file_id`;
+    // unindexed, each reads the delete files of every table in the catalog.
+    create_index_if_missing(
+        pool,
+        "ducklake_delete_file",
+        "idx_ducklake_delete_file_data_file",
+        "data_file_id",
+    )
+    .await?;
     // Upgrade a pre-existing catalog to carry ducklake_data_file.partition_id.
     // MySQL has no `ADD COLUMN IF NOT EXISTS`, so probe information_schema first
     // (idempotent, lossless — NULL means "not partitioned").
