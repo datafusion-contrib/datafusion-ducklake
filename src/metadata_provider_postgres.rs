@@ -78,6 +78,11 @@ async fn read_postgres_inlined_table(
     let rows = bind_inlined_values(sqlx::query(AssertSqlSafe(read.sql.as_str())), &read.binds)
         .fetch_all(&mut *connection)
         .await?;
+    if shape == InlinedReadShape::Flush && !rows.is_empty() {
+        read.decoder
+            .mapping
+            .require_every_column_read(table, &read.present, &read.system)?;
+    }
     read.decoder.decode(&rows)
 }
 
@@ -86,6 +91,9 @@ async fn read_postgres_inlined_table(
 struct PostgresInlinedRead {
     sql: String,
     binds: Vec<InlinedSqlBind>,
+    // The table's columns, and which of them are its system columns.
+    present: std::collections::HashSet<String>,
+    system: crate::metadata_provider::InlinedSystemColumns,
     decoder: PostgresInlinedDecoder,
 }
 
@@ -246,6 +254,8 @@ async fn prepare_postgres_inlined_read(
     Ok(PostgresInlinedRead {
         sql,
         binds,
+        present,
+        system,
         decoder: PostgresInlinedDecoder {
             table: table.to_string(),
             columns: columns.to_vec(),

@@ -61,6 +61,7 @@ mod inlined_spec_1_1_tests;
 mod inlined_storage_reclaim_tests;
 mod inlined_table_eligibility_tests;
 mod inlined_temporal_extremes_tests;
+mod inlined_unledgered_version_tests;
 mod inlining_abstraction_tests;
 mod inlining_fuzz_tests;
 mod inlining_parity_tests;

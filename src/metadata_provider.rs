@@ -1933,8 +1933,10 @@ pub(crate) fn text_literal(text: &str, backslash_escapes: bool) -> String {
 /// schema version: a scan of a snapshot of that version reads the version's
 /// columns, and only an uncached older version reads the table's first
 /// columns, which its inlined table may not hold. This reads the version's
-/// columns always: the first snapshot of the table's life with that
-/// `schema_version`, else the table's `begin_snapshot`.
+/// columns always: the first live snapshot of the table's life with that
+/// `schema_version`, else the table's last ledger row below that version (each
+/// change of a table's columns records one, and expiry keeps them), else the
+/// table's `begin_snapshot`.
 pub(crate) fn inlined_version_snapshot_sql(
     inlined_data_table: &str,
     lookup: impl Into<InlinedVersionLookup>,
@@ -1974,6 +1976,19 @@ pub(crate) fn inlined_version_snapshot_sql(
           WHERE r.table_name = {name} AND s.snapshot_id >= {table_begin}{scope})",
         scope = catalog_snapshots("s.snapshot_id"),
     );
+    let mut fallbacks = vec![version_begin.as_str()];
+    let last_change = format!(
+        "(SELECT MAX(sv.begin_snapshot) \
+          FROM ducklake_inlined_data_tables r \
+          JOIN ducklake_schema_versions sv \
+            ON sv.table_id = r.table_id AND sv.schema_version < r.schema_version \
+          WHERE r.table_name = {name})"
+    );
+    if ledger == SchemaVersionLedger::PerTable {
+        fallbacks.push(&last_change);
+    }
+    fallbacks.push(&table_begin);
+    let fallbacks = fallbacks.join(", ");
     let ledger_join = match ledger {
         SchemaVersionLedger::PerTable => {
             "sv.table_id = r.table_id AND sv.schema_version = r.schema_version".to_string()
@@ -1983,7 +1998,7 @@ pub(crate) fn inlined_version_snapshot_sql(
             catalog_snapshots("sv.begin_snapshot")
         ),
         SchemaVersionLedger::Absent => {
-            return format!("COALESCE({version_begin}, {table_begin})");
+            return format!("COALESCE({fallbacks})");
         },
     };
     format!(
@@ -1992,8 +2007,7 @@ pub(crate) fn inlined_version_snapshot_sql(
             FROM ducklake_inlined_data_tables r \
             JOIN ducklake_schema_versions sv ON {ledger_join} \
             WHERE r.table_name = {name}), \
-           {version_begin}, \
-           {table_begin})"
+           {fallbacks})"
     )
 }
 
@@ -2183,6 +2197,37 @@ impl InlinedColumnMapping {
     /// The physical column holding `columns[index]`, if the table has it.
     pub(crate) fn physical(&self, index: usize) -> Option<&str> {
         self.physical[index].as_deref()
+    }
+
+    /// Refuses a flush of the inlined table `table` that would not read every
+    /// data column the table holds (`present`, its `system` columns included):
+    /// the flush deletes the rows it wrote, and with them the unread values.
+    pub(crate) fn require_every_column_read(
+        &self,
+        table: &str,
+        present: &HashSet<String>,
+        system: &InlinedSystemColumns,
+    ) -> Result<()> {
+        let mut unread: Vec<&str> = present
+            .iter()
+            .map(String::as_str)
+            .filter(|name| {
+                ![system.row_id, system.begin_snapshot, system.end_snapshot].contains(name)
+                    && !self
+                        .physical
+                        .iter()
+                        .any(|read| read.as_deref() == Some(*name))
+            })
+            .collect();
+        if unread.is_empty() {
+            return Ok(());
+        }
+        unread.sort_unstable();
+        Err(DuckLakeError::Internal(format!(
+            "cannot flush {table}: the catalog records no column for its {}, whose values the \
+             flush would delete",
+            unread.join(", ")
+        )))
     }
 
     /// The catalog names of the columns the table holds — the set the inlined

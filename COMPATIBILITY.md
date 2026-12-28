@@ -701,6 +701,8 @@ Differences from official:
 - Arrow 59 cannot write `Interval(MonthDayNano)` to Parquet, so a catalog holding
   such inlined values fails the flush with an `Unsupported` error and keeps its
   rows inlined.
+- A flush fails, and keeps the rows inlined, when an inlined data table holds a column
+  that the catalog does not record for the table's schema version.
 
 `DuckLakeCatalog::checkpoint` runs official `CHECKPOINT`'s six phases in its order
 (`ducklake_checkpoint.cpp`), each committing before the next begins: flush; snapshot expiry
@@ -1502,7 +1504,9 @@ catalog or stored in Parquet; each handles both as official DuckLake's SQL does.
   include inlined rows with their stable row ids. Inlined rows resolve columns by
   column id against the schema version their inlined table was registered for
   (`ducklake_inlined_data_tables.schema_version` in `ducklake_schema_versions`,
-  else the table's creation, as official's `GetBeginSnapshotForSchemaVersion`), so
+  else the first live snapshot of that version, else the table's last
+  `ducklake_schema_versions` row below it, else the table's creation; official's
+  `GetBeginSnapshotForSchemaVersion` goes from the first to the last), so
   a renamed column reads its old values and a column dropped and re-added under
   one name does not. Lists, structs, and maps inline on SQLite,
   DuckDB, MySQL, and the multicatalog PostgreSQL writer when every field passes
