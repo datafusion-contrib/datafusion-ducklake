@@ -3570,7 +3570,8 @@ impl MetadataProvider for SqliteMetadataProvider {
                     del.file_size_bytes AS delete_file_size,
                     del.footer_size AS delete_footer_size,
                     del.encryption_key AS delete_encryption_key,
-                    del.delete_count
+                    del.delete_count,
+                    data.record_count
                 FROM ducklake_schema s
                 JOIN ducklake_table t ON s.schema_id = t.schema_id
                 JOIN ducklake_data_file data ON t.table_id = data.table_id
@@ -3635,8 +3636,8 @@ impl MetadataProvider for SqliteMetadataProvider {
                             begin_snapshot: None,
                             schema_version: None,
                             partial_max: None,
-                            max_row_count: row.try_get(14)?,
-                            delete_count: None,
+                            max_row_count: row.try_get(15)?,
+                            delete_count: row.try_get(14)?,
                             partition_id: None,
                             partition_values: Vec::new(),
                         },

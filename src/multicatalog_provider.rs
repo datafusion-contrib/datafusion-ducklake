@@ -3152,7 +3152,8 @@ impl MetadataProvider for MulticatalogProvider {
                     del.file_size_bytes AS delete_file_size,
                     del.footer_size AS delete_footer_size,
                     del.encryption_key AS delete_encryption_key,
-                    del.delete_count
+                    del.delete_count,
+                    data.record_count
                 FROM ducklake_schema s
                 JOIN ducklake_catalog_schema_map m ON m.schema_id = s.schema_id
                 JOIN ducklake_table t ON s.schema_id = t.schema_id
@@ -3218,8 +3219,8 @@ impl MetadataProvider for MulticatalogProvider {
                             begin_snapshot: None,
                             schema_version: None,
                             partial_max: None,
-                            max_row_count: row.try_get(14)?,
-                            delete_count: None,
+                            max_row_count: row.try_get(15)?,
+                            delete_count: row.try_get(14)?,
                             partition_id: None,
                             partition_values: Vec::new(),
                         },

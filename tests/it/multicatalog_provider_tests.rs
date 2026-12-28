@@ -406,6 +406,12 @@ async fn list_all_files_bulk_is_catalog_scoped() {
     // mysql_prod sees only orders files visible at snapshot 3 (just one)
     assert!(files_b.iter().all(|f| f.table_name == "orders"));
     assert_eq!(files_b.len(), 1);
+
+    // Each file reports its own row count, with no delete file (#245).
+    for f in files_a.iter().chain(&files_b) {
+        assert_eq!(f.file.max_row_count, Some(3));
+        assert_eq!(f.file.delete_count, None);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
