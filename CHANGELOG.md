@@ -125,9 +125,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- Inlined rows written by releases before DuckLake 1.1 support no longer read, and flush, as NULL
-  in columns added after `CREATE TABLE` once the snapshots of their schema version expire.
-- A flush that would lose a column of an inlined data table fails and keeps the inlined rows.
+- `migrate` records the schema versions of inlined tables that releases before DuckLake 1.1 support
+  left out, whose rows read and flushed as NULL in added columns once snapshots expired. (#493)
+- A flush that would lose a column of an inlined data table fails and keeps the inlined rows. (#493)
 - A retried `DELETE`/`UPDATE` that rewrites delete files backs off before re-dating and rewrites
   them concurrently, as official does, so concurrent commits exhaust its retries far less. (#471)
 - PostgreSQL snapshots are stamped when they commit (`clock_timestamp()`), as official stamps them, so

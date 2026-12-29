@@ -799,6 +799,91 @@ pub(crate) const SQL_FORMAT_1_1_INLINED_SCHEMA_VERSIONS_MULTICATALOG: &str = for
    )"
 );
 
+/// Each inlined data table whose schema version `ducklake_schema_versions` does
+/// not record, of a table altered before that version, with the table's last
+/// recorded snapshot below it and one top-level column the table had there:
+/// `(table_name, table_id, schema_version, begin_snapshot, column_name)`.
+pub(crate) const SQL_UNRECORDED_INLINED_VERSIONS: &str = "
+SELECT inlined.table_name, inlined.table_id, inlined.schema_version, inlined.begin_snapshot,
+       col.column_name
+FROM (
+    SELECT idt.table_name, idt.table_id, idt.schema_version,
+           MAX(sv.begin_snapshot) AS begin_snapshot
+    FROM ducklake_inlined_data_tables idt
+    JOIN ducklake_schema_versions sv
+        ON sv.table_id = idt.table_id AND sv.schema_version < idt.schema_version
+    WHERE NOT EXISTS (
+        SELECT 1 FROM ducklake_schema_versions recorded
+        WHERE recorded.table_id = idt.table_id AND recorded.schema_version = idt.schema_version
+    )
+    GROUP BY idt.table_name, idt.table_id, idt.schema_version
+) inlined
+JOIN ducklake_column col
+    ON col.table_id = inlined.table_id AND col.parent_column IS NULL
+   AND col.begin_snapshot <= inlined.begin_snapshot
+   AND (col.end_snapshot IS NULL OR col.end_snapshot > inlined.begin_snapshot)
+WHERE inlined.begin_snapshot > (
+    SELECT MIN(t.begin_snapshot) FROM ducklake_table t WHERE t.table_id = inlined.table_id
+)";
+
+/// One row of [`SQL_UNRECORDED_INLINED_VERSIONS`].
+pub(crate) type UnrecordedInlinedVersion = (String, i64, i64, i64, String);
+
+/// The migration step that records [`unrecorded_inlined_versions`].
+pub(crate) const RECORD_INLINED_VERSIONS_STEP: &str =
+    "record the schema versions of inlined tables whose commit expired";
+
+/// The `ducklake_schema_versions` rows `(begin_snapshot, schema_version,
+/// table_id)` to add for `unrecorded`: a table's columns do not change between
+/// two rows it has there, so the version began with the columns of the last
+/// one below it. `physical` lists the columns of the inlined data tables, as
+/// `(table_name, column_name)`. A table that does not hold exactly those
+/// columns gets no row, and a warning names it.
+pub(crate) fn unrecorded_inlined_versions(
+    backend: &'static str,
+    unrecorded: Vec<UnrecordedInlinedVersion>,
+    physical: Vec<(String, String)>,
+) -> Vec<(i64, i64, i64)> {
+    use crate::metadata_provider::InlinedSystemColumns;
+    let mut held: HashMap<String, HashSet<String>> = HashMap::new();
+    for (table, column) in physical {
+        held.entry(table).or_default().insert(column);
+    }
+    let mut versions: BTreeMap<(String, i64, i64, i64), HashSet<String>> = BTreeMap::new();
+    for (table, table_id, schema_version, begin_snapshot, column) in unrecorded {
+        versions
+            .entry((table, table_id, schema_version, begin_snapshot))
+            .or_default()
+            .insert(column);
+    }
+    let mut rows = Vec::new();
+    for ((table, table_id, schema_version, begin_snapshot), columns) in versions {
+        let matches = held.get(&table).is_some_and(|held| {
+            [InlinedSystemColumns::PREFIXED, InlinedSystemColumns::UNPREFIXED]
+                .iter()
+                .any(|system| {
+                    let system = [system.row_id, system.begin_snapshot, system.end_snapshot];
+                    held.len() == columns.len() + system.len()
+                        && system.iter().all(|name| held.contains(*name))
+                        && columns.iter().all(|name| held.contains(name))
+                })
+        });
+        if matches {
+            rows.push((begin_snapshot, schema_version, table_id));
+        } else {
+            tracing::warn!(
+                backend,
+                table_id,
+                inlined_table = table,
+                schema_version,
+                "the schema version of an inlined data table is not recorded, and its columns are \
+                 not those of the table's last recorded version; it is left as it is"
+            );
+        }
+    }
+    rows
+}
+
 /// Official's `MigrateRenamedFieldDefaults`: give a renamed struct field the
 /// defaults its row before the rename had, which a release before DuckLake 1.1
 /// dropped. PostgreSQL, SQLite and DuckDB syntax.

@@ -1092,6 +1092,46 @@ async fn connect(
     Ok((pool, lock_path))
 }
 
+/// Record the schema version of each inlined data table that
+/// `ducklake_schema_versions` lacks; see
+/// [`crate::metadata_writer::unrecorded_inlined_versions`]. Idempotent.
+async fn record_inlined_versions(conn: &mut sqlx::SqliteConnection) -> Result<()> {
+    use crate::metadata_writer as shared;
+    let unrecorded: Vec<shared::UnrecordedInlinedVersion> =
+        sqlx::query_as(shared::SQL_UNRECORDED_INLINED_VERSIONS)
+            .fetch_all(&mut *conn)
+            .await?;
+    if unrecorded.is_empty() {
+        return Ok(());
+    }
+    let physical: Vec<(String, String)> = sqlx::query_as(
+        "SELECT idt.table_name, p.name
+         FROM ducklake_inlined_data_tables idt, pragma_table_info(idt.table_name) p",
+    )
+    .fetch_all(&mut *conn)
+    .await?;
+    let rows = shared::unrecorded_inlined_versions(BACKEND, unrecorded, physical);
+    for (begin_snapshot, schema_version, table_id) in &rows {
+        sqlx::query(
+            "INSERT INTO ducklake_schema_versions (begin_snapshot, schema_version, table_id)
+             VALUES (?, ?, ?)",
+        )
+        .bind(begin_snapshot)
+        .bind(schema_version)
+        .bind(table_id)
+        .execute(&mut *conn)
+        .await?;
+    }
+    shared::log_migration_step(
+        BACKEND,
+        "migrate",
+        shared::RECORD_INLINED_VERSIONS_STEP,
+        rows.len() as u64,
+        "rows",
+    );
+    Ok(())
+}
+
 /// Merge the rows of every live table's inlined data tables into the table's
 /// `ducklake_table_column_stats`, which a release before layout version 3
 /// gathered from data files alone, while official trusts them to cover the
@@ -1434,6 +1474,9 @@ async fn upgrade_and_stamp(pool: &SqlitePool, create: Option<DuckLakeFormat>) ->
     fill_snapshot_watermarks(pool).await?;
     migrate_tables_declared_before_layout_3(pool).await?;
     if create.is_none() {
+        let mut tx = pool.begin().await?;
+        record_inlined_versions(&mut tx).await?;
+        tx.commit().await?;
         merge_unrecorded_inlined_stats(pool).await?;
     }
     let mut tx = pool.begin().await?;

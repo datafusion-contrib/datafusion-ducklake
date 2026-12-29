@@ -5,8 +5,9 @@
 //! its inlined data table under a schema version the commit took, without a
 //! ledger row. Once another schema change moved the catalog's version on and
 //! the snapshots of that version expired, only the table's ledger still told
-//! which columns the inlined table holds. This release's writers do not leave
-//! that state, so [`unledgered`] makes it from a catalog they wrote.
+//! which columns the inlined table holds, and `migrate` records the version
+//! from it. This release's writers do not leave that state, so [`unledgered`]
+//! makes it from a catalog they wrote.
 
 #![cfg(feature = "write-sqlite")]
 
@@ -14,7 +15,7 @@ use std::sync::Arc;
 
 use arrow::array::{Int64Array, RecordBatch, StringArray};
 use arrow::datatypes::{DataType, Field, Schema};
-use datafusion_ducklake::DuckLakeWriteOptions;
+use datafusion_ducklake::{DuckLakeError, DuckLakeWriteOptions};
 use sqlx::AssertSqlSafe;
 
 use crate::inlining_abstraction_tests::{Lake, MakeLake, batch, create};
@@ -48,9 +49,34 @@ async fn rows(lake: &Lake) -> Vec<String> {
     rows
 }
 
+/// The statements that register the inlined data table `latest` of table `id`,
+/// written at `inlined_at`, under the unrecorded `version`, as `name`.
+fn unregister(id: i64, latest: &str, name: &str, version: i64, inlined_at: i64) -> [String; 4] {
+    [
+        format!("ALTER TABLE {latest} RENAME TO {name}"),
+        format!("DELETE FROM ducklake_inlined_data_tables WHERE table_id = {id}"),
+        format!("INSERT INTO ducklake_inlined_data_tables VALUES ({id}, '{name}', {version})"),
+        format!(
+            "UPDATE ducklake_snapshot SET schema_version = {version}
+             WHERE snapshot_id = {inlined_at}"
+        ),
+    ]
+}
+
+/// The statements that expire the snapshot `inlined_at` and give the catalog
+/// the layout version before the one that records the inlined versions.
+fn expire(inlined_at: i64) -> [String; 2] {
+    [
+        format!("DELETE FROM ducklake_snapshot WHERE snapshot_id = {inlined_at}"),
+        "UPDATE ducklake_metadata SET value = '3' WHERE value = '4'
+         AND scope IS NULL"
+            .to_string(),
+    ]
+}
+
 /// A table `t` widened by `w`, with the row 2 inlined in a table registered
-/// under a version that neither the ledger nor a live snapshot has. Returns
-/// the inlined table's name.
+/// under a version that neither the ledger nor a live snapshot has, in a
+/// catalog to migrate. Returns the inlined table's name.
 macro_rules! unledgered {
     ($make:expr, $pool:expr) => {{
         let make: MakeLake = $make;
@@ -79,15 +105,7 @@ macro_rules! unledgered {
         .await
         .unwrap();
         let name = format!("ducklake_inlined_data_{id}_{version}");
-        for statement in [
-            format!("ALTER TABLE {latest} RENAME TO {name}"),
-            format!("DELETE FROM ducklake_inlined_data_tables WHERE table_id = {id}"),
-            format!("INSERT INTO ducklake_inlined_data_tables VALUES ({id}, '{name}', {version})"),
-            format!(
-                "UPDATE ducklake_snapshot SET schema_version = {version}
-                 WHERE snapshot_id = {inlined_at}"
-            ),
-        ] {
+        for statement in unregister(id, &latest, &name, version, inlined_at) {
             sqlx::query(AssertSqlSafe(statement))
                 .execute(&pool)
                 .await
@@ -96,22 +114,46 @@ macro_rules! unledgered {
         assert_eq!(rows(&lake).await, ["1,v1,w1", "2,v2,w2"]);
 
         create(&lake, "other").await;
-        // The snapshot's expiry.
-        sqlx::query(AssertSqlSafe(format!(
-            "DELETE FROM ducklake_snapshot WHERE snapshot_id = {inlined_at}"
-        )))
-        .execute(&pool)
-        .await
-        .unwrap();
+        for statement in expire(inlined_at) {
+            sqlx::query(AssertSqlSafe(statement))
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        assert_eq!(rows(&lake).await, ["1,v1,w1", "2,v2,NULL"]);
         (lake, pool, name)
     }};
 }
 
-/// The inlined rows read, and flush, with the columns the table had at its
-/// last ledger row. Guards against NULL in the columns added after `CREATE`.
-macro_rules! reads_and_flushes {
-    ($make:expr, $pool:expr) => {{
-        let (lake, _pool, _name) = unledgered!($make, $pool);
+/// The versions the ledger records for table `$id`, oldest first.
+macro_rules! ledger {
+    ($pool:expr, $id:expr) => {{
+        let versions: Vec<(i64, i64)> = sqlx::query_as(AssertSqlSafe(format!(
+            "SELECT begin_snapshot, schema_version FROM ducklake_schema_versions
+             WHERE table_id = {} ORDER BY schema_version",
+            $id
+        )))
+        .fetch_all(&$pool)
+        .await
+        .unwrap();
+        versions
+    }};
+}
+
+/// `migrate` records the inlined version with the columns the table had at its
+/// last ledger row, so the inlined rows read, take appends and flush whole.
+/// Guards against NULL in the columns added after `CREATE`.
+macro_rules! migrates {
+    ($make:expr, $pool:expr, $migrate:expr) => {{
+        let (lake, pool, name) = unledgered!($make, $pool);
+        let id = lake.table_id("t");
+        let before = ledger!(pool, id);
+        $migrate(&lake).await;
+        let version: i64 = name.rsplit_once('_').unwrap().1.parse().unwrap();
+        let mut expected = before.clone();
+        expected.push((before.last().unwrap().0, version));
+        assert_eq!(ledger!(pool, id), expected);
+
         assert_eq!(rows(&lake).await, ["1,v1,w1", "2,v2,w2"]);
         assert_eq!(lake.append("t", &wide(3)).await, 0, "the append inlines");
         let expected = ["1,v1,w1", "2,v2,w2", "3,v3,w3"];
@@ -127,39 +169,44 @@ macro_rules! reads_and_flushes {
     }};
 }
 
-/// With no ledger row for the widening either, the version's columns are
-/// unknown: the flush refuses and the inlined rows stay. Adding the version's
-/// ledger row lets the flush keep every value.
+/// An inlined table whose columns are not those of the table's last ledger
+/// row: `migrate` records nothing, the flush refuses and the inlined rows
+/// stay. With its columns put right, adding the version's ledger row lets the flush keep every value.
 macro_rules! refuses_unknown_columns {
-    ($make:expr, $pool:expr) => {{
+    ($make:expr, $pool:expr, $migrate:expr) => {{
         let (lake, pool, name) = unledgered!($make, $pool);
         let id = lake.table_id("t");
+        // A column the inlined table holds and the catalog does not know.
         sqlx::query(AssertSqlSafe(format!(
-            "DELETE FROM ducklake_schema_versions WHERE table_id = {id}"
+            "ALTER TABLE {name} RENAME COLUMN w TO x"
         )))
         .execute(&pool)
         .await
         .unwrap();
+        let before = ledger!(pool, id);
+        $migrate(&lake).await;
+        assert_eq!(ledger!(pool, id), before);
+
         let (head, files) = (lake.head(), lake.data_files("t"));
         let error = lake
             .table_writer()
             .flush_table_inlined_data(Arc::clone(&lake.provider), "main", "t", head)
             .await
-            .unwrap_err()
-            .to_string();
+            .unwrap_err();
         assert!(
-            error.contains(&format!("cannot flush {name}")) && error.contains("for its w,"),
+            matches!(&error, DuckLakeError::Unsupported(message)
+                if message.contains(&format!("cannot flush {name}"))
+                    && message.contains("for its x,")),
             "{error}"
         );
         assert_eq!((lake.head(), lake.data_files("t")), (head, files));
-        let kept: i64 = sqlx::query_scalar(AssertSqlSafe(format!(
-            "SELECT COUNT(*) FROM {name} WHERE w IS NOT NULL"
+
+        sqlx::query(AssertSqlSafe(format!(
+            "ALTER TABLE {name} RENAME COLUMN x TO w"
         )))
-        .fetch_one(&pool)
+        .execute(&pool)
         .await
         .unwrap();
-        assert_eq!(kept, 1);
-
         let version = name.rsplit_once('_').unwrap().1;
         sqlx::query(AssertSqlSafe(format!(
             "INSERT INTO ducklake_schema_versions (begin_snapshot, schema_version, table_id)
@@ -185,14 +232,23 @@ async fn sqlite_pool(lake: &Lake) -> sqlx::SqlitePool {
         .unwrap()
 }
 
+async fn sqlite_migrate(lake: &Lake) {
+    let url = format!("sqlite:{}", lake._dir.path().join("lake.db").display());
+    datafusion_ducklake::SqliteMetadataWriter::migrate(&url)
+        .await
+        .unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread")]
-async fn unledgered_rows_keep_added_columns_sqlite() {
-    reads_and_flushes!(crate::inlining_abstraction_tests::sqlite(), sqlite_pool);
+async fn migrate_records_inlined_versions_sqlite() {
+    let make = crate::inlining_abstraction_tests::sqlite();
+    migrates!(make, sqlite_pool, sqlite_migrate);
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_flush_refuses_unknown_columns_sqlite() {
-    refuses_unknown_columns!(crate::inlining_abstraction_tests::sqlite(), sqlite_pool);
+    let make = crate::inlining_abstraction_tests::sqlite();
+    refuses_unknown_columns!(make, sqlite_pool, sqlite_migrate);
 }
 
 /// A column dropped since the inlined write does not stop the flush: the
@@ -239,8 +295,16 @@ async fn unledgered_versions_multicatalog() {
         .unwrap();
     let make = crate::inlining_abstraction_tests::multicatalog(pool.clone());
     let same = |_: &Lake| std::future::ready(pool.clone());
-    reads_and_flushes!(Arc::clone(&make), same);
-    refuses_unknown_columns!(make, same);
+    let migrate = |_: &Lake| {
+        let pool = pool.clone();
+        async move {
+            datafusion_ducklake::migrate_multicatalog_schema(&pool)
+                .await
+                .unwrap()
+        }
+    };
+    migrates!(Arc::clone(&make), same, migrate);
+    refuses_unknown_columns!(make, same, migrate);
 }
 
 #[cfg(feature = "write-mysql")]
@@ -262,6 +326,113 @@ async fn unledgered_versions_mysql() {
                 .unwrap()
         }
     };
-    reads_and_flushes!(Arc::clone(&make), database("lake0"));
-    refuses_unknown_columns!(make, database("lake1"));
+    let migrate = |name: &'static str| {
+        move |_: &Lake| async move {
+            let url = format!("mysql://root@127.0.0.1:{port}/{name}");
+            datafusion_ducklake::MySqlMetadataWriter::migrate(&url)
+                .await
+                .unwrap()
+        }
+    };
+    migrates!(Arc::clone(&make), database("lake0"), migrate("lake0"));
+    refuses_unknown_columns!(make, database("lake1"), migrate("lake1"));
+}
+
+/// Official DuckLake loses the added column of the damaged catalog, and reads
+/// it from the migrated one, before and after this crate's flush.
+#[cfg(feature = "write-duckdb")]
+#[tokio::test(flavor = "multi_thread")]
+async fn official_reads_a_migrated_catalog() {
+    use datafusion_ducklake::DuckdbMetadataWriter;
+    let lake = crate::inlining_abstraction_tests::duckdb()(Some(10)).await;
+    create(&lake, "t").await;
+    lake.table_writer()
+        .with_options(&DuckLakeWriteOptions::default().with_data_inlining_row_limit(0))
+        .write_table("main", "t", &[wide(1)])
+        .await
+        .unwrap();
+    assert_eq!(lake.append("t", &wide(2)).await, 0, "the append inlines");
+    let (id, inlined_at) = (lake.table_id("t"), lake.head());
+    create(&lake, "other").await;
+    // One process opens a DuckDB file once at a time.
+    let Lake {
+        writer,
+        provider,
+        data,
+        _dir,
+        ..
+    } = lake;
+    drop((writer, provider));
+    let path = _dir.path().join("lake.ducklake");
+    let path = path.to_str().unwrap();
+    {
+        let connection = duckdb::Connection::open(path).unwrap();
+        let (latest, version): (String, i64) = connection
+            .query_row(
+                &format!(
+                    "SELECT table_name, (SELECT MAX(schema_version) + 1 FROM ducklake_snapshot)
+                     FROM ducklake_inlined_data_tables WHERE table_id = {id}
+                     ORDER BY schema_version DESC LIMIT 1"
+                ),
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        let name = format!("ducklake_inlined_data_{id}_{version}");
+        for statement in unregister(id, &latest, &name, version, inlined_at)
+            .into_iter()
+            .chain(expire(inlined_at))
+        {
+            connection.execute_batch(&statement).unwrap();
+        }
+    }
+    let official = || -> Vec<(i64, String, Option<String>)> {
+        crate::common::ensure_ducklake_installed();
+        let connection = duckdb::Connection::open_in_memory().unwrap();
+        connection
+            .execute_batch(&format!(
+                "LOAD ducklake; ATTACH 'ducklake:{path}' AS lake (DATA_PATH '{}/', READ_ONLY)",
+                data.display()
+            ))
+            .unwrap();
+        connection
+            .prepare("SELECT id, v, w FROM lake.t ORDER BY id")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    };
+    let row = |id: i64, w: Option<&str>| (id, format!("v{id}"), w.map(str::to_string));
+    let whole = [row(1, Some("w1")), row(2, Some("w2"))];
+    assert_eq!(official(), [row(1, Some("w1")), row(2, None)]);
+
+    DuckdbMetadataWriter::migrate(path).unwrap();
+    assert_eq!(official(), whole);
+
+    let writer = DuckdbMetadataWriter::new(path).unwrap();
+    let lake = Lake {
+        provider: Arc::new(writer.metadata_provider()),
+        writer: Arc::new(writer),
+        data: data.clone(),
+        inlines: true,
+        _dir,
+    };
+    assert_eq!(rows(&lake).await, ["1,v1,w1", "2,v2,w2"]);
+    let flushed = lake
+        .table_writer()
+        .flush_table_inlined_data(Arc::clone(&lake.provider), "main", "t", lake.head())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(flushed.records_written, 1);
+    assert_eq!(rows(&lake).await, ["1,v1,w1", "2,v2,w2"]);
+    let Lake {
+        writer,
+        provider,
+        _dir,
+        ..
+    } = lake;
+    drop((writer, provider));
+    assert_eq!(official(), whole);
 }

@@ -1304,6 +1304,12 @@ async fn finish_multicatalog_migration(pool: &PgPool) -> Result<bool> {
         crate::metadata_writer::SQL_FORMAT_1_1_INLINED_SCHEMA_VERSIONS_MULTICATALOG,
     )
     .await?;
+    crate::metadata_writer_postgres_single::record_inlined_versions(
+        &mut tx,
+        BACKEND,
+        MIGRATE_MULTICATALOG,
+    )
+    .await?;
     // No file of a catalog is committed after its head snapshot, and the
     // snapshots before it are no statement's base once the store is migrated.
     let watermarks = sqlx::query(AssertSqlSafe(format!(

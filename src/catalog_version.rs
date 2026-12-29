@@ -58,7 +58,9 @@ pub const MULTICATALOG_LAYOUT_VERSION_KEY: &str = "datafusion_ducklake_multicata
 ///
 /// Version 4 adds the `ducklake_delete_file (data_file_id)` index, on every
 /// backend but DuckDB, whose `ALTER TABLE` refuses most changes to a table with
-/// an index. An older release can ignore it, so it leaves [`MIN_VERSION`].
+/// an index. It also records in `ducklake_schema_versions` the schema version
+/// of an inlined data table that a release before DuckLake 1.1 support did not
+/// record. An older release can ignore both, so they leave [`MIN_VERSION`].
 ///
 /// A release at version 2 declares an inlined `timestamptz` column
 /// `TIMESTAMP`, and writes and compares the two time columns without an
@@ -80,8 +82,9 @@ pub const LAYOUT_VERSION: u64 = 4;
 /// - `ducklake_snapshot.next_file_id`, each snapshot's data file id
 ///   watermark.
 ///
-/// Version 4 adds the `ducklake_delete_file (data_file_id)` index, which an
-/// older release can ignore.
+/// Version 4 adds the `ducklake_delete_file (data_file_id)` index, and records
+/// the schema versions of inlined data tables as [`LAYOUT_VERSION`] 4 does. An
+/// older release can ignore both.
 ///
 /// A release at version 2 expires snapshots by comparing `snapshot_time` with
 /// a cutoff that has no offset, which PostgreSQL then reads in the session's

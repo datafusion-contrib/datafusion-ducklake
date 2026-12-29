@@ -6891,6 +6891,55 @@ fn catalog_shape(conn: &Connection) -> Result<crate::metadata_writer::CatalogSha
         .collect())
 }
 
+/// Record the schema version of each inlined data table that
+/// `ducklake_schema_versions` lacks; see
+/// [`crate::metadata_writer::unrecorded_inlined_versions`]. Idempotent.
+fn record_inlined_versions(conn: &mut Connection) -> Result<()> {
+    use crate::metadata_writer as shared;
+    let tx = conn.transaction()?;
+    let unrecorded = tx
+        .prepare(shared::SQL_UNRECORDED_INLINED_VERSIONS)?
+        .query_map([], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+            ))
+        })?
+        .collect::<std::result::Result<Vec<shared::UnrecordedInlinedVersion>, _>>()?;
+    if unrecorded.is_empty() {
+        return Ok(());
+    }
+    let physical = tx
+        .prepare(
+            "SELECT idt.table_name, c.column_name
+             FROM ducklake_inlined_data_tables idt
+             JOIN duckdb_columns() c ON c.table_name = idt.table_name
+             WHERE c.database_name = current_database() AND c.schema_name = current_schema()",
+        )?
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<std::result::Result<Vec<(String, String)>, _>>()?;
+    let rows = shared::unrecorded_inlined_versions(BACKEND, unrecorded, physical);
+    for (begin_snapshot, schema_version, table_id) in &rows {
+        tx.execute(
+            "INSERT INTO ducklake_schema_versions (begin_snapshot, schema_version, table_id)
+             VALUES (?, ?, ?)",
+            params![begin_snapshot, schema_version, table_id],
+        )?;
+    }
+    tx.commit()?;
+    shared::log_migration_step(
+        BACKEND,
+        "migrate",
+        shared::RECORD_INLINED_VERSIONS_STEP,
+        rows.len() as u64,
+        "rows",
+    );
+    Ok(())
+}
+
 /// Merge the rows of every live table's inlined data tables into the table's
 /// `ducklake_table_column_stats`, which a release before layout version 3
 /// gathered from data files alone, while official trusts them to cover the
@@ -7023,6 +7072,7 @@ fn migrate_connection(shared: &Arc<Mutex<Connection>>, path: &str) -> Result<()>
                 let mut conn = lock();
                 let before = catalog_shape(&conn)?;
                 upgrade(&mut conn)?;
+                record_inlined_versions(&mut conn)?;
                 before
             };
             merge_unrecorded_inlined_stats(shared, path)?;

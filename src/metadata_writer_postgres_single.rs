@@ -1137,6 +1137,9 @@ async fn upgrade_and_stamp(pool: &PgPool, create: Option<DuckLakeFormat>) -> Res
     fill_snapshot_watermarks(&mut tx).await?;
     declare_catalog_times_timestamptz(&mut tx, BACKEND, "migrate").await?;
     drop_schema_versions_unique(&mut tx, BACKEND, "migrate").await?;
+    if create.is_none() {
+        record_inlined_versions(&mut tx, BACKEND, "migrate").await?;
+    }
     let recorded: Option<String> =
         sqlx::query_scalar("SELECT value FROM ducklake_metadata WHERE key = $1 AND scope IS NULL")
             .bind(DUCKLAKE_FORMAT_KEY)
@@ -1223,6 +1226,52 @@ pub(crate) async fn declare_catalog_times_timestamptz(
         "declare snapshot_time and schedule_start TIMESTAMPTZ",
         retyped,
         "columns",
+    );
+    Ok(())
+}
+
+/// Record the schema version of each inlined data table that
+/// `ducklake_schema_versions` lacks; see
+/// [`crate::metadata_writer::unrecorded_inlined_versions`]. Idempotent.
+pub(crate) async fn record_inlined_versions(
+    conn: &mut sqlx::PgConnection,
+    backend: &'static str,
+    migration: &'static str,
+) -> Result<()> {
+    use crate::metadata_writer as shared;
+    let unrecorded: Vec<shared::UnrecordedInlinedVersion> =
+        sqlx::query_as(shared::SQL_UNRECORDED_INLINED_VERSIONS)
+            .fetch_all(&mut *conn)
+            .await?;
+    if unrecorded.is_empty() {
+        return Ok(());
+    }
+    let physical: Vec<(String, String)> = sqlx::query_as(
+        "SELECT idt.table_name::TEXT, a.attname::TEXT
+         FROM ducklake_inlined_data_tables idt
+         JOIN pg_attribute a ON a.attrelid = to_regclass(quote_ident(idt.table_name))
+         WHERE a.attnum > 0 AND NOT a.attisdropped",
+    )
+    .fetch_all(&mut *conn)
+    .await?;
+    let rows = shared::unrecorded_inlined_versions(backend, unrecorded, physical);
+    for (begin_snapshot, schema_version, table_id) in &rows {
+        sqlx::query(
+            "INSERT INTO ducklake_schema_versions (begin_snapshot, schema_version, table_id)
+             VALUES ($1, $2, $3)",
+        )
+        .bind(begin_snapshot)
+        .bind(schema_version)
+        .bind(table_id)
+        .execute(&mut *conn)
+        .await?;
+    }
+    shared::log_migration_step(
+        backend,
+        migration,
+        shared::RECORD_INLINED_VERSIONS_STEP,
+        rows.len() as u64,
+        "rows",
     );
     Ok(())
 }
