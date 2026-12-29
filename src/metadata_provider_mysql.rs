@@ -140,6 +140,9 @@ async fn read_mysql_inlined_table(
     if rows.is_empty() {
         return Ok(None);
     }
+    if shape == InlinedReadShape::Flush {
+        mapping.require_every_column_read(table, &present, &system)?;
+    }
     let row_ids = rows
         .iter()
         .map(|row| row.try_get(0))

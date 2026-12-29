@@ -7989,6 +7989,9 @@ async fn upgrade_and_stamp(pool: &MySqlPool, create: Option<DuckLakeFormat>) -> 
     .await?;
     drop_schema_versions_unique(pool).await?;
     if create.is_none() {
+        let mut tx = pool.begin().await?;
+        record_inlined_versions(&mut tx).await?;
+        tx.commit().await?;
         merge_unrecorded_inlined_stats(pool).await?;
     }
     let format = create.map(DuckLakeFormat::as_str).or(recorded.as_deref());
@@ -8055,6 +8058,48 @@ async fn fill_snapshot_watermarks(pool: &MySqlPool) -> Result<()> {
         "record the id watermarks of earlier snapshots",
         snapshots.len() as u64,
         "snapshots",
+    );
+    Ok(())
+}
+
+/// Record the schema version of each inlined data table that
+/// `ducklake_schema_versions` lacks; see
+/// [`crate::metadata_writer::unrecorded_inlined_versions`]. Idempotent.
+async fn record_inlined_versions(conn: &mut sqlx::MySqlConnection) -> Result<()> {
+    use crate::metadata_writer as shared;
+    let unrecorded: Vec<shared::UnrecordedInlinedVersion> =
+        sqlx::query_as(shared::SQL_UNRECORDED_INLINED_VERSIONS)
+            .fetch_all(&mut *conn)
+            .await?;
+    if unrecorded.is_empty() {
+        return Ok(());
+    }
+    let physical: Vec<(String, String)> = sqlx::query_as(
+        "SELECT idt.table_name, CAST(c.column_name AS CHAR)
+         FROM ducklake_inlined_data_tables idt
+         JOIN information_schema.columns c
+             ON c.table_schema = DATABASE() AND c.table_name = idt.table_name",
+    )
+    .fetch_all(&mut *conn)
+    .await?;
+    let rows = shared::unrecorded_inlined_versions(BACKEND, unrecorded, physical);
+    for (begin_snapshot, schema_version, table_id) in &rows {
+        sqlx::query(
+            "INSERT INTO ducklake_schema_versions (begin_snapshot, schema_version, table_id)
+             VALUES (?, ?, ?)",
+        )
+        .bind(begin_snapshot)
+        .bind(schema_version)
+        .bind(table_id)
+        .execute(&mut *conn)
+        .await?;
+    }
+    shared::log_migration_step(
+        BACKEND,
+        "migrate",
+        shared::RECORD_INLINED_VERSIONS_STEP,
+        rows.len() as u64,
+        "rows",
     );
     Ok(())
 }

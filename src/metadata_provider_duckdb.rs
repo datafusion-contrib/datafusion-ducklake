@@ -1440,6 +1440,9 @@ fn read_duckdb_inlined_table(
     if rows.is_empty() {
         return Ok(None);
     }
+    if shape == InlinedReadShape::Flush {
+        mapping.require_every_column_read(table, &present, &system)?;
+    }
     Ok(Some(DuckLakeInlinedRows {
         table_name: table.to_string(),
         row_ids,

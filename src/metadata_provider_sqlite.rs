@@ -439,6 +439,11 @@ async fn read_sqlite_inlined_table(
         bind_sqlite_inlined_values(sqlx::query(AssertSqlSafe(read.sql.as_str())), &read.binds)?
             .fetch_all(&mut *connection)
             .await?;
+    if shape == InlinedReadShape::Flush && !rows.is_empty() {
+        read.decoder
+            .mapping
+            .require_every_column_read(table, &read.present, &read.system)?;
+    }
     read.decoder.decode(&rows)
 }
 
@@ -447,6 +452,9 @@ async fn read_sqlite_inlined_table(
 struct SqliteInlinedRead {
     sql: String,
     binds: Vec<InlinedSqlBind>,
+    // The table's columns, and which of them are its system columns.
+    present: std::collections::HashSet<String>,
+    system: crate::metadata_provider::InlinedSystemColumns,
     decoder: SqliteInlinedDecoder,
 }
 
@@ -592,6 +600,8 @@ async fn prepare_sqlite_inlined_read(
     Ok(SqliteInlinedRead {
         sql,
         binds,
+        present,
+        system,
         decoder: SqliteInlinedDecoder {
             table: table.to_string(),
             columns: columns.to_vec(),

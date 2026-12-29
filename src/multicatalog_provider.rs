@@ -957,7 +957,7 @@ impl MulticatalogProvider {
                   FROM ducklake_schema_versions sv
                   WHERE sv.table_id = data.table_id
                     AND sv.begin_snapshot <= data.begin_snapshot
-                  ORDER BY sv.begin_snapshot DESC LIMIT 1)"
+                  ORDER BY sv.begin_snapshot DESC, sv.schema_version DESC LIMIT 1)"
             } else {
                 "NULL::bigint"
             };
@@ -1943,7 +1943,7 @@ impl MetadataProvider for MulticatalogProvider {
                   FROM ducklake_schema_versions sv
                   WHERE sv.table_id = data.table_id
                     AND sv.begin_snapshot <= data.begin_snapshot
-                  ORDER BY sv.begin_snapshot DESC
+                  ORDER BY sv.begin_snapshot DESC, sv.schema_version DESC
                   LIMIT 1)"
             } else {
                 "NULL::bigint"

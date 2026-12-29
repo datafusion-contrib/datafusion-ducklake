@@ -701,6 +701,15 @@ Differences from official:
 - Arrow 59 cannot write `Interval(MonthDayNano)` to Parquet, so a catalog holding
   such inlined values fails the flush with an `Unsupported` error and keeps its
   rows inlined.
+- A flush fails with an `Unsupported` error, and keeps the rows inlined, when an inlined
+  data table holds a column that the catalog does not record for the table's schema
+  version, also when every value of that column is NULL. The check compares top-level column
+  names only: it does not find a missing nested field, or a column dropped and re-added
+  under one name. The failure stops a flush of the whole catalog, and `checkpoint`, until
+  the catalog is repaired. To repair it, add the `ducklake_schema_versions` row of the
+  inlined table's `schema_version` and `table_id`, with a `begin_snapshot` at which the
+  table had the inlined table's columns. To skip the table until then, set its
+  `auto_compact` to `false`.
 
 `DuckLakeCatalog::checkpoint` runs official `CHECKPOINT`'s six phases in its order
 (`ducklake_checkpoint.cpp`), each committing before the next begins: flush; snapshot expiry
@@ -1354,6 +1363,15 @@ catalog or stored in Parquet; each handles both as official DuckLake's SQL does.
   unbounded text, and indexing it would put a value's length between a
   partitioned `INSERT` and success.
 
+- **`migrate` records the schema versions of inlined data tables that have none.**
+  Releases before DuckLake 1.1 support registered an inlined data table under a schema version
+  that they did not record in `ducklake_schema_versions`. Official's 1.1 migration, which this
+  crate also runs, records it only while the snapshot before its commit is live. `migrate` to
+  layout version 4 also records the rest, at the table's last recorded snapshot below the
+  version, when the inlined table holds exactly the columns the table had there. Otherwise it
+  logs a warning and records nothing. Official then reads these rows as this crate does. Rows
+  that were already flushed as NULL are not repaired.
+
 - **`ducklake_delete_file` carries an index this crate creates, except on DuckDB.**
   `idx_ducklake_delete_file_data_file (data_file_id)` finds a data file's delete files, which
   every delete, compaction and flush of inlined deletions does before it commits. Schema bootstrap
@@ -1502,7 +1520,8 @@ catalog or stored in Parquet; each handles both as official DuckLake's SQL does.
   include inlined rows with their stable row ids. Inlined rows resolve columns by
   column id against the schema version their inlined table was registered for
   (`ducklake_inlined_data_tables.schema_version` in `ducklake_schema_versions`,
-  else the table's creation, as official's `GetBeginSnapshotForSchemaVersion`), so
+  else the first live snapshot of that version, else the table's creation; official's
+  `GetBeginSnapshotForSchemaVersion` goes from the first to the last), so
   a renamed column reads its old values and a column dropped and re-added under
   one name does not. Lists, structs, and maps inline on SQLite,
   DuckDB, MySQL, and the multicatalog PostgreSQL writer when every field passes

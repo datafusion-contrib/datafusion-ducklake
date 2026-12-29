@@ -92,7 +92,7 @@ pub(crate) const SQL_FILE_SCHEMA_VERSION: &str = "(SELECT sv.schema_version
                   FROM ducklake_schema_versions sv
                   WHERE sv.table_id = data.table_id
                     AND sv.begin_snapshot <= data.begin_snapshot
-                  ORDER BY sv.begin_snapshot DESC
+                  ORDER BY sv.begin_snapshot DESC, sv.schema_version DESC
                   LIMIT 1)";
 
 pub const SQL_GET_DATA_FILES: &str = "
@@ -975,11 +975,12 @@ pub struct DuckLakeInlinedFlushData {
     /// `end_snapshots` the snapshot that deleted it, `None` while it is live.
     pub rows: DuckLakeInlinedRows,
     /// The table's columns at the snapshot its inlined table's registered
-    /// schema version began (`ducklake_inlined_data_tables.schema_version`
-    /// looked up in `ducklake_schema_versions`, else the table's creation).
-    /// These are the columns its Parquet file is written with, the way
-    /// official DuckLake binds the table entry of the inlined table's schema
-    /// version (`GetBeginSnapshotForSchemaVersion`).
+    /// schema version began: `ducklake_inlined_data_tables.schema_version`
+    /// looked up in `ducklake_schema_versions`, else the first live snapshot
+    /// of that version, else the table's creation. These are the columns its
+    /// Parquet file is written with, the way official DuckLake binds the table
+    /// entry of the inlined table's schema version
+    /// (`GetBeginSnapshotForSchemaVersion`, which skips the live snapshot).
     pub columns: Vec<DuckLakeTableColumn>,
     /// The snapshot `columns` were read at.
     pub columns_snapshot: i64,
@@ -2183,6 +2184,39 @@ impl InlinedColumnMapping {
     /// The physical column holding `columns[index]`, if the table has it.
     pub(crate) fn physical(&self, index: usize) -> Option<&str> {
         self.physical[index].as_deref()
+    }
+
+    /// Refuses a flush of the inlined table `table` that would not read every
+    /// data column the table holds (`present`, its `system` columns included):
+    /// the flush deletes the rows it wrote, and with them the unread values.
+    /// Compares top-level column names only, and does not look at the values.
+    pub(crate) fn require_every_column_read(
+        &self,
+        table: &str,
+        present: &HashSet<String>,
+        system: &InlinedSystemColumns,
+    ) -> Result<()> {
+        let mut unread: Vec<&str> = present
+            .iter()
+            .map(String::as_str)
+            .filter(|name| {
+                ![system.row_id, system.begin_snapshot, system.end_snapshot].contains(name)
+                    && !self
+                        .physical
+                        .iter()
+                        .any(|read| read.as_deref() == Some(*name))
+            })
+            .collect();
+        if unread.is_empty() {
+            return Ok(());
+        }
+        unread.sort_unstable();
+        Err(DuckLakeError::Unsupported(format!(
+            "cannot flush {table}: the catalog records no column for its {}, whose values the \
+             flush would delete; add the ducklake_schema_versions row of the table's schema \
+             version, or set the table's auto_compact to false to skip it",
+            unread.join(", ")
+        )))
     }
 
     /// The catalog names of the columns the table holds — the set the inlined
