@@ -128,7 +128,8 @@ macro_rules! reads_and_flushes {
 }
 
 /// With no ledger row for the widening either, the version's columns are
-/// unknown: the flush refuses and the inlined rows stay.
+/// unknown: the flush refuses and the inlined rows stay. Adding the version's
+/// ledger row lets the flush keep every value.
 macro_rules! refuses_unknown_columns {
     ($make:expr, $pool:expr) => {{
         let (lake, pool, name) = unledgered!($make, $pool);
@@ -158,6 +159,22 @@ macro_rules! refuses_unknown_columns {
         .await
         .unwrap();
         assert_eq!(kept, 1);
+
+        let version = name.rsplit_once('_').unwrap().1;
+        sqlx::query(AssertSqlSafe(format!(
+            "INSERT INTO ducklake_schema_versions (begin_snapshot, schema_version, table_id)
+             SELECT MAX(begin_snapshot), {version}, {id} FROM ducklake_column
+             WHERE table_id = {id}"
+        )))
+        .execute(&pool)
+        .await
+        .unwrap();
+        lake.table_writer()
+            .flush_table_inlined_data(Arc::clone(&lake.provider), "main", "t", lake.head())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(rows(&lake).await, ["1,v1,w1", "2,v2,w2"]);
     }};
 }
 
@@ -224,4 +241,27 @@ async fn unledgered_versions_multicatalog() {
     let same = |_: &Lake| std::future::ready(pool.clone());
     reads_and_flushes!(Arc::clone(&make), same);
     refuses_unknown_columns!(make, same);
+}
+
+#[cfg(feature = "write-mysql")]
+#[cfg_attr(all(feature = "skip-tests-with-docker", target_os = "macos"), ignore)]
+#[tokio::test(flavor = "multi_thread")]
+async fn unledgered_versions_mysql() {
+    use testcontainers::runners::AsyncRunner;
+    let container = testcontainers_modules::mysql::Mysql::default()
+        .start()
+        .await
+        .unwrap();
+    let port = container.get_host_port_ipv4(3306).await.unwrap();
+    let make = crate::inlining_abstraction_tests::mysql(port);
+    // `make` names its databases `lake0`, `lake1`, in call order.
+    let database = |name: &'static str| {
+        move |_: &Lake| async move {
+            sqlx::MySqlPool::connect(&format!("mysql://root@127.0.0.1:{port}/{name}"))
+                .await
+                .unwrap()
+        }
+    };
+    reads_and_flushes!(Arc::clone(&make), database("lake0"));
+    refuses_unknown_columns!(make, database("lake1"));
 }

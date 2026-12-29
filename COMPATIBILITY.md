@@ -701,8 +701,15 @@ Differences from official:
 - Arrow 59 cannot write `Interval(MonthDayNano)` to Parquet, so a catalog holding
   such inlined values fails the flush with an `Unsupported` error and keeps its
   rows inlined.
-- A flush fails, and keeps the rows inlined, when an inlined data table holds a column
-  that the catalog does not record for the table's schema version.
+- A flush fails with an `Unsupported` error, and keeps the rows inlined, when an inlined
+  data table holds a column that the catalog does not record for the table's schema
+  version, also when every value of that column is NULL. The check compares top-level column
+  names only: it does not find a missing nested field, or a column dropped and re-added
+  under one name. The failure stops a flush of the whole catalog, and `checkpoint`, until
+  the catalog is repaired. To repair it, add the `ducklake_schema_versions` row of the
+  inlined table's `schema_version` and `table_id`, with a `begin_snapshot` at which the
+  table had the inlined table's columns. To skip the table until then, set its
+  `auto_compact` to `false`.
 
 `DuckLakeCatalog::checkpoint` runs official `CHECKPOINT`'s six phases in its order
 (`ducklake_checkpoint.cpp`), each committing before the next begins: flush; snapshot expiry

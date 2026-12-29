@@ -239,7 +239,9 @@ impl DuckLakeCatalog {
     /// Errors when the catalog is read-only, a named schema or table does not
     /// exist, a concurrent commit conflicts ([`DuckLakeError::Conflict`]),
     /// inlined rows hold a type Parquet cannot store through Arrow (`INTERVAL`,
-    /// [`DuckLakeError::Unsupported`]), or the catalog's `encrypted` option is
+    /// [`DuckLakeError::Unsupported`]), an inlined data table holds a column the
+    /// catalog does not record for its schema version
+    /// ([`DuckLakeError::Unsupported`]), or the catalog's `encrypted` option is
     /// `true` ([`DuckLakeError::Unsupported`], before anything is written). Any of these fails the whole flush and
     /// removes the objects it wrote. Dropping empty superseded inlined tables
     /// runs after the flush commits, so an error there is returned although the
