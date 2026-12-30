@@ -53,6 +53,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **BREAKING** (API): a NULL written into a `NOT NULL` column and an append adding a `NOT NULL`
+  column raise `DuckLakeError::NotNullViolation` / `NonNullableColumnAdded`, not `InvalidConfig`.
 - A compaction commit checks all its source files in two queries, not two per file, and on the
   PostgreSQL multicatalog layout schedules the files a merge removes in one insert. It holds the
   catalog's lock while it does both.

@@ -7248,10 +7248,9 @@ pub(crate) fn validate_not_null_batches(
             // `logical_null_count`: an Arrow `Null` array holds only NULLs but
             // reports no physical null buffer.
             if !field.is_nullable() && array.logical_null_count() > 0 {
-                return Err(crate::error::DuckLakeError::InvalidConfig(format!(
-                    "NOT NULL constraint failed: {}",
-                    field.name()
-                )));
+                return Err(crate::error::DuckLakeError::NotNullViolation {
+                    column: field.name().to_string(),
+                });
             }
         }
     }
@@ -9039,6 +9038,13 @@ mod tests {
         assert_eq!(
             error.to_string(),
             "Invalid configuration: NOT NULL constraint failed: required"
+        );
+        assert!(
+            matches!(
+                &error,
+                crate::error::DuckLakeError::NotNullViolation { column } if column == "required"
+            ),
+            "{error:?}"
         );
     }
 

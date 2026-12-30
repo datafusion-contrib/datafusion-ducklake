@@ -118,6 +118,29 @@ pub enum DuckLakeError {
         to: String,
     },
 
+    /// A write put a NULL into a top-level column the catalog records as
+    /// `NOT NULL`. Nothing was committed.
+    ///
+    /// The message keeps the wording of the configuration error this was
+    /// raised as before it had a variant of its own.
+    #[error("Invalid configuration: NOT NULL constraint failed: {column}")]
+    NotNullViolation {
+        column: String,
+    },
+
+    /// An append added a top-level column that is not nullable. Rows already
+    /// in the table have no value for it, so a new column must allow NULL.
+    /// Nothing was committed.
+    ///
+    /// The message keeps the wording of the configuration error this was
+    /// raised as before it had a variant of its own.
+    #[error(
+        "Invalid configuration: Schema evolution error: new column '{column}' must be nullable. Adding non-nullable columns is not allowed."
+    )]
+    NonNullableColumnAdded {
+        column: String,
+    },
+
     /// Unsupported DuckLake type
     #[error("Unsupported DuckLake type: {0}")]
     UnsupportedType(String),

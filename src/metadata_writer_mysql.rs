@@ -7647,10 +7647,9 @@ impl MetadataWriter for MySqlMetadataWriter {
                         && new_column.parent_index.is_none()
                         && !new_column.is_nullable
                     {
-                        return Err(crate::error::DuckLakeError::InvalidConfig(format!(
-                            "Schema evolution error: new column '{}' must be nullable. Adding non-nullable columns is not allowed.",
-                            new_column.name
-                        )));
+                        return Err(crate::error::DuckLakeError::NonNullableColumnAdded {
+                            column: new_column.name.clone(),
+                        });
                     }
                 }
             }
