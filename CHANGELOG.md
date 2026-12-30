@@ -127,6 +127,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Only top-level columns are `NOT NULL`, as in official: nested fields are recorded as official
+  records them and read as nullable, so a NULL inside a list, struct or map no longer breaks reads.
+- A table's Arrow schema exposes every nested field as nullable (map keys stay non-null). Rolling
+  back to a build without this fix cannot read a table that has since taken NULLs inside such fields.
 - A retried `DELETE`/`UPDATE` that rewrites delete files backs off before re-dating and rewrites
   them concurrently, as official does, so concurrent commits exhaust its retries far less. (#471)
 - PostgreSQL snapshots are stamped when they commit (`clock_timestamp()`), as official stamps them, so

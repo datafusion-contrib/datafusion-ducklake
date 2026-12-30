@@ -3276,7 +3276,13 @@ fn finalize_table_snapshot(
         &proposed,
         column_ids,
     );
-    for ((column, column_id), order) in proposed.iter().zip(column_ids).zip(orders) {
+    let new_nulls_allowed =
+        crate::metadata_writer::new_column_nulls_allowed(&proposed, column_ids, |id| {
+            current_by_id.contains_key(&id)
+        });
+    for (index, ((column, column_id), order)) in
+        proposed.iter().zip(column_ids).zip(orders).enumerate()
+    {
         let parent_id = column.parent_index.map(|index| column_ids[index]);
         match current_by_id.get(column_id) {
             // A data write leaves a live column's row as it is, as official's
@@ -3342,7 +3348,7 @@ fn finalize_table_snapshot(
                         column.name.as_str(),
                         column.ducklake_type.as_str(),
                         order,
-                        column.is_nullable,
+                        new_nulls_allowed[index],
                         parent_id,
                         snapshot_id,
                         column.initial_default.as_deref(),

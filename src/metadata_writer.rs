@@ -1985,7 +1985,9 @@ impl ColumnDef {
 
     /// The column `data_type` named `name` copying the catalog rows `nodes`
     /// (the column's own, then its nested fields', depth first): their types,
-    /// nullability and defaults are recorded as they are.
+    /// `nulls_allowed` and defaults are recorded as they are, unless the
+    /// table being written already has the column's parent struct (see
+    /// [`new_column_nulls_allowed`]).
     pub(crate) fn copying(
         name: &str,
         data_type: &DataType,
@@ -2089,6 +2091,8 @@ pub(crate) fn catalog_column_defs(columns: &[ColumnDef]) -> Result<Vec<CatalogCo
             }
             for (def, node) in defs.iter_mut().zip(nodes) {
                 def.ducklake_type.clone_from(&node.ducklake_type);
+                // A copy keeps the row's `nulls_allowed`, nested or not: it
+                // records what the write that made the row recorded.
                 def.is_nullable = node.is_nullable;
                 def.initial_default.clone_from(&node.initial_default);
                 def.default_value.clone_from(&node.default_value);
@@ -2101,6 +2105,17 @@ pub(crate) fn catalog_column_defs(columns: &[ColumnDef]) -> Result<Vec<CatalogCo
     Ok(result)
 }
 
+/// Append the catalog rows of column `name` and its nested fields, depth
+/// first.
+///
+/// Only a top-level column records its own nullability. Every nested field
+/// (struct field, list element, map key and value) is proposed with
+/// `nulls_allowed = true` whatever its Arrow field says, as official DuckLake
+/// records the nested fields of a column it creates: DuckDB's types carry no
+/// nullability below the top level, so a `NOT NULL` constraint can only name a
+/// top-level column, and a nested field's Arrow nullability is a property of one
+/// batch, not a constraint of the table. A field added to a struct the table
+/// already has is recorded `false` instead ([`new_column_nulls_allowed`]).
 fn append_column_def(
     name: &str,
     data_type: &DataType,
@@ -2122,23 +2137,11 @@ fn append_column_def(
     });
     match data_type {
         DataType::List(field) | DataType::LargeList(field) | DataType::FixedSizeList(field, _) => {
-            append_column_def(
-                "element",
-                field.data_type(),
-                field.is_nullable(),
-                Some(index),
-                result,
-            )
+            append_column_def("element", field.data_type(), true, Some(index), result)
         },
         DataType::Struct(fields) => {
             for field in fields {
-                append_column_def(
-                    field.name(),
-                    field.data_type(),
-                    field.is_nullable(),
-                    Some(index),
-                    result,
-                )?;
+                append_column_def(field.name(), field.data_type(), true, Some(index), result)?;
             }
             Ok(())
         },
@@ -2153,17 +2156,43 @@ fn append_column_def(
                     "Arrow maps must have key and value fields".to_string(),
                 ));
             };
-            append_column_def("key", key.data_type(), false, Some(index), result)?;
-            append_column_def(
-                "value",
-                value.data_type(),
-                value.is_nullable(),
-                Some(index),
-                result,
-            )
+            append_column_def("key", key.data_type(), true, Some(index), result)?;
+            append_column_def("value", value.data_type(), true, Some(index), result)
         },
         _ => Ok(()),
     }
+}
+
+/// The `nulls_allowed` each of `proposed` (depth first, with `column_ids`)
+/// records when it is a new catalog row, `live` telling which column ids the
+/// table already has.
+///
+/// A top-level column records its own nullability, and a nested field of a
+/// column the write creates records what `proposed` says (`true`, or a copied
+/// row's value). A field added inside a struct the table already has, and
+/// every field below it, records `false`, as official DuckLake's `ALTER TABLE
+/// ... ADD COLUMN s.f` records it: its new rows never set the flag, which
+/// defaults to `false`. Official reads ignore a nested field's flag, and so do
+/// this crate's (`reconstruct_columns`), so the value only keeps a catalog the
+/// shape official gives it.
+pub(crate) fn new_column_nulls_allowed(
+    proposed: &[CatalogColumnDef],
+    column_ids: &[i64],
+    live: impl Fn(i64) -> bool,
+) -> Vec<bool> {
+    let mut under_existing_struct = vec![false; proposed.len()];
+    proposed
+        .iter()
+        .enumerate()
+        .map(|(index, column)| match column.parent_index {
+            None => column.is_nullable,
+            Some(parent) => {
+                let under = under_existing_struct[parent] || live(column_ids[parent]);
+                under_existing_struct[index] = under;
+                column.is_nullable && !under
+            },
+        })
+        .collect()
 }
 
 pub(crate) fn catalog_column_type_equal(existing_type: &str, proposed: &CatalogColumnDef) -> bool {
@@ -8004,19 +8033,21 @@ mod tests {
                 )
             })
             .collect::<Vec<_>>();
+        // Only a top-level column records its nullability; every nested
+        // field is recorded nullable, as official DuckLake records them.
         assert_eq!(
             actual,
             vec![
                 ("id", "int32", false, None),
                 ("levels", "list", false, None),
-                ("element", "struct", false, Some(1)),
-                ("price", "decimal(38, 16)", false, Some(2)),
+                ("element", "struct", true, Some(1)),
+                ("price", "decimal(38, 16)", true, Some(2)),
                 ("tags", "list", true, Some(2)),
                 ("element", "varchar", true, Some(4)),
                 ("attrs", "map", true, None),
-                ("key", "varchar", false, Some(6)),
+                ("key", "varchar", true, Some(6)),
                 ("value", "struct", true, Some(6)),
-                ("active", "boolean", false, Some(8)),
+                ("active", "boolean", true, Some(8)),
             ]
         );
         assert_eq!(

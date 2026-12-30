@@ -3476,8 +3476,9 @@ fn widens(staged: &DataType, table: &DataType) -> bool {
 
 /// A staged `column` (checked by [`check_staged_type`]) in `field`'s type. A
 /// conversion can still fail on a value its type should not hold (a decimal
-/// past its precision, a timestamp out of a finer unit's range, a NULL in a
-/// non-nullable nested field), with [`DuckLakeError::InvalidConfig`].
+/// past its precision, a timestamp out of a finer unit's range, a NULL map
+/// key: every other nested field of a table is nullable), with
+/// [`DuckLakeError::InvalidConfig`].
 fn conform_column(column: &ArrayRef, field: &arrow::datatypes::Field) -> crate::Result<ArrayRef> {
     let target = field.data_type();
     let invalid = |error: &dyn fmt::Display| {

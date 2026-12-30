@@ -83,6 +83,7 @@ mod mysql_metadata_provider_test;
 mod mysql_metadata_writer_test;
 mod name_mapping_tests;
 mod nested_field_id_schema_tests;
+mod nested_nullability_tests;
 mod not_null_write_tests;
 mod numeric_metadata_validation_tests;
 mod numeric_stats_filter_tests;

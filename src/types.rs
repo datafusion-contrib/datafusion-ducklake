@@ -1008,13 +1008,14 @@ pub fn types_equal_canonical(a: &str, b: &str) -> bool {
 
 /// Build an Arrow schema from a list of DuckLake table columns.
 ///
-/// Struct fields are nullable on reads because a field added after older files were written is
-/// absent from those files even when its current catalog row is non-nullable.
+/// A top-level column takes its catalog nullability. Every nested field is
+/// nullable but a map's key, as official DuckLake reads them (see
+/// `read_compatible_data_type`).
 pub fn build_arrow_schema(columns: &[DuckLakeTableColumn]) -> Result<Schema> {
     let fields: Result<Vec<Field>> = columns
         .iter()
         .map(|col| {
-            let data_type = read_compatible_data_type(&col.data_type()?, true);
+            let data_type = read_compatible_data_type(&col.data_type()?);
             Ok(Field::new(&col.column_name, data_type, col.is_nullable))
         })
         .collect();
@@ -1127,38 +1128,69 @@ pub(crate) fn normalize_list_element_names(schema: &Schema) -> Schema {
     Schema::new_with_metadata(fields, schema.metadata().clone())
 }
 
-fn read_compatible_data_type(data_type: &DataType, nullable_struct_fields: bool) -> DataType {
-    let rewrite_field = |field: &Arc<Field>, nullable: bool| {
+/// `data_type` with every nested field nullable, except a map's key and
+/// entries, which Arrow requires to be non-null.
+///
+/// Official DuckLake applies `nulls_allowed` to top-level columns only, on
+/// writes and reads alike. A catalog can still record a nested field as
+/// non-nullable (official's `ADD COLUMN` of a struct field does, as did earlier
+/// releases of this crate), and a field added inside a struct after older files
+/// were written is absent from those files whatever its row records. No writer
+/// enforces such a flag, so a read must not assume it.
+fn read_compatible_data_type(data_type: &DataType) -> DataType {
+    let nullable = |field: &Arc<Field>| {
         Arc::new(
             field
                 .as_ref()
                 .clone()
-                .with_data_type(read_compatible_data_type(field.data_type(), true))
-                .with_nullable(field.is_nullable() || nullable),
+                .with_data_type(read_compatible_data_type(field.data_type()))
+                .with_nullable(true),
         )
     };
     match data_type {
-        DataType::List(field) => DataType::List(rewrite_field(field, false)),
-        DataType::LargeList(field) => DataType::LargeList(rewrite_field(field, false)),
-        DataType::FixedSizeList(field, size) => {
-            DataType::FixedSizeList(rewrite_field(field, false), *size)
+        DataType::List(field) => DataType::List(nullable(field)),
+        DataType::LargeList(field) => DataType::LargeList(nullable(field)),
+        DataType::FixedSizeList(field, size) => DataType::FixedSizeList(nullable(field), *size),
+        DataType::Struct(fields) => {
+            DataType::Struct(fields.iter().map(nullable).collect::<Vec<_>>().into())
         },
-        DataType::Struct(fields) => DataType::Struct(
-            fields
-                .iter()
-                .map(|field| rewrite_field(field, nullable_struct_fields))
-                .collect::<Vec<_>>()
-                .into(),
-        ),
-        DataType::Map(entries, sorted) => DataType::Map(
-            Arc::new(
-                entries
-                    .as_ref()
-                    .clone()
-                    .with_data_type(read_compatible_data_type(entries.data_type(), false)),
-            ),
-            *sorted,
-        ),
+        DataType::Map(entries, sorted) => {
+            let entries_type = match entries.data_type() {
+                DataType::Struct(fields) => DataType::Struct(
+                    fields
+                        .iter()
+                        .enumerate()
+                        .map(|(index, field)| {
+                            if index == 0 {
+                                Arc::new(
+                                    field
+                                        .as_ref()
+                                        .clone()
+                                        .with_data_type(read_compatible_data_type(
+                                            field.data_type(),
+                                        ))
+                                        .with_nullable(false),
+                                )
+                            } else {
+                                nullable(field)
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                        .into(),
+                ),
+                other => other.clone(),
+            };
+            DataType::Map(
+                Arc::new(
+                    entries
+                        .as_ref()
+                        .clone()
+                        .with_data_type(entries_type)
+                        .with_nullable(false),
+                ),
+                *sorted,
+            )
+        },
         _ => data_type.clone(),
     }
 }
@@ -1290,7 +1322,7 @@ impl<'a> TableFieldTree<'a> {
         visiting.remove(&field.column_id);
         Ok(Field::new(
             &field.column_name,
-            read_compatible_data_type(&data_type, true),
+            read_compatible_data_type(&data_type),
             field.is_nullable,
         ))
     }
@@ -1851,10 +1883,10 @@ fn read_data_type_with_field_id_mapping(
 /// otherwise carries field_ids is read as an all-NULL column (the file predates
 /// the column, or it was dropped then re-added under the same name).
 ///
-/// Nested nullability is relaxed exactly as [`build_arrow_schema`] relaxes it: a
-/// field added inside a struct, or renamed there, is recorded non-nullable in the
-/// catalog while the physical node stays optional, and a file written before the
-/// change does not carry it at all. Map keys stay non-nullable — a map's entries
+/// Nested nullability is relaxed exactly as [`build_arrow_schema`] relaxes it:
+/// every nested field is nullable whatever its catalog row records, since only a
+/// top-level column can be `NOT NULL`, and a file written before a struct gained
+/// a field does not carry it at all. Map keys stay non-nullable — a map's entries
 /// are structurally non-null, and relaxing them makes a `MAP` column's arrays
 /// disagree with the schema describing them.
 pub fn build_read_schema_with_field_id_mapping(
@@ -1871,7 +1903,7 @@ pub fn build_read_schema_with_field_id_mapping(
             // Relax nested nullability BEFORE the field ids are stamped on:
             // the rewrite neither adds nor removes a node, so the
             // `nested_column_ids` iterator stays aligned with the type.
-            let mut data_type = read_compatible_data_type(&col.data_type()?, true);
+            let mut data_type = read_compatible_data_type(&col.data_type()?);
             let field_id = i32::try_from(col.column_id).map_err(|_| {
                 DuckLakeError::Internal(format!(
                     "column_id {} for column '{}' exceeds i32 range for Parquet field_id",
