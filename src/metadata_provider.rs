@@ -2357,6 +2357,13 @@ impl DuckLakeTableColumn {
 }
 
 /// Reconstruct nested Arrow types from DuckLake's recursive column rows.
+///
+/// Every nested field is nullable, whatever its row's `nulls_allowed` says,
+/// except a map's key and entries, which Arrow requires to be non-null. Official
+/// DuckLake applies `nulls_allowed` to top-level columns only, on writes and
+/// reads alike. A catalog can still record a nested field as non-nullable
+/// (official's `ADD COLUMN` of a struct field does, as did earlier releases of
+/// this crate), and no writer enforces it.
 pub fn reconstruct_columns(
     rows: Vec<(DuckLakeTableColumn, Option<i64>)>,
 ) -> Result<Vec<DuckLakeTableColumn>> {
@@ -2414,11 +2421,10 @@ pub fn reconstruct_columns(
                         column.column_name
                     )));
                 };
-                let child = &rows[*child_index].0;
                 DataType::List(Arc::new(Field::new(
                     "item",
                     build_type(*child_index, rows, children, visiting)?,
-                    child.is_nullable,
+                    true,
                 )))
             },
             "struct" => {
@@ -2429,7 +2435,7 @@ pub fn reconstruct_columns(
                         Ok(Arc::new(Field::new(
                             &child.column_name,
                             build_type(*child_index, rows, children, visiting)?,
-                            child.is_nullable,
+                            true,
                         )))
                     })
                     .collect::<Result<Vec<_>>>()?;
@@ -2460,7 +2466,7 @@ pub fn reconstruct_columns(
                         Arc::new(Field::new(
                             "value",
                             build_type(*value_index, rows, children, visiting)?,
-                            value.is_nullable,
+                            true,
                         )),
                     ]
                     .into(),

@@ -398,8 +398,8 @@ async fn column_metadata(pool: &sqlx::PgPool, table_id: i64) -> Vec<String> {
 }
 
 /// A fork's columns are the source's catalog rows (defaults, exact types such
-/// as `json`, nested nullability) and it carries the source's comment and
-/// tags. Guards against rebuilding the columns from the Arrow schema, which
+/// as `json`, every row's `nulls_allowed`) and it carries the source's comment
+/// and tags. Guards against rebuilding the columns from the Arrow schema, which
 /// drops all of them.
 async fn fork_copies_column_metadata_and_tags(pool: sqlx::PgPool) {
     use datafusion_ducklake::metadata_writer::ColumnDef;
@@ -434,8 +434,9 @@ async fn fork_copies_column_metadata_and_tags(pool: sqlx::PgPool) {
         )
         .unwrap();
     let source_id = source.table_id("t");
-    // A JSON column and a NOT NULL struct field, which an Arrow schema cannot
-    // tell apart from VARCHAR and a nullable field.
+    // A JSON column, which an Arrow schema cannot tell apart from VARCHAR, and
+    // a struct field recorded `nulls_allowed = false`, as official records a
+    // field `ADD COLUMN` adds to a struct.
     sqlx::query(
         "UPDATE ducklake_column SET column_type = 'json'
          WHERE table_id = $1 AND column_name = 'v'",

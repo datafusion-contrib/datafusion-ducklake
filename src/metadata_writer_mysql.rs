@@ -3497,7 +3497,13 @@ async fn finalize_table_snapshot(
         &proposed,
         column_ids,
     );
-    for ((column, column_id), order) in proposed.iter().zip(column_ids).zip(orders) {
+    let new_nulls_allowed =
+        crate::metadata_writer::new_column_nulls_allowed(&proposed, column_ids, |id| {
+            current_by_id.contains_key(&id)
+        });
+    for (index, ((column, column_id), order)) in
+        proposed.iter().zip(column_ids).zip(orders).enumerate()
+    {
         let parent_id = column.parent_index.map(|index| column_ids[index]);
         match current_by_id.get(column_id) {
             // A data write leaves a live column's row as it is, as official's
@@ -3567,7 +3573,7 @@ async fn finalize_table_snapshot(
                 .bind(&column.name)
                 .bind(&column.ducklake_type)
                 .bind(order)
-                .bind(column.is_nullable)
+                .bind(new_nulls_allowed[index])
                 .bind(parent_id)
                 .bind(snapshot_id)
                 .bind(&column.initial_default)
@@ -7647,10 +7653,9 @@ impl MetadataWriter for MySqlMetadataWriter {
                         && new_column.parent_index.is_none()
                         && !new_column.is_nullable
                     {
-                        return Err(crate::error::DuckLakeError::InvalidConfig(format!(
-                            "Schema evolution error: new column '{}' must be nullable. Adding non-nullable columns is not allowed.",
-                            new_column.name
-                        )));
+                        return Err(crate::error::DuckLakeError::NonNullableColumnAdded {
+                            column: new_column.name.clone(),
+                        });
                     }
                 }
             }

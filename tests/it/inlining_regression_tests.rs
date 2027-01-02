@@ -1367,8 +1367,10 @@ async fn keyed_mutations_refuse_nulls_with_a_typed_error() {
                 .await
         };
         match refused {
-            Err(datafusion_ducklake::DuckLakeError::InvalidConfig(message)) => {
-                assert!(message.contains("NOT NULL"), "{message}");
+            Err(datafusion_ducklake::DuckLakeError::NotNullViolation {
+                column,
+            }) => {
+                assert_eq!(column, "v");
             },
             other => panic!("update {update}: {other:?}"),
         }
